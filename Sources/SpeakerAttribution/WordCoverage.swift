@@ -17,9 +17,18 @@ struct TimedWord: Equatable {
 }
 
 /// Trial cutoffs on duration fractions, never confidence estimates.
-struct CoverageThresholds {
-    var minCoverage = 0.60
-    var minLead = 0.20
+public struct CoverageThresholds: Sendable, Equatable {
+    public let minCoverage: Double
+    public let minLead: Double
+    /// Supply the model's minimum to flag short solo runs. Nil skips this
+    /// eligibility check. No embedding model is run by the attributor.
+    public let voiceCheckMinimumMS: Int?
+
+    public init(minCoverage: Double = 0.60, minLead: Double = 0.20, voiceCheckMinimumMS: Int? = nil) {
+        self.minCoverage = minCoverage
+        self.minLead = minLead
+        self.voiceCheckMinimumMS = voiceCheckMinimumMS
+    }
 }
 
 struct WordEvidence: Equatable {
@@ -56,7 +65,8 @@ extension SpeakerTimeline {
         var issues = Set<WordEvidence.Issue>()
         if word.segmentOnly { issues.insert(.segmentOnly) }
         if hasInvalidActivity { issues.insert(.invalidActivity) }
-        if !(0...1).contains(thresholds.minCoverage) || !(0...1).contains(thresholds.minLead) {
+        if !(0...1).contains(thresholds.minCoverage) || !(0...1).contains(thresholds.minLead)
+            || (thresholds.voiceCheckMinimumMS ?? 1) <= 0 {
             issues.insert(.invalidThresholds)
         }
         guard let span = word.span else {
