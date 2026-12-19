@@ -8,6 +8,7 @@ let package = Package(
     name: "MeetingSpeechCore",
     platforms: [.macOS(.v13), .iOS(.v17)],
     products: [
+        .executable(name: "meeting-score", targets: ["meeting-score"]),
         .library(name: "MeetingContract", targets: ["MeetingContract"]),
         .library(name: "MeetingSession", targets: ["MeetingSession"]),
         .library(name: "SpeechText", targets: ["SpeechText"]),
@@ -16,6 +17,9 @@ let package = Package(
         .library(name: "SpeechEnginesIOS", targets: ["SpeechEnginesIOS"]),
     ],
     targets: [
+        .executableTarget(name: "meeting-score", dependencies: ["MeetingContract", "SpeechPipeline",
+                                                               "SpeechText", "SpeakerAttribution"]),
+        .testTarget(name: "MeetingScoreTests", dependencies: ["meeting-score"]),
         .target(name: "MeetingContract"),
         .target(name: "MeetingSession", dependencies: ["MeetingContract"]),
         .target(name: "SpeechText", dependencies: ["MeetingContract"]),

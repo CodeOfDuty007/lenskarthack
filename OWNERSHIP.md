@@ -16,6 +16,10 @@ Teammate B's areas (MeetingUI, Notes, MeetingStore, ProductTests) are out of sco
 | Sources/SpeechEnginesIOS/Capture/ | C1 | iPhone microphone adapter |
 | Sources/SpeechEnginesIOS/Whisper/ | C2 | Live and final whisper.cpp adapters (placeholder seeded by C1) |
 | Sources/SpeechEnginesIOS/Sherpa/ | C3 | sherpa-onnx adapter (placeholder seeded by C1) |
+| Sources/meeting-score/, Tests/MeetingScoreTests/ | C1 | Offline Mac worksheet scorer and executable tests |
+| DeviceKit/ except the two model guides below | C1 | Device setup, acceptance, samples and return report |
+| DeviceKit/models-whisper.md | C2 | Whisper modules and models |
+| DeviceKit/models-sherpa.md | C3 | Sherpa modules and models |
 | INTEGRATION.md | C1 | Xcode integration and release runbook |
 | docs/ | orchestrator | Evidence and checkpoint reports |
 

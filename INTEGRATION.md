@@ -1,5 +1,7 @@
 # Integrating MeetingSpeechCore on the Xcode Mac
 
+Start with [DeviceKit](DeviceKit/README.md) for the phone run, instrumentation, offline scoring and return report. [Setup](DeviceKit/SETUP.md) extends the native registration steps below.
+
 **Provisional.** This checkout contains a local Swift package. The existing app project, scheme, B's root signature, native binaries and models are external inputs. Capture is COMPILE-UNVERIFIED. The guarded Whisper and Sherpa placeholders provide no inference. Record the actual names and revisions in the integration receipt before the rehearsal. All ten worksheet checks are UNVERIFIED here.
 
 ## 1. Match revisions and add the package

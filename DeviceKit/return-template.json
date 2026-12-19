@@ -1,0 +1,170 @@
+{
+  "revision": null,
+  "build": null,
+  "environment": {
+    "device": null,
+    "iOS": null,
+    "storage": null,
+    "buildConfiguration": null,
+    "dependencyLock": null,
+    "whisperVersion": null,
+    "sherpaVersion": null,
+    "notesVersion": null,
+    "promptVersion": null,
+    "room": null,
+    "route": null,
+    "clock": null
+  },
+  "models": {
+    "liveRecognition": {
+      "file": null,
+      "sha256": null,
+      "settings": null
+    },
+    "finalRecognition": {
+      "file": null,
+      "sha256": null,
+      "settings": null
+    },
+    "segmentation": {
+      "file": null,
+      "sha256": null,
+      "settings": null
+    },
+    "embedding": {
+      "file": null,
+      "sha256": null,
+      "settings": null
+    },
+    "notes": {
+      "file": null,
+      "sha256": null,
+      "settings": null
+    }
+  },
+  "runs": {
+    "run1": {
+      "traceAttachment": null,
+      "scoreAttachment": null,
+      "conditions": "Unobserved",
+      "measurements": null,
+      "review": {
+        "criticalCorrect": null,
+        "criticalExpected": null,
+        "decisionsCorrect": null,
+        "decisionsExpected": null,
+        "falseDecisions": null,
+        "actionsCorrect": null,
+        "actionsExpected": null,
+        "inventedActions": null,
+        "openCorrect": null,
+        "openExpected": null,
+        "invalidLinks": null
+      }
+    },
+    "run2": {
+      "traceAttachment": null,
+      "scoreAttachment": null,
+      "conditions": "Unobserved",
+      "measurements": null,
+      "review": {
+        "criticalCorrect": null,
+        "criticalExpected": null,
+        "decisionsCorrect": null,
+        "decisionsExpected": null,
+        "falseDecisions": null,
+        "actionsCorrect": null,
+        "actionsExpected": null,
+        "inventedActions": null,
+        "openCorrect": null,
+        "openExpected": null,
+        "invalidLinks": null
+      }
+    }
+  },
+  "checks": {
+    "01": {
+      "run1": "UNVERIFIED",
+      "run2": "UNVERIFIED",
+      "control": "UNVERIFIED",
+      "status": "UNVERIFIED",
+      "evidence": "Unobserved",
+      "stage": null
+    },
+    "02": {
+      "run1": "UNVERIFIED",
+      "run2": "UNVERIFIED",
+      "control": "UNVERIFIED",
+      "status": "UNVERIFIED",
+      "evidence": "Unobserved",
+      "stage": null
+    },
+    "03": {
+      "run1": "UNVERIFIED",
+      "run2": "UNVERIFIED",
+      "control": "UNVERIFIED",
+      "status": "UNVERIFIED",
+      "evidence": "Unobserved",
+      "stage": null
+    },
+    "04": {
+      "run1": "UNVERIFIED",
+      "run2": "UNVERIFIED",
+      "control": "UNVERIFIED",
+      "status": "UNVERIFIED",
+      "evidence": "Unobserved",
+      "stage": null
+    },
+    "05": {
+      "run1": "UNVERIFIED",
+      "run2": "UNVERIFIED",
+      "control": "UNVERIFIED",
+      "status": "UNVERIFIED",
+      "evidence": "Unobserved",
+      "stage": null
+    },
+    "06": {
+      "run1": "UNVERIFIED",
+      "run2": "UNVERIFIED",
+      "control": "UNVERIFIED",
+      "status": "UNVERIFIED",
+      "evidence": "Unobserved",
+      "stage": null
+    },
+    "07": {
+      "run1": "UNVERIFIED",
+      "run2": "UNVERIFIED",
+      "control": "UNVERIFIED",
+      "status": "UNVERIFIED",
+      "evidence": "Unobserved",
+      "stage": null
+    },
+    "08": {
+      "run1": "UNVERIFIED",
+      "run2": "UNVERIFIED",
+      "control": "UNVERIFIED",
+      "status": "UNVERIFIED",
+      "evidence": "Unobserved",
+      "stage": null
+    },
+    "09": {
+      "run1": "UNVERIFIED",
+      "run2": "UNVERIFIED",
+      "control": "UNVERIFIED",
+      "status": "UNVERIFIED",
+      "evidence": "Unobserved",
+      "stage": null
+    },
+    "10": {
+      "run1": "UNVERIFIED",
+      "run2": "UNVERIFIED",
+      "control": "UNVERIFIED",
+      "status": "UNVERIFIED",
+      "evidence": "Unobserved",
+      "stage": null
+    }
+  },
+  "controlTraceAttachments": [],
+  "firstBlocker": null,
+  "weakPoints": []
+}

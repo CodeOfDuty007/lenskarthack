@@ -16,6 +16,15 @@ public actor SessionEngine: SpeechSession {
     private let availability: SpeechReadiness
     private let nowMS: @Sendable () -> Int
     private var finalizer: Finalizer?
+    private var onEmission: (@Sendable (Int) -> Void)?
+    private var onTerminal: (@Sendable (TerminalOutcome) -> Void)?
+
+    package func observe(emission: @escaping @Sendable (Int) -> Void,
+                         terminal: @escaping @Sendable (TerminalOutcome) -> Void) {
+        onEmission = emission
+        onTerminal = terminal
+    }
+
     private var work: Task<Void, Never>?
     private var request: SessionStart?
     private var origin = 0
@@ -54,6 +63,7 @@ public actor SessionEngine: SpeechSession {
         guard state == .recording, request?.meetingID == snapshot.meetingID,
               stopMS == nil, lastPreview.map({ snapshot.sequence > $0.sequence }) ?? true else { return }
         lastPreview = snapshot
+        onEmission?(snapshot.sequence)
         output.yield(.snapshot(snapshot))
     }
 
@@ -134,6 +144,7 @@ public actor SessionEngine: SpeechSession {
         audio = AudioBufferLedger(sampleRate: audio.sampleRate)
         interruptions = []
         self.request = nil
+        onTerminal?(outcome)
         output.yield(.terminal(meetingID: request.meetingID, outcome: outcome))
         output.finish()
     }

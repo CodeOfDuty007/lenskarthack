@@ -7,12 +7,15 @@ struct FinalPass: Sendable {
     let transcript: any TranscriptStage
     let mode: SpeakerCountMode
     let nowMS: @Sendable () -> Int
+    let trace: RunTrace?
 
     func run(_ capture: CapturedAudio) async -> TerminalOutcome {
         var stages: [StageTiming] = []
         func elapsed() -> Int { max(capture.drainedMS, nowMS() - capture.originMS) }
         func record(_ name: String, from start: Int) {
-            stages.append(StageTiming(stage: name, startMS: start, endMS: max(start, elapsed())))
+            let end = max(start, elapsed())
+            stages.append(StageTiming(stage: name, startMS: start, endMS: end))
+            trace?.stage(name, start: capture.originMS + start, end: capture.originMS + end)
         }
         func result(_ parts: TranscriptParts, failure: GapReason? = nil) -> TerminalOutcome {
             let gaps = failure.map { [Gap(reason: $0)] } ?? []
