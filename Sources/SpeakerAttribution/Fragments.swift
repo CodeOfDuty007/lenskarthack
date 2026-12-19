@@ -75,6 +75,9 @@ extension SpeakerTimeline {
     /// contain the whole fragment and stay within one uninterrupted solo run.
     func voiceRecheck(_ fragment: AttributionFragment, minimumMS: Int) -> VoiceRecheck {
         guard minimumMS > 0 else { return .ineligible(.invalidMinimum) }
+        if case .unresolved(let issues) = fragment.decision, issues.contains(.shortSpeakerSwitch) {
+            return .ineligible(.lacksContinuousEvidence)
+        }
         guard let label = fragment.decision.label, let span = fragment.span else {
             return .ineligible(.unresolved)
         }
