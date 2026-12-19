@@ -67,16 +67,82 @@ enum MeetingPresentation {
         default: return .review
         }
     }
+
+    static func speaker(_ id: String, among orderedIDs: [String], aliases: [String: String]) -> String {
+        guard id != "?", !id.isEmpty, let index = orderedIDs.firstIndex(of: id) else { return "Unidentified" }
+        if let alias = aliases[id]?.trimmingCharacters(in: .whitespacesAndNewlines), !alias.isEmpty {
+            return alias
+        }
+        return "Speaker \(index + 1)"
+    }
+
+    static func taskLike(_ entry: SummaryEntry) -> Bool {
+        ["task", "action", "open"].contains(entry.category.lowercased()) ||
+            (entry.category.lowercased() == "review" &&
+             (entry.dateNeedsReview == true || entry.owner != nil || entry.namedOwner != nil))
+    }
+
+    static func taskInfo(_ entry: SummaryEntry, owner: String?) -> String {
+        guard taskLike(entry) else {
+            return entry.dateNeedsReview == true || entry.due != nil ? date(entry) : ""
+        }
+        let name = owner ?? (entry.category.lowercased() == "open" ? "Unassigned" : "Owner needs review")
+        return "\(name)  ·  \(date(entry))"
+    }
+
+    static func clock(_ seconds: Double) -> String {
+        guard seconds.isFinite, seconds >= 0, seconds < Double(Int32.max) else { return "Time unknown" }
+        let s = Int(seconds)
+        if s >= 3600 { return String(format: "%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60) }
+        return String(format: "%02d:%02d", s / 60, s % 60)
+    }
+
+    static func meterHeight(_ level: Float, index: Int) -> CGFloat {
+        let gain = max(0, min(1, CGFloat(level.isFinite ? level : 0) * 3.8))
+        let ranges: [CGFloat] = [10, 20, 15, 8]
+        return 5 + gain * ranges[index]
+    }
+
+    static func columnWidth(_ width: CGFloat) -> CGFloat {
+        width >= 302 ? (width - 12) / 2 : max(0, width)
+    }
+
+    static func cards(width: CGFloat, heights: [CGFloat]) -> [CGRect] {
+        let column = columnWidth(width)
+        var bottom: [CGFloat] = [0, 16]
+        return heights.map { height in
+            let slot = width < 302 || bottom[0] <= bottom[1] ? 0 : 1
+            let frame = CGRect(x: slot == 0 ? 0 : column + 12, y: bottom[slot],
+                               width: column, height: max(0, height))
+            bottom[slot] = frame.maxY + 12
+            return frame
+        }
+    }
+
+    /// A disputed promise can need attention even if its words and speakers
+    /// were recognised correctly. Keep those source turns in the review filter.
+    static func reviewRows(_ lines: [ReviewLine], entries: [SummaryEntry], speakers: [String]) -> [Int] {
+        var rows = Set(lines.indices.filter { reviewMessage(lines[$0]) != nil })
+        for entry in entries where group(entry, in: lines, speakerIDs: speakers, partial: false) == .review {
+            rows.formUnion(sources(entry.evidence, in: lines).map { $0 - 1 })
+        }
+        return rows.sorted()
+    }
 }
 
 #if os(iOS)
 
-/// Recorder and review UI. The host owns capture. MeetingProduct owns the saved review.
+/// A single root. The host retains capture and the product retains the saved source of truth.
 struct MeetingScreen: View {
     @ObservedObject var model: MeetingProduct
-    @Environment(\.colorScheme) private var scheme
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage("meetings.showGrid") private var grid = true
+    @State private var browser = Browser.history
+    @State private var searchOrigin = Browser.history
+    @State private var query = ""
+    @State private var filter = MeetingSearchKind.all
+    @FocusState private var searching: Bool
     @State private var page = Page.transcript
     @State private var reviewOnly = false
     @State private var editing: EditRequest?
@@ -85,96 +151,89 @@ struct MeetingScreen: View {
     @State private var followsInitialResults = false
     @State private var returnToNote: Int?
     @State private var pendingDeletion: MeetingListItem?
-    @State private var samples = [Float]()
+    @State private var watchingDraft = true
 
+    private enum Browser { case history, search, inbox }
     private enum Page: String, CaseIterable {
-        case notes = "Notes", transcript = "Transcript"
+        case summary = "Summary", tasks = "Tasks", transcript = "Transcript"
     }
-
-    private var palette: BuddyPalette { BuddyPalette(dark: scheme == .dark) }
-    private var recording: Bool { model.phase == .recording }
-    private var atRecordingLimit: Bool { model.usesLegacyCount && recording && model.seconds >= 330 }
+    private typealias Display = MeetingPresentation
+    private typealias Group = MeetingPresentation.Group
+    private var canvas: Color { Color(white: 0.037) }
+    private var surface: Color { Color(white: 0.111) }
+    private var muted: Color { Color(white: 0.69) }
+    private var pearl: Color { Color(white: 0.956) }
+    private var warning: Color { Color(red: 0.92, green: 0.82, blue: 0.68) }
+    private var roomy: Bool { typeSize.isAccessibilitySize }
     private var results: Bool { model.phase == .done }
     private var labels: [String] { model.speakerIDs }
-
-    private func token(_ id: String) -> String {
-        MeetingPresentation.badge(id, among: labels)
+    private var flagged: [Int] {
+        Display.reviewRows(model.lines, entries: model.notesPanel?.items ?? [], speakers: labels)
     }
+    private var notesReady: Bool { !(model.notesPanel?.citedRows?.isEmpty ?? true) }
+    private var hasError: Bool { !model.alertText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
     private func name(_ id: String) -> String {
-        let badge = token(id)
-        guard badge != "?" else { return "Speaker unclear" }
-        if let alias = model.aliases[id], !alias.isEmpty { return alias }
-        let value = model.displayName(id).trimmingCharacters(in: .whitespacesAndNewlines)
-        return value == id || value.isEmpty ? "Speaker \(badge)" : value
+        Display.speaker(id, among: labels, aliases: model.aliases)
     }
 
-    private func speakerChoice(_ id: String) -> String {
-        let label = name(id)
-        let badge = token(id)
-        return badge == "?" || label == "Speaker \(badge)" ? label : "\(badge) · \(label)"
-    }
-
-    private func uncertain(_ line: ReviewLine) -> Bool {
-        MeetingPresentation.reviewMessage(line) != nil
+    private func owner(_ entry: SummaryEntry) -> String? {
+        if let named = entry.namedOwner { return named }
+        guard let speaker = entry.owner, labels.contains(speaker) else { return nil }
+        return name(speaker)
     }
 
     private func stamp(_ line: ReviewLine) -> String {
-        guard line.timingKnown, line.start.isFinite, line.start >= 0 else { return "Time unknown" }
-        return clock(line.start)
-    }
-
-    private var errorMessage: String {
-        model.alertText.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private var flagged: [Int] {
-        model.lines.indices.filter { uncertain(model.lines[$0]) }
+        line.timingKnown ? Display.clock(line.start) : "Time unknown"
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            header
-            if !errorMessage.isEmpty {
-                inlineError
-                    .padding(.horizontal, 18)
-                    .padding(.bottom, 6)
+            if hasError {
+                ViewThatFits(in: .vertical) {
+                    message(model.alertText)
+                    ScrollView { message(model.alertText) }
+                }
+                    .frame(maxHeight: roomy ? 135 : 100)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 19).padding(.vertical, 6)
             }
-            if results {
-                resultPages
-            } else {
-                recordingPage
+            switch model.phase {
+            case .idle: library
+            case .recording: live
+            case .asking, .processing: progress
+            case .failed: failure
+            case .done: detail
             }
         }
-        .background(palette.paper.ignoresSafeArea())
-        .tint(palette.accent)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(canvas.ignoresSafeArea())
+        .foregroundStyle(pearl)
+        .preferredColorScheme(.dark)
+        .tint(pearl)
         .sheet(item: $editing) { request in
             MeetingEditor(request: request) { value in
+                guard model.phase == .done, model.meetingID == request.meeting else { return }
                 switch request.target {
                 case .name(let label):
                     model.rename(label, to: value)
-                case .phrase(let index):
-                    if model.lines.indices.contains(index) {
-                        returnToNote = nil
-                        model.editText(index, to: value)
-                    }
+                case .phrase(let id):
+                    guard let index = model.lines.firstIndex(where: { $0.id == id }) else { return }
+                    returnToNote = nil
+                    model.editText(index, to: value)
                 }
             }
-            .tint(palette.accent)
-        }
-        .onChange(of: model.draft) { _, _ in model.viewUpdated("draft") }
-        .onChange(of: model.notesPanel != nil) { _, ready in
-            guard ready else { return }
-            if page == .notes {
-                displayed("notes")
-            } else if followsInitialResults && transcriptShown && editing == nil {
-                page = .notes
-            }
+            .tint(pearl)
+            .presentationDetents([.medium, .large])
         }
         .onChange(of: model.phase, initial: true) { _, phase in
             pendingDeletion = nil
+            searching = false
             if phase == .done {
-                page = model.reviewing && model.notesPanel != nil && !model.isPartial ? .notes : .transcript
+                let focus = Display.citedTurnIDs(model.focusedRows, in: model.lines)
+                evidenceIDs = focus
+                page = focus.isEmpty && model.reviewing && model.notesPanel != nil && !model.isPartial
+                    ? .summary : .transcript
                 followsInitialResults = !model.reviewing && !model.isPartial
             } else {
                 page = .transcript
@@ -184,239 +243,28 @@ struct MeetingScreen: View {
                 returnToNote = nil
                 reviewOnly = false
                 editing = nil
-            }
-            if phase == .asking || phase == .idle {
-                samples.removeAll(keepingCapacity: true)
+                watchingDraft = true
             }
         }
-        .onChange(of: model.seconds) { _, _ in
-            guard recording else { return }
-            samples.append(model.meter)
-            if samples.count > 55 { samples.removeFirst(samples.count - 55) }
-        }
-    }
-
-
-    /// A screen update can follow model completion. Report rendering from the
-    /// corresponding mounted view, never from the generation callback.
-    private func displayed(_ stage: String) {
-        guard !model.reviewing, let meeting = model.meetingID else { return }
-        Task { @MainActor in
-            await Task.yield()
-            guard meeting == model.meetingID, model.phase == .done else { return }
-            if stage == "transcript" {
-                guard page == .transcript, !model.lines.isEmpty else { return }
-                model.viewUpdated("transcript")
-                transcriptShown = true
-                if followsInitialResults, model.notesPanel != nil, editing == nil {
-                    page = .notes
-                }
-            } else if page == .notes, model.notesPanel != nil {
-                model.viewUpdated("notes")
-            }
-        }
-    }
-
-    private var waitIndicator: some View {
-        TimelineView(.periodic(from: .now, by: 0.25)) { _ in
-            if let wait = model.waitSinceStop {
-                Text(String(format: "%.1f s since Stop", wait))
-                    .font(.subheadline.monospacedDigit().weight(.semibold))
-                    .foregroundStyle(palette.accent)
-            }
-        }
-    }
-
-    private var header: some View {
-        HStack(spacing: 10) {
-            if !(results && (typeSize.isAccessibilitySize || model.canUndo)) {
-                Image(systemName: "bubble.left.and.bubble.right.fill")
-                    .symbolRenderingMode(.palette)
-                    .foregroundStyle(palette.accent, palette.accent.opacity(0.42))
-                    .font(.title2)
-                    .accessibilityHidden(true)
-            }
-            Text("Buddy Notes")
-                .font(.system(.title3, design: .rounded, weight: .bold))
-                .dynamicTypeSize(...DynamicTypeSize.accessibility1)
-                .layoutPriority(1)
-                .accessibilityAddTraits(.isHeader)
-            Spacer(minLength: 0)
-            if results {
-                if model.canUndo {
-                    Button {
-                        returnToNote = nil
-                        model.undo()
-                    } label: {
-                        ViewThatFits(in: .horizontal) {
-                            Label("Undo", systemImage: "arrow.uturn.backward")
-                                .font(.subheadline.weight(.semibold))
-                                .fixedSize()
-                            Image(systemName: "arrow.uturn.backward")
-                                .font(.headline)
-                        }
-                        .frame(minWidth: 44, minHeight: 44)
-                        .contentShape(Rectangle())
-                    }
-                    .dynamicTypeSize(...DynamicTypeSize.accessibility1)
-                    .accessibilityLabel("Undo last edit")
-                }
-                Button { model.ready() } label: {
-                    Text("Done")
-                        .font(.headline)
-                        .dynamicTypeSize(...DynamicTypeSize.accessibility1)
-                        .frame(minHeight: 44)
-                        .fixedSize(horizontal: true, vertical: false)
-                }
-                .accessibilityHint("Return to recording and saved meetings.")
-            } else if !typeSize.isAccessibilitySize {
-                Label("On device", systemImage: "lock.fill")
-                    .font(.footnote.weight(.medium))
-                    .foregroundStyle(palette.muted)
-            }
-        }
-        .padding(.horizontal, 20)
-        .frame(minHeight: 52)
-    }
-
-    private var recordingPage: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
-                switch model.phase {
-                case .idle:
-                    setup
-                case .recording:
-                    live
-                case .failed:
-                    problem
-                case .asking, .processing:
-                    progress
-                case .done:
-                    EmptyView()
-                }
-            }
-            .padding(.horizontal, 20)
-            .padding(.top, 18)
-            .padding(.bottom, 24)
-            .frame(maxWidth: 620, alignment: .leading)
-            .frame(maxWidth: .infinity)
-        }
-        .defaultScrollAnchor(UnitPoint(x: 0.5, y: model.phase == .idle ? 0.24 : 0.0), for: .alignment)
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            if model.phase == .idle || recording || model.phase == .failed {
-                controls
-            }
-        }
-    }
-
-    private var setup: some View {
-        VStack(alignment: .leading, spacing: 22) {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("New meeting")
-                    .font(.largeTitle.bold())
-                    .accessibilityAddTraits(.isHeader)
-                readiness
-                Text(model.usesLegacyCount ? "Place your phone between you. Record up to six minutes." : "Place your phone where it can hear everyone.")
-                    .foregroundStyle(palette.muted)
-            }
-            if model.usesLegacyCount { legacyPicker }
-            Label("Assign names to the voices after you stop.", systemImage: "person.crop.circle")
-                .font(.subheadline)
-                .foregroundStyle(palette.muted)
-            if typeSize.isAccessibilitySize {
-                Text("Record only with everyone’s permission.")
-                    .font(.footnote)
-                    .foregroundStyle(palette.muted)
-            }
-            historySection
-        }
-    }
-
-    /// Only the count-taking prototype adapter can opt in to this control.
-    private var legacyPicker: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Who’s here?")
-                .font(.headline)
-            let layout = typeSize.isAccessibilitySize
-                ? AnyLayout(VStackLayout(spacing: 10))
-                : AnyLayout(HStackLayout(spacing: 10))
-            layout {
-                ForEach([2, 3], id: \.self) { number in
-                    let selected = number == model.count
-                    Button { model.count = number } label: {
-                        VStack(spacing: 14) {
-                            if !typeSize.isAccessibilitySize {
-                                HStack(spacing: -6) {
-                                    ForEach(0..<number, id: \.self) { index in
-                                        let letter = ["A", "B", "C"][index]
-                                        badge(letter).overlay {
-                                            Circle().stroke(palette.card, lineWidth: 2)
-                                        }
-                                    }
-                                }
-                                .accessibilityHidden(true)
-                            }
-                            HStack(spacing: 6) {
-                                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                                    .foregroundStyle(selected ? palette.accent : palette.muted)
-                                Text("\(number) people").font(.headline)
-                            }
-                        }
-                        .padding(.vertical, typeSize.isAccessibilitySize ? 12 : 22)
-                        .frame(maxWidth: .infinity)
-                        .background(palette.card, in: .rect(cornerRadius: 20))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 20)
-                                .stroke(selected ? palette.accent : .secondary.opacity(0.16),
-                                        lineWidth: selected ? 2 : 1)
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("\(number) people")
-                    .accessibilityAddTraits(selected ? .isSelected : [])
-                }
-            }
-        }
-    }
-
-    private var readiness: some View {
-        let message = model.readiness.trimmingCharacters(in: .whitespacesAndNewlines)
-        let fallback = model.canRecord ? "Ready to record" : "Recording unavailable"
-        return Label(message.isEmpty ? fallback : message,
-                     systemImage: model.canRecord ? "mic.fill" : "exclamationmark.circle")
-            .font(.footnote.weight(.medium))
-            .foregroundStyle(model.canRecord ? palette.accent : palette.warning)
-            .fixedSize(horizontal: false, vertical: true)
-    }
-
-    private var historySection: some View {
-        LazyVStack(alignment: .leading, spacing: 10) {
-            Label("Saved meetings", systemImage: "clock.arrow.circlepath")
-                .font(.headline)
-                .accessibilityAddTraits(.isHeader)
-            if model.history.isEmpty {
-                Text("Your saved meetings will appear here.")
-                    .font(.subheadline)
-                    .foregroundStyle(palette.muted)
-            } else {
-                ForEach(model.history, id: \.id) { item in
-                    historyRow(item)
-                }
+        .onChange(of: model.notesPanel) { _, next in
+            guard next != nil, results else { return }
+            if page == .summary {
+                displayed("notes")
+            } else if followsInitialResults && transcriptShown && editing == nil {
+                page = .summary
             }
         }
         .confirmationDialog("Delete this meeting?", isPresented: deletionPresented,
                             titleVisibility: .visible, presenting: pendingDeletion) { item in
             Button("Delete meeting", role: .destructive) {
-                // The dialog captures one immutable selection. Never delete by
-                // list index, which can change if the stored history refreshes.
                 pendingDeletion = nil
-                guard model.phase == .idle,
-                      model.history.contains(where: { $0.id == item.id }) else { return }
+                guard (model.phase == .idle && model.history.contains { $0.id == item.id }) ||
+                      (results && model.meetingID == item.id) else { return }
                 model.delete(item.id)
             }
             Button("Cancel", role: .cancel) { pendingDeletion = nil }
         } message: { item in
-            Text("“\(historyTitle(item))” · \(historyTime(item))\nThe saved meeting will be removed from this iPhone. This cannot be undone.")
+            Text("“\(title(item))” · \(date(item))\nThis meeting and its notes will be removed from this iPhone. You can’t undo this.")
         }
     }
 
@@ -424,286 +272,719 @@ struct MeetingScreen: View {
         Binding(get: { pendingDeletion != nil }, set: { if !$0 { pendingDeletion = nil } })
     }
 
-    private func historyTitle(_ item: MeetingListItem) -> String {
-        let title = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        return title.isEmpty ? "Meeting" : title
+    /// Record screen delivery after the matching view mounts, never when inference returns.
+    private func displayed(_ stage: String) {
+        guard !model.reviewing, let meeting = model.meetingID else { return }
+        Task { @MainActor in
+            await Task.yield()
+            guard meeting == model.meetingID, results else { return }
+            if stage == "transcript" {
+                guard page == .transcript, !model.lines.isEmpty else { return }
+                model.viewUpdated("transcript")
+                transcriptShown = true
+                if followsInitialResults, model.notesPanel != nil, editing == nil {
+                    page = .summary
+                }
+            } else if page == .summary, model.notesPanel != nil {
+                model.viewUpdated("notes")
+            }
+        }
     }
 
-    private func historyTime(_ item: MeetingListItem) -> String {
-        item.date.formatted(date: .abbreviated, time: .shortened) + " · " + clock(item.duration)
+    // MARK: Library
+
+    private var library: some View {
+        VStack(spacing: 0) {
+            switch browser {
+            case .history: history
+            case .search: search
+            case .inbox: inbox
+            }
+        }
+        .frame(maxWidth: 720, maxHeight: .infinity)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if browser != .search { libraryDock }
+        }
     }
 
-    private func historyRow(_ item: MeetingListItem) -> some View {
-        HStack(spacing: 8) {
-            Button { model.open(item.id) } label: {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(historyTitle(item))
-                        .font(.headline)
-                        .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
-                    Text(historyTime(item))
-                        .font(.footnote.monospacedDigit())
-                        .foregroundStyle(palette.muted)
-                    if item.isPartial {
-                        Label("Partial meeting", systemImage: "exclamationmark.triangle.fill")
-                            .font(.footnote.weight(.semibold))
-                            .foregroundStyle(palette.warning)
+    private var history: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("Meetings")
+                    .font(.largeTitle.bold()).tracking(-0.7)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                if !roomy {
+                    circle(grid ? "list.bullet" : "square.grid.2x2",
+                           grid ? "Show meetings as a list" : "Show meetings as a grid") {
+                        withAnimation(reduceMotion ? nil : .snappy(duration: 0.3)) { grid.toggle() }
                     }
                 }
-                .multilineTextAlignment(.leading)
-                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .accessibilityHint("Open this saved meeting.")
-            Button {
-                pendingDeletion = item
-            } label: {
-                Image(systemName: "trash")
-                    .font(.body.weight(.medium))
-                    .foregroundStyle(palette.recording)
-                    .frame(minWidth: 44, minHeight: 44)
-                    .contentShape(Rectangle())
+            .padding(.horizontal, 20)
+            .padding(.top, 14)
+            .padding(.bottom, 18)
+            if model.history.isEmpty {
+                empty("No meetings yet", "Ask everyone before you record. Your meetings and notes stay on this iPhone.")
+            } else {
+                ScrollView {
+                    if grid && !roomy && model.history.count > 1 {
+                        HistoryColumns {
+                            ForEach(model.history) { item in
+                                historyButton(item, card: true)
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                    } else {
+                        LazyVStack(spacing: 0) {
+                            ForEach(model.history) { item in
+                                historyButton(item, card: grid && !roomy)
+                                if !grid || roomy { Divider() }
+                            }
+                        }
+                        .padding(.horizontal, 22)
+                    }
+                }
+                .scrollIndicators(.hidden)
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Delete \(historyTitle(item)), \(historyTime(item))")
-            .accessibilityHint("Asks for confirmation before deleting.")
         }
-        .padding(.leading, 16)
-        .padding(.trailing, 8)
-        .padding(.vertical, 12)
-        .background(palette.card, in: .rect(cornerRadius: 18))
     }
 
-    private var inlineError: some View {
-        // An unusually long storage or microphone error must not hide Stop.
-        let maximum: CGFloat = typeSize.isAccessibilitySize ? 142 : 98
-        return ViewThatFits(in: .vertical) {
-            notice(errorMessage)
-            ScrollView {
-                notice(errorMessage)
-            }
-            .frame(height: maximum)
-        }
-        .frame(maxHeight: maximum, alignment: .top)
-        .fixedSize(horizontal: false, vertical: true)
+    private func title(_ item: MeetingListItem) -> String {
+        let value = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? "Meeting" : value
     }
 
-    private func notice(_ message: String, partial: Bool = false) -> some View {
-        let color = partial ? palette.warning : palette.recording
-        return Label(message, systemImage: partial ? "exclamationmark.triangle.fill" : "exclamationmark.circle.fill")
-            .font(.subheadline.weight(.semibold))
-            .foregroundStyle(color)
+    private func date(_ item: MeetingListItem) -> String {
+        item.date.formatted(date: .abbreviated, time: .shortened)
+    }
+
+    private func shortDate(_ date: Date) -> String {
+        let cal = Calendar.current
+        if cal.isDateInToday(date) { return date.formatted(date: .omitted, time: .shortened) }
+        if cal.isDateInYesterday(date) { return "Yesterday" }
+        if cal.isDate(date, equalTo: .now, toGranularity: .year) {
+            return date.formatted(.dateTime.month(.abbreviated).day())
+        }
+        return date.formatted(date: .abbreviated, time: .omitted)
+    }
+
+    private func historyButton(_ item: MeetingListItem, card: Bool) -> some View {
+        Button { model.open(item.id) } label: {
+            VStack(alignment: .leading, spacing: card ? 10 : 6) {
+                Text(card ? shortDate(item.date) : date(item))
+                    .font(.caption.weight(.medium)).monospacedDigit()
+                    .foregroundStyle(muted)
+                Text(title(item))
+                    .font(.system(.headline, weight: .semibold)).tracking(-0.25)
+                    .lineLimit(roomy ? nil : (card ? 3 : 2))
+                    .fixedSize(horizontal: false, vertical: true)
+                if !item.preview.isEmpty && item.preview != title(item) {
+                    Text(item.preview)
+                        .font(.subheadline)
+                        .lineSpacing(2)
+                        .foregroundStyle(Color(white: 0.79))
+                        .lineLimit(roomy ? nil : (card ? 4 : 2))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if item.isPartial {
+                    Text("Partial meeting").font(.caption.weight(.semibold)).foregroundStyle(warning)
+                }
+                let speakers = item.speakerCount == 1 ? "1 speaker" : "\(item.speakerCount) speakers"
+                Text(item.speakerCount > 0 ? "\(Display.clock(item.duration)) · \(speakers)" : Display.clock(item.duration))
+                    .font(.caption.weight(.medium)).monospacedDigit()
+                    .foregroundStyle(muted)
+                    .padding(.top, 4)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .multilineTextAlignment(.leading)
+            .padding(.horizontal, card ? 16 : 0)
+            .padding(.vertical, card ? 18 : 16)
+            .background(card ? surface : .clear, in: RoundedRectangle(cornerRadius: 23, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            Button("Delete meeting", systemImage: "trash", role: .destructive) { pendingDeletion = item }
+        }
+        .accessibilityHint("Opens the saved meeting.")
+        .accessibilityAction(named: "Delete meeting") { pendingDeletion = item }
+    }
+
+    private var libraryDock: some View {
+        VStack(spacing: 10) {
+            if model.usesLegacyCount {
+                Picker("Expected people", selection: $model.count) {
+                    Text("2 people").tag(2)
+                    Text("3 people").tag(3)
+                }
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 260)
+            }
+            if !model.canRecord || !model.readiness.isEmpty {
+                Text(model.readiness.isEmpty ? "Recording unavailable" : model.readiness)
+                    .font(.footnote)
+                    .foregroundStyle(model.canRecord ? muted : warning)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            GlassEffectContainer(spacing: 10) {
+                HStack(spacing: 12) {
+                    circle("magnifyingglass", "Search meetings", size: 55) {
+                        searchOrigin = browser
+                        browser = .search
+                    }
+                    primary("Record", symbol: "mic.fill", enabled: model.canRecord) {
+                        guard model.phase == .idle, model.canRecord else { return }
+                        browser = .history
+                        model.start()
+                    }
+                    .accessibilityHint("Start recording with everyone’s permission.")
+                    circle(browser == .inbox ? "rectangle.stack" : "checklist",
+                           browser == .inbox ? "Show meetings" : "Open action inbox", size: 55) {
+                        browser = browser == .inbox ? .history : .inbox
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 20).padding(.top, 9).padding(.bottom, 8)
+        .background(dockBackground)
+    }
+
+    private var dockBackground: some View {
+        canvas.overlay(alignment: .top) {
+            LinearGradient(colors: [canvas.opacity(0), canvas], startPoint: .top, endPoint: .bottom)
+                .frame(height: 18)
+                .offset(y: -18)
+                .allowsHitTesting(false)
+        }
+        .ignoresSafeArea(edges: .bottom)
+    }
+
+    private func circle(_ systemName: String, _ label: String, size: CGFloat = 44,
+                        action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: size > 44 ? 21 : 17, weight: .medium))
+                .frame(width: size, height: size)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .glassEffect(.regular.interactive(), in: .circle)
+        .accessibilityLabel(Text(label))
+    }
+
+    private func primary(_ title: String, symbol: String, enabled: Bool = true,
+                         action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: symbol)
+                .font(.headline.weight(.semibold))
+                .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+                .foregroundStyle(Color.black)
+                .frame(maxWidth: .infinity, minHeight: 56)
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .glassEffect(.regular.tint(pearl).interactive(enabled), in: .capsule)
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.46)
+    }
+
+    private func empty(_ heading: String, _ explanation: String) -> some View {
+        ScrollView {
+            VStack(spacing: 8) {
+                Text(heading).font(.title2.weight(.semibold))
+                Text(explanation).font(.body).foregroundStyle(muted)
+            }
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: 310)
+            .padding(.horizontal, 20)
+            .padding(.bottom, 35)
+        }
+        .defaultScrollAnchor(.center, for: .alignment)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    // MARK: Find a meeting or commitment
+
+    private func filterLabel(_ kind: MeetingSearchKind) -> String {
+        switch kind {
+        case .all: return "All"
+        case .meetings: return "Meetings"
+        case .people: return "People"
+        case .notes: return "Notes"
+        case .actions: return "Tasks"
+        case .transcript: return "Transcript"
+        }
+    }
+
+    private var search: some View {
+        let hits = model.search(query, filter: filter)
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
+                HStack(spacing: 10) {
+                    Image(systemName: "magnifyingglass").foregroundStyle(muted)
+                    TextField("Search meetings", text: $query)
+                        .focused($searching)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .submitLabel(.search)
+                        .onSubmit { searching = false }
+                    if !query.isEmpty {
+                        Button { query = ""; searching = true } label: {
+                            Image(systemName: "xmark.circle.fill").frame(width: 36, height: 44)
+                        }
+                        .accessibilityLabel("Clear search")
+                    }
+                }
+                .padding(.leading, 16).padding(.trailing, 8)
+                .frame(minHeight: 48)
+                .glassEffect(.regular, in: .capsule)
+                circle("xmark", "Close search") {
+                    searching = false
+                    browser = searchOrigin
+                    query = ""
+                    filter = .all
+                }
+            }
+            .padding(.horizontal, 18).padding(.top, 14)
+            ScrollView(.horizontal) {
+                HStack(spacing: 8) {
+                    ForEach(MeetingSearchKind.allCases) { kind in
+                        let selected = filter == kind
+                        Button {
+                            filter = kind
+                        } label: {
+                            Text(filterLabel(kind))
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(selected ? canvas : muted)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .background(selected ? pearl : surface, in: .capsule)
+                                .frame(minHeight: 44)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                    }
+                }
+                .padding(.horizontal, 18)
+            }
+            .scrollIndicators(.hidden)
+            if hits.isEmpty {
+                empty(query.isEmpty ? "Nothing here yet" : "No matches",
+                      query.isEmpty ? "Record a meeting to search it here." : "Try a different word or filter.")
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(hits) { hit in
+                            searchRow(hit)
+                            Divider()
+                        }
+                    }
+                    .padding(.horizontal, 22)
+                }
+                .id(filter.rawValue + query)
+                .scrollDismissesKeyboard(.interactively)
+            }
+        }
+        .onAppear { searching = true }
+    }
+
+    private func searchRow(_ hit: MeetingSearchHit) -> some View {
+        Button {
+            searching = false
+            model.open(hit)
+        } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("\(filterLabel(hit.kind))  ·  \(shortDate(hit.meeting.date))")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(muted)
+                Text(hit.title).font(.headline).lineLimit(roomy ? nil : 2)
+                if !hit.detail.isEmpty {
+                    Text(hit.detail).font(.subheadline).lineLimit(roomy ? nil : 3).foregroundStyle(muted)
+                }
+                if hit.kind != .meetings && hit.title != title(hit.meeting) && hit.detail != title(hit.meeting) {
+                    Text(title(hit.meeting)).font(.caption).foregroundStyle(muted).lineLimit(1)
+                }
+            }
+            .multilineTextAlignment(.leading)
+            .padding(.vertical, 14)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint(hit.turnIDs.isEmpty ? "Open meeting." : "Open the matching transcript turns.")
+    }
+
+    private var inbox: some View {
+        let groups = model.actionGroups
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 14) {
+                circle("chevron.left", "Back to meetings") { browser = .history }
+                Text("Actions")
+                    .font(.title.bold())
+                    .tracking(-0.6)
+                    .accessibilityAddTraits(.isHeader)
+            }
+            .padding(.horizontal, 18).padding(.top, 14)
+            if groups.isEmpty {
+                empty("No assigned tasks", "Confirmed tasks from your meetings will appear here, grouped by meeting.")
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 28) {
+                        ForEach(groups) { group in
+                            VStack(alignment: .leading, spacing: 0) {
+                                Button { model.open(group.meeting.id) } label: {
+                                    VStack(alignment: .leading, spacing: 5) {
+                                        Text(shortDate(group.meeting.date))
+                                            .font(.caption.weight(.semibold)).foregroundStyle(muted)
+                                        HStack {
+                                            Text(title(group.meeting)).font(.title3.bold()).tracking(-0.35)
+                                            Spacer()
+                                            Image(systemName: "chevron.right")
+                                                .font(.footnote.weight(.semibold)).foregroundStyle(muted)
+                                        }
+                                    }
+                                    .multilineTextAlignment(.leading)
+                                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityAddTraits(.isHeader)
+                                .padding(.bottom, 6)
+                                ForEach(group.actions) { action in
+                                    if let task = action.entry {
+                                        Divider()
+                                        taskRow(task, responsible: action.ownerName,
+                                                link: sourceCount(action.turnIDs.count)) {
+                                            model.open(action)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 22).padding(.vertical, 10)
+                }
+            }
+        }
+    }
+
+    // MARK: Capture
+
+    private var live: some View {
+        VStack(spacing: 0) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("Live transcript").font(.headline).accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 12)
+                Text(Display.clock(model.seconds))
+                    .font(.body.weight(.medium)).monospacedDigit()
+                    .foregroundStyle(muted)
+                    .accessibilityLabel("Elapsed time")
+                    .accessibilityValue(Display.clock(model.seconds))
+            }
+            .padding(.horizontal, 24)
+            .padding(.top, 18).padding(.bottom, 22)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        Text(model.draft.isEmpty ? "Listening…" : model.draft)
+                            .font(.system(.title2, design: .default, weight: .regular))
+                            .lineSpacing(8)
+                            .tracking(-0.22)
+                            .foregroundStyle(model.draft.isEmpty ? muted : pearl)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityLabel("Provisional transcript")
+                            .accessibilityValue(model.draft.isEmpty ? "Listening" : model.draft)
+                        Color.clear.frame(height: 1).id("draft-end").accessibilityHidden(true)
+                    }
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 6)
+                }
+                .onScrollPhaseChange { _, phase in
+                    if phase == .interacting { watchingDraft = false }
+                }
+                .onChange(of: model.draft, initial: true) { _, words in
+                    guard !words.isEmpty else { return }
+                    model.viewUpdated("draft")
+                    if watchingDraft { proxy.scrollTo("draft-end", anchor: .bottom) }
+                }
+                .overlay(alignment: .bottom) {
+                    if !watchingDraft && !model.draft.isEmpty {
+                        Button {
+                            watchingDraft = true
+                            proxy.scrollTo("draft-end", anchor: .bottom)
+                        } label: {
+                            Label("Latest words", systemImage: "arrow.down")
+                                .font(.subheadline.weight(.semibold))
+                                .padding(.horizontal, 15)
+                                .frame(minHeight: 44)
+                        }
+                        .buttonStyle(.plain)
+                        .glassEffect(.regular.interactive(), in: .capsule)
+                    }
+                }
+            }
+            VStack(spacing: 20) {
+                if model.usesLegacyCount && model.seconds >= 330 {
+                    Text("Recording stops at 06:00").font(.footnote.weight(.medium)).foregroundStyle(warning)
+                }
+                PearlMeter(level: model.meter, still: reduceMotion)
+                primary("Stop", symbol: "stop.fill") { model.stop() }
+                    .frame(maxWidth: 218)
+                    .accessibilityHint("Finish this recording and prepare the transcript.")
+            }
+            .padding(.top, 22).padding(.bottom, 10)
+        }
+        .frame(maxWidth: 680)
+    }
+
+    private var progress: some View {
+        VStack(spacing: 16) {
+            ProgressView().controlSize(.regular)
+            Text(model.subtitle).font(.title3.weight(.medium)).multilineTextAlignment(.center)
+            if model.phase == .processing { waitIndicator }
+        }
+        .padding(.horizontal, 24)
+    }
+
+    private var waitIndicator: some View {
+        TimelineView(.periodic(from: .now, by: 0.25)) { _ in
+            if let elapsed = model.waitSinceStop {
+                Text(String(format: "%.1f s since Stop", elapsed))
+                    .font(.footnote.monospacedDigit())
+                    .foregroundStyle(muted)
+            }
+        }
+    }
+
+    private var failure: some View {
+        VStack(spacing: 14) {
+            empty("Meeting interrupted", model.subtitle)
+            if model.canRetry {
+                primary("Retry analysis", symbol: "arrow.clockwise") { model.retry() }
+            }
+            Button("Back to meetings") { model.ready() }
+                .font(.headline).frame(minHeight: 44)
+        }
+        .padding(.horizontal, 20)
+        .padding(.bottom, 10)
+        .frame(maxWidth: 520)
+    }
+
+    private func message(_ text: String) -> some View {
+        Label(text, systemImage: "exclamationmark.circle")
+            .font(.subheadline.weight(.medium))
+            .foregroundStyle(warning)
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 14)
             .padding(.vertical, 11)
-            .background(color.opacity(0.09), in: .rect(cornerRadius: 15))
-            .accessibilityElement(children: .combine)
-            .accessibilityAddTraits(partial ? .isHeader : .isStaticText)
+            .background(warning.opacity(0.085), in: RoundedRectangle(cornerRadius: 16))
     }
 
-    private var live: some View {
-        VStack(spacing: 16) {
-            Label(model.seconds > 0 ? "Recording" : "Starting microphone", systemImage: "circle.fill")
-                .font(.headline)
-                .foregroundStyle(palette.recording)
-                .accessibilityAddTraits(.isHeader)
-            timer
-            VoiceWave(samples: samples, tint: palette.accent)
-                .frame(height: 72)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 12) {
-                Label("Live draft", systemImage: "text.alignleft")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(palette.accent)
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        Text(model.draft.isEmpty ? "Listening…" : model.draft)
-                            .font(.title3)
-                            .lineSpacing(4)
-                            .foregroundStyle(model.draft.isEmpty ? palette.muted : .primary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Color.clear.frame(height: 1).id("latest-draft").accessibilityHidden(true)
-                    }
-                    .frame(height: typeSize.isAccessibilitySize ? 220 : 160)
-                    .scrollBounceBehavior(.basedOnSize)
-                    .onChange(of: model.draft, initial: true) { _, _ in
-                        proxy.scrollTo("latest-draft", anchor: .bottom)
+    // MARK: Meeting detail
+
+    private var currentMeeting: MeetingListItem? {
+        model.history.first { $0.id == model.meetingID }
+    }
+
+    private var detail: some View {
+        VStack(spacing: 0) {
+            detailHeader
+            if model.isPartial {
+                message("Partial meeting. Some words may be missing.")
+                    .padding(.horizontal, 18).padding(.bottom, 8)
+            }
+            if page == .transcript { timeline } else { notes }
+        }
+        .frame(maxWidth: 720, maxHeight: .infinity)
+        .safeAreaInset(edge: .bottom, spacing: 0) { detailDock }
+    }
+
+    private var detailHeader: some View {
+        HStack(spacing: 12) {
+            circle("chevron.left", "Back") { model.ready() }
+            VStack(alignment: .leading, spacing: 2) {
+                if let item = currentMeeting {
+                    Text(item.date.formatted(date: .abbreviated, time: .shortened))
+                        .font(.subheadline.weight(.semibold))
+                } else {
+                    Text("Meeting").font(.headline)
+                }
+                let voices = model.voices == 1 ? "1 speaker" : "\(model.voices) speakers"
+                Text(model.voices == 0 ? Display.clock(model.seconds) : "\(Display.clock(model.seconds))  ·  \(voices)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(muted)
+            }
+            .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+            Spacer(minLength: 0)
+            if model.canUndo {
+                circle("arrow.uturn.backward", "Undo last edit") {
+                    followsInitialResults = false
+                    returnToNote = nil
+                    model.undo()
+                }
+            }
+            Menu {
+                if !model.isPartial {
+                    Button("Refresh notes", systemImage: "arrow.clockwise") { regenerate() }
+                        .disabled(model.notesBusy)
+                }
+                let present = Set(model.lines.map(\.person))
+                let assigned = labels.filter { present.contains($0) }
+                if !assigned.isEmpty {
+                    Menu("Rename this speaker", systemImage: "person.crop.circle") {
+                        ForEach(assigned, id: \.self) { id in
+                            Button(name(id)) { rename(id) }
+                        }
                     }
                 }
-                Text("The latest words appear here. Speaker labels come after you stop.")
-                    .font(.footnote)
-                    .foregroundStyle(palette.muted)
-            }
-            .padding(20)
-            .background(palette.card, in: .rect(cornerRadius: 22))
-        }
-        .frame(maxWidth: .infinity)
-    }
-
-    private var timer: some View {
-        Text(clock(model.seconds))
-            .font(.system(.largeTitle, design: .rounded, weight: .semibold))
-            .fontWidth(.expanded)
-            .monospacedDigit()
-            .minimumScaleFactor(0.6)
-            .lineLimit(1)
-            .accessibilityLabel("Meeting duration")
-            .accessibilityValue(clock(model.seconds))
-    }
-
-    private var progress: some View {
-        VStack(spacing: 18) {
-            ProgressView().controlSize(.large)
-            if model.phase == .processing { waitIndicator }
-            Text(model.subtitle)
-                .font(.headline)
-                .multilineTextAlignment(.center)
-                .accessibilityAddTraits(.isHeader)
-            if model.phase == .processing {
-                Text("Keep Buddy Notes open while your iPhone works.")
-                    .foregroundStyle(palette.muted)
-                    .multilineTextAlignment(.center)
-            }
-        }
-        .padding(.top, 46)
-        .frame(maxWidth: .infinity)
-    }
-
-    private var problem: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Label("Meeting interrupted", systemImage: "exclamationmark.circle")
-                .font(.title2.bold()).foregroundStyle(palette.warning)
-            Text(model.subtitle).fixedSize(horizontal: false, vertical: true)
-            Button("Back to setup") { model.ready() }.frame(minHeight: 44)
-        }
-    }
-
-    private var controls: some View {
-        let retry = model.phase == .failed && model.canRetry
-        let unavailable = !recording && !retry && !model.canRecord
-        let stopping = recording
-        let title = stopping ? "Stop" : retry ? "Retry analysis" : "Record"
-        let symbol = recording ? "stop.fill" : retry ? "arrow.clockwise" : "mic.fill"
-        let hint = recording ? "Finish recording and prepare the transcript."
-            : retry ? "Use the existing recording." : "Start only with everyone’s permission."
-        return VStack(spacing: 10) {
-            if retry {
-                Text("Retry with the audio retained on this iPhone.")
-                    .font(.footnote)
-                    .foregroundStyle(palette.muted)
-            } else if atRecordingLimit {
-                Label("Recording stops at 06:00", systemImage: "timer")
-                    .font(.footnote.bold())
-                    .foregroundStyle(palette.warning)
-                    .accessibilityAddTraits(.isStaticText)
-            } else if !typeSize.isAccessibilitySize {
-                Text(recording ? "Keep the app open as you speak." : "Record only with everyone’s permission.")
-                    .font(.footnote)
-                    .foregroundStyle(palette.muted)
-            }
-            Button {
-                if stopping {
-                    model.stop()
-                } else if retry {
-                    model.retry()
-                } else {
-                    guard model.canRecord, model.phase == .idle || model.phase == .failed else { return }
-                    if model.phase == .failed { model.ready() }
-                    model.start()
+                if let item = currentMeeting {
+                    Button("Delete meeting", systemImage: "trash", role: .destructive) {
+                        pendingDeletion = item
+                    }
                 }
             } label: {
-                Label(title, systemImage: symbol)
-                    .font(.title3.bold())
-                    .padding(.vertical, 16)
-                    .frame(maxWidth: .infinity, minHeight: 60)
-                    .foregroundStyle(Color.white)
-                    .background(recording ? palette.stopButton : palette.recordButton, in: Capsule())
+                Image(systemName: "ellipsis").font(.headline)
+                    .frame(width: 44, height: 44).contentShape(Circle())
             }
             .buttonStyle(.plain)
-            .disabled(unavailable)
-            .opacity(unavailable ? 0.52 : 1)
-            .accessibilityHint(Text(unavailable ? model.readiness : hint))
+            .glassEffect(.regular.interactive(), in: .circle)
+            .accessibilityLabel("Meeting options")
         }
-        .frame(maxWidth: 580)
-        .padding(.horizontal, 20)
-        .padding(.vertical, 10)
-        .frame(maxWidth: .infinity)
-        .background(palette.paper)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 12)
     }
 
-    // MARK: Meeting review
+    private var detailDock: some View {
+        HStack(spacing: 3) {
+            ForEach(Page.allCases, id: \.self) { option in
+                let selected = page == option
+                Button {
+                    followsInitialResults = false
+                    reviewOnly = false
+                    evidenceIDs = []
+                    page = option
+                } label: {
+                    Text(option.rawValue)
+                        .font(.subheadline.weight(.semibold))
+                        .multilineTextAlignment(.center)
+                        .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+                        .foregroundStyle(selected ? pearl : Color(white: 0.78))
+                        .frame(maxWidth: .infinity, minHeight: 46)
+                        .padding(.vertical, 1)
+                        .background(selected ? Color.white.opacity(0.16) : Color.clear, in: .capsule)
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
+        .padding(5)
+        .glassEffect(.regular.interactive(), in: .capsule)
+        .frame(maxWidth: 440)
+        .padding(.horizontal, 18).padding(.top, 8).padding(.bottom, 8)
+        .frame(maxWidth: .infinity)
+        .background(dockBackground)
+    }
 
-    private var resultPages: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 4) {
-                ForEach(Page.allCases, id: \.self) { item in
-                    let selected = page == item
-                    Button {
-                        followsInitialResults = false
-                        if item != page {
-                            evidenceIDs = []
-                            reviewOnly = false
-                            page = item
-                        }
-                    } label: {
-                        Text(item.rawValue)
-                            .font(.subheadline.weight(.semibold))
-                            .dynamicTypeSize(...DynamicTypeSize.accessibility2)
-                            .multilineTextAlignment(.center)
-                            .padding(.vertical, 8)
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                            .foregroundStyle(selected ? Color.primary : palette.muted)
-                            .background(selected ? palette.selectedTab : .clear, in: .rect(cornerRadius: 13))
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(selected ? .isSelected : [])
+    private func regenerate() {
+        followsInitialResults = false
+        returnToNote = nil
+        evidenceIDs = []
+        reviewOnly = false
+        page = .summary
+        model.regenerateNotes()
+    }
+
+    @ViewBuilder
+    private var noteStatus: some View {
+        if model.notesBusy {
+            HStack(spacing: 12) {
+                ProgressView().controlSize(.small)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(model.notesStatus).font(.subheadline.weight(.medium))
+                    waitIndicator
                 }
             }
-            .padding(4)
-            .background(.secondary.opacity(0.12), in: .rect(cornerRadius: 17))
-            .padding(.horizontal, 18)
-            .padding(.vertical, 4)
-
-            if model.isPartial {
-                notice(typeSize.isAccessibilitySize ? "Partial meeting" : "Partial meeting. Check the transcript for gaps.", partial: true)
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 4)
-            }
-            if page == .notes {
-                notePage
-            } else {
-                timeline
+            .foregroundStyle(muted)
+            .accessibilityElement(children: .combine)
+        } else if !notesReady && !model.isPartial {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(model.notesStatus.isEmpty ? "Notes unavailable. The transcript is saved." : model.notesStatus)
+                    .font(.subheadline)
+                    .foregroundStyle(muted)
+                Button { regenerate() } label: {
+                    Label("Retry notes", systemImage: "arrow.clockwise")
+                        .font(.subheadline.weight(.semibold)).frame(minHeight: 44)
+                }
             }
         }
-        .frame(maxWidth: 680)
-        .frame(maxWidth: .infinity)
     }
 
-    private var notePage: some View {
+    @ViewBuilder
+    private var reviewBanner: some View {
+        let count = flagged.count
+        if count > 0 && !reviewOnly && evidenceIDs.isEmpty {
+            Button {
+                followsInitialResults = false
+                returnToNote = nil
+                reviewOnly = true
+                page = .transcript
+            } label: {
+                HStack(spacing: 11) {
+                    Image(systemName: "exclamationmark.circle")
+                    Text(count == 1 ? "1 turn needs review" : "\(count) turns need review")
+                        .font(.subheadline.weight(.medium))
+                    Spacer(minLength: 4)
+                    Image(systemName: "chevron.right").font(.caption.weight(.semibold))
+                }
+                .foregroundStyle(warning)
+                .padding(.horizontal, 14)
+                .frame(minHeight: 46)
+                .background(warning.opacity(0.085), in: RoundedRectangle(cornerRadius: 15))
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Review uncertain words and speaker labels.")
+        }
+    }
+
+    private var notes: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                // Mount the one validated revision together, including actions
-                // below the fold, before reporting a notes screen update.
-                VStack(alignment: .leading, spacing: 14) {
-                    meetingInfo
-                    noteStatus
-                    if let notes = model.notesPanel {
-                        noteSections(notes)
+                VStack(alignment: .leading, spacing: 19) {
+                    if page == .summary, let item = currentMeeting {
+                        Text(title(item))
+                            .font(.title.bold()).tracking(-0.7)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityAddTraits(.isHeader)
+                    } else {
+                        Text(page.rawValue)
+                            .font(.title.bold()).tracking(-0.7)
+                            .accessibilityAddTraits(.isHeader)
                     }
-                    processingDetails
+                    reviewBanner
+                    noteStatus
+                    if model.isPartial {
+                        Text("Only the transcript is available for this meeting.")
+                            .font(.body).foregroundStyle(muted)
+                        Button("Show transcript") { page = .transcript }.frame(minHeight: 44)
+                    } else if let summary = model.notesPanel {
+                        noteSections(summary)
+                    }
+                    if page == .summary { processingDetails }
                 }
-                .padding(.horizontal, 18)
-                .padding(.vertical, 14)
+                .padding(.horizontal, 22).padding(.vertical, 16)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .id(page)
             .onAppear {
-                if model.notesPanel != nil { displayed("notes") }
-                guard let index = returnToNote else { return }
+                if page == .summary && model.notesPanel != nil { displayed("notes") }
+                guard let index = returnToNote, let entries = model.notesPanel?.items,
+                      entries.indices.contains(index) else { return }
                 returnToNote = nil
-                guard let entries = model.notesPanel?.items, entries.indices.contains(index) else { return }
                 Task { @MainActor in
                     await Task.yield()
                     proxy.scrollTo(index, anchor: .top)
@@ -712,298 +993,198 @@ struct MeetingScreen: View {
         }
     }
 
-    private var meetingInfo: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            let number = model.voices
-            let countText = number == 1 ? "1 voice" : "\(number) voices"
-            Text("\(model.reviewing ? "Saved meeting" : "Meeting") · \(clock(model.seconds)) · \(countText)")
-                .font(.subheadline.weight(.semibold)).monospacedDigit()
-                .foregroundStyle(palette.muted)
-            if !flagged.isEmpty || (model.usesLegacyCount && number != model.count) {
-                Button {
-                    followsInitialResults = false
-                    evidenceIDs = []
-                    returnToNote = nil
-                    reviewOnly = !flagged.isEmpty
-                    page = .transcript
-                } label: {
-                    HStack(spacing: 10) {
-                        Image(systemName: "person.crop.circle.badge.questionmark")
-                        let count = flagged.count
-                        Text(count == 0 ? "Check the number of voices" :
-                            count == 1 ? "Review 1 turn" : "Review \(count) turns")
-                            .font(.subheadline.weight(.semibold))
-                        Spacer(minLength: 0)
-                        Image(systemName: "chevron.right").font(.caption.bold())
+    @ViewBuilder
+    private func noteSections(_ summary: MeetingSummary) -> some View {
+        let groups = Dictionary(grouping: summary.items.indices) { i in
+            Display.group(summary.items[i], in: model.lines, speakerIDs: labels, partial: model.isPartial)
+        }
+        let overview = Display.sources(summary.citedRows ?? [], in: model.lines)
+        let uncertain = Set((groups[.review] ?? []).flatMap { summary.items[$0].evidence })
+        let tentative = overview.contains { uncertain.contains($0) || Display.reviewMessage(model.lines[$0 - 1]) != nil }
+        let order: [Group] = page == .tasks ? [.actions, .open, .review] : Group.allCases
+        if page == .summary && !tentative && !overview.isEmpty {
+            summaryText(summary, ids: overview)
+        }
+        if page == .tasks && (groups[.actions] ?? []).isEmpty && (groups[.open] ?? []).isEmpty {
+            Text("No confirmed tasks.").font(.body).foregroundStyle(muted)
+        }
+        ForEach(order, id: \.self) { group in
+            let indices = (groups[group] ?? []).filter { i in
+                page != .tasks || group != .review || Display.taskLike(summary.items[i])
+            }
+            let disputedOverview = page == .summary && group == .review && tentative && !overview.isEmpty
+            if !indices.isEmpty || disputedOverview {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(group.rawValue)
+                        .font(.title3.weight(.semibold)).tracking(-0.35)
+                        .foregroundStyle(group == .review ? warning : pearl)
+                        .accessibilityAddTraits(.isHeader)
+                        .padding(.bottom, 3)
+                    if disputedOverview { summaryText(summary, ids: overview).padding(.vertical, 10) }
+                    ForEach(indices, id: \.self) { index in
+                        let note = summary.items[index]
+                        let ids = Display.sources(note.evidence, in: model.lines)
+                        if indices.first != index { Divider() }
+                        if ids.isEmpty {
+                            message("Supporting turns unavailable. Check the transcript.")
+                        } else {
+                            taskRow(note, responsible: owner(note),
+                                    link: sourceLabel(ids)) {
+                                showSources(ids, from: index)
+                            }
+                            .id(index)
+                        }
                     }
-                    .foregroundStyle(palette.warning)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 12)
-                    .frame(minHeight: 44)
-                    .background(palette.warning.opacity(0.09), in: .rect(cornerRadius: 16))
                 }
-                .buttonStyle(.plain)
             }
         }
+    }
+
+    private func summaryText(_ summary: MeetingSummary, ids: [Int]) -> some View {
+        let text = summary.overview.split(whereSeparator: \.isWhitespace).dropLast(ids.count).joined(separator: " ")
+        return Button { showSources(ids, from: nil) } label: {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(text).font(.body).lineSpacing(4)
+                    .fixedSize(horizontal: false, vertical: true)
+                sourceLink(sourceLabel(ids))
+            }
+            .multilineTextAlignment(.leading)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint("Open all supporting turns.")
+    }
+
+    private func sourceCount(_ count: Int) -> String {
+        count == 1 ? "1 source" : "\(count) sources"
+    }
+
+    private func sourceLabel(_ ids: [Int]) -> String {
+        guard let first = ids.first, model.lines.indices.contains(first - 1) else { return "Sources" }
+        return "\(sourceCount(ids.count))  ·  \(stamp(model.lines[first - 1]))"
+    }
+
+    private func sourceLink(_ text: String) -> some View {
+        HStack(spacing: 5) {
+            Text(text).font(.caption.weight(.medium)).monospacedDigit()
+            Image(systemName: "arrow.up.right").font(.caption2.weight(.medium)).accessibilityHidden(true)
+        }
+        .foregroundStyle(muted)
+    }
+
+    private func showSources(_ ids: [Int], from note: Int?) {
+        let linked = Display.citedTurnIDs(ids, in: model.lines)
+        guard !linked.isEmpty else { return }
+        followsInitialResults = false
+        reviewOnly = false
+        returnToNote = note
+        evidenceIDs = linked
+        page = .transcript
+    }
+
+    private func taskRow(_ note: SummaryEntry, responsible: String?,
+                         link: String, open: @escaping () -> Void) -> some View {
+        let metadata = Display.taskInfo(note, owner: responsible)
+        return VStack(alignment: .leading, spacing: 2) {
+            Button(action: open) {
+                VStack(alignment: .leading, spacing: 7) {
+                    Text(note.text)
+                        .font(.body).lineSpacing(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if !metadata.isEmpty {
+                        Text(metadata)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(note.dateNeedsReview == true ? warning : Color(white: 0.8))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(link)
+            .accessibilityHint("Open all supporting turns.")
+            HStack(alignment: .center, spacing: 4) {
+                Button(action: open) {
+                    sourceLink(link).frame(minHeight: 44, alignment: .leading)
+                }
+                .buttonStyle(.plain)
+                .accessibilityHidden(true)
+                Spacer(minLength: 3)
+            }
+        }
+        .padding(.top, 12)
+        .padding(.bottom, 3)
     }
 
     @ViewBuilder
     private var processingDetails: some View {
-        let details = model.details.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        if !details.isEmpty || performanceText != nil {
+        if !model.details.isEmpty || model.visibleElapsed != nil || model.realTime != nil || model.elapsed != nil {
             DisclosureGroup {
-                VStack(alignment: .leading, spacing: 8) {
-                    if let times = performanceText {
-                        Text(times)
+                VStack(alignment: .leading, spacing: 7) {
+                    if let finish = model.visibleElapsed, !model.isPartial {
+                        Text(String(format: "First complete notes · %.2f s after Stop", finish))
                     }
-                    ForEach(Array(details.enumerated()), id: \.offset) { _, text in
-                        Text(text)
+                    if let draft = model.realTime {
+                        Text(String(format: "First draft · %.2f s", draft))
+                    }
+                    if let transcript = model.elapsed {
+                        Text(String(format: "Labelled transcript · %.2f s after Stop", transcript))
+                    }
+                    ForEach(Array(model.details.enumerated()), id: \.offset) { _, value in
+                        Text(value)
                     }
                 }
-                .font(.footnote.monospacedDigit())
-                .foregroundStyle(palette.muted)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.bottom, 8)
+                .font(.footnote.monospacedDigit()).foregroundStyle(muted)
             } label: {
-                Label("Processing details", systemImage: "info.circle")
-                    .font(.subheadline.weight(.medium))
-                    .frame(minHeight: 44)
-            }
-            .padding(.horizontal, 14)
-            .background(palette.card, in: .rect(cornerRadius: 15))
-        }
-    }
-
-    private var noteStatus: some View {
-        let usable = !(model.notesPanel?.citedRows?.isEmpty ?? true)
-        let retry = !model.notesBusy && !model.isPartial && !usable
-        let fallback = model.notesPanel == nil ? "Notes unavailable." : "Notes available"
-        let firstResult = usable && !model.notesBusy && !model.isPartial && model.visibleElapsed != nil
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 10) {
-                if model.notesBusy { ProgressView() }
-                Text(firstResult && !model.canUndo ? "Notes ready" : (model.notesStatus.isEmpty ? fallback : model.notesStatus))
-                    .font(.subheadline)
-                    .foregroundStyle(palette.muted)
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 0)
-                if !model.notesBusy && !model.isPartial {
-                    Button {
-                        returnToNote = nil
-                        followsInitialResults = false
-                        if retry && page == .transcript {
-                            evidenceIDs = []
-                            reviewOnly = false
-                            page = .notes
-                        }
-                        model.regenerateNotes()
-                    } label: {
-                        if retry {
-                            Text("Retry notes")
-                                .font(.subheadline.bold())
-                                .frame(minWidth: 68, minHeight: 44)
-                        } else {
-                            Image(systemName: "arrow.clockwise")
-                                .font(.headline)
-                                .padding(4)
-                                .frame(minWidth: 44, minHeight: 44)
-                                .background(palette.accent.opacity(0.09), in: Circle())
-                        }
-                    }
-                    .accessibilityLabel(retry ? "Retry notes on this iPhone" : "Refresh notes")
-                }
-            }
-            if model.notesBusy {
-                waitIndicator
-            } else if firstResult, let duration = model.visibleElapsed {
-                Text(String(format: "First complete notes · %.2f s from Stop to screen update", duration))
-                    .font(.footnote.monospacedDigit().weight(.medium))
-                    .foregroundStyle(palette.accent)
+                Text("Processing details").font(.subheadline.weight(.medium))
+                    .foregroundStyle(muted).frame(minHeight: 44)
             }
         }
     }
 
-    @ViewBuilder
-    private func noteSections(_ notes: MeetingSummary) -> some View {
-        let groups = Dictionary(grouping: notes.items.indices) { index in
-            MeetingPresentation.group(notes.items[index], in: model.lines,
-                                      speakerIDs: labels, partial: model.isPartial)
-        }
-        let overviewIDs = MeetingPresentation.sources(notes.citedRows ?? [], in: model.lines)
-        let reviewIDs = Set((groups[.review] ?? []).flatMap { notes.items[$0].evidence })
-        let overviewUncertain = model.isPartial || overviewIDs.contains {
-            reviewIDs.contains($0) || uncertain(model.lines[$0 - 1])
-        }
-        if !overviewIDs.isEmpty && !overviewUncertain {
-            overview(notes.overview, ids: overviewIDs)
-        }
-        ForEach(MeetingPresentation.Group.allCases, id: \.self) { group in
-            let indices = groups[group] ?? []
-            let hasOverview = group == .review && overviewUncertain && !overviewIDs.isEmpty
-            if !indices.isEmpty || hasOverview {
-                Text(group.rawValue)
-                    .font(.headline)
-                    .foregroundStyle(group == .review ? palette.warning : Color.primary)
-                    .padding(.top, 4)
-                    .accessibilityAddTraits(.isHeader)
-                if hasOverview { overview(notes.overview, ids: overviewIDs) }
-                ForEach(indices, id: \.self) { index in
-                    noteCard(notes.items[index], index: index, group: group).id(index)
-                }
-            }
-        }
-    }
-
-    private func overview(_ summary: String, ids: [Int]) -> some View {
-        let words = summary.split(whereSeparator: \.isWhitespace).dropLast(ids.count)
-        return Button {
-            showSources(ids, from: nil)
-        } label: {
-            VStack(alignment: .leading, spacing: 8) {
-                Text(words.joined(separator: " "))
-                    .font(.title3.weight(.medium))
-                    .lineSpacing(3)
-                    .fixedSize(horizontal: false, vertical: true)
-                sourceLabel(ids)
-            }
-            .multilineTextAlignment(.leading)
-            .padding(.vertical, 4)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityHint("Open every supporting turn in the transcript.")
-    }
-
-    private func showSources(_ ids: [Int], from note: Int?) {
-        let linked = MeetingPresentation.citedTurnIDs(ids, in: model.lines)
-        guard !linked.isEmpty else { return }
-        followsInitialResults = false
-        reviewOnly = false
-        evidenceIDs = linked
-        returnToNote = note
-        page = .transcript
-    }
-
-    private func sourceLabel(_ ids: [Int]) -> some View {
-        let count = ids.count
-        let text = count == 1 ? "1 source" : "\(count) sources"
-        let start = ids.first.flatMap { id in
-            model.lines.indices.contains(id - 1) ? stamp(model.lines[id - 1]) : nil
-        }
-        return Label(start.map { "\(text) · \($0)" } ?? text, systemImage: "text.quote")
-            .font(.footnote.monospacedDigit().weight(.semibold))
-            .foregroundStyle(palette.accent)
-    }
-
-    private func noteCard(_ note: SummaryEntry, index: Int, group: MeetingPresentation.Group) -> some View {
-        let ids = MeetingPresentation.sources(note.evidence, in: model.lines)
-        let review = group == .review
-        let type = note.category.lowercased()
-        let owner = model.ownerName(note)
-        let date = MeetingPresentation.date(note)
-        let isAction = type == "task" || type == "action"
-        let isOpen = type == "open"
-        return Button { showSources(ids, from: index) } label: {
-            VStack(alignment: .leading, spacing: 10) {
-                if review {
-                    Label("Needs review", systemImage: "exclamationmark.circle.fill")
-                        .font(.subheadline.bold())
-                        .foregroundStyle(palette.warning)
-                }
-                if !ids.isEmpty {
-                    Text(note.text)
-                        .lineSpacing(3)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if let owner, !owner.isEmpty {
-                        Label(review && note.dateNeedsReview != true ? "Check owner · \(owner)" : owner, systemImage: "person.fill")
-                            .font(.subheadline.weight(.medium))
-                    } else if isOpen {
-                        Label("Unassigned", systemImage: "person.crop.circle.badge.questionmark")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(palette.warning)
-                    } else if isAction {
-                        Label("Owner needs review", systemImage: "person.crop.circle.badge.questionmark")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(palette.warning)
-                    }
-                    if isAction || isOpen || note.dateNeedsReview == true || note.due != nil {
-                        Label(date, systemImage: "calendar")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(note.dateNeedsReview == true ? palette.warning : palette.muted)
-                            .accessibilityLabel("Due date, \(date)")
-                    }
-                    Divider()
-                    HStack(alignment: .center, spacing: 8) {
-                        sourceLabel(ids)
-                        Spacer(minLength: 0)
-                        Image(systemName: "arrow.up.right").font(.caption.bold())
-                            .foregroundStyle(palette.accent).accessibilityHidden(true)
-                    }
-                } else {
-                    Text("The supporting turns are unavailable. Check the transcript.")
-                        .foregroundStyle(palette.warning)
-                }
-            }
-            .multilineTextAlignment(.leading)
-            .padding(17)
-            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-            .background(palette.card, in: .rect(cornerRadius: 20))
-            .overlay {
-                if review {
-                    RoundedRectangle(cornerRadius: 20)
-                        .stroke(palette.warning.opacity(0.55), lineWidth: 1)
-                        .allowsHitTesting(false)
-                }
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(ids.isEmpty)
-        .accessibilityHint(ids.isEmpty ? "" : "Open every supporting turn in the transcript.")
-    }
+    // MARK: Source-linked transcript
 
     private var visibleRows: [Int] {
-        if !evidenceIDs.isEmpty { return MeetingPresentation.rowIndices(evidenceIDs, in: model.lines) }
+        if !evidenceIDs.isEmpty { return Display.rowIndices(evidenceIDs, in: model.lines) }
         return reviewOnly ? flagged : Array(model.lines.indices)
     }
 
     private var timeline: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 10) {
+        let rows = visibleRows
+        return ScrollView {
+            LazyVStack(alignment: .leading, spacing: 15) {
                 if model.isPartial {
                     ForEach(Array(model.gaps.enumerated()), id: \.offset) { _, gap in
-                        Text(gap)
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(palette.warning)
-                            .fixedSize(horizontal: false, vertical: true)
+                        Text(gap).font(.subheadline.weight(.medium)).foregroundStyle(warning)
                     }
                 }
-                if model.notesBusy || (!model.isPartial && (model.notesPanel?.citedRows?.isEmpty ?? true)) {
-                    noteStatus
-                }
-                if evidenceIDs.isEmpty {
-                    if !followsInitialResults || (transcriptShown && !model.notesBusy) { timelineTools }
-                } else {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(evidenceIDs.count == 1 ? "Supporting turn" : "\(evidenceIDs.count) supporting turns")
-                            .font(.headline).accessibilityAddTraits(.isHeader)
-                        Button("Show full transcript") {
+                noteStatus
+                if !evidenceIDs.isEmpty || reviewOnly {
+                    HStack(spacing: 10) {
+                        Text(reviewOnly ? "Needs review" : sourceCount(evidenceIDs.count))
+                            .font(.subheadline.weight(.semibold))
+                            .accessibilityAddTraits(.isHeader)
+                        Spacer()
+                        Button("Full transcript") {
                             evidenceIDs = []
                             reviewOnly = false
                         }
-                        .frame(minHeight: 44)
+                        .font(.subheadline).frame(minHeight: 44)
                     }
+                } else {
+                    reviewBanner
                 }
-                let rows = visibleRows
                 if rows.isEmpty {
-                    Text(reviewOnly ? "No more flagged turns." : "No matching turns.")
-                        .foregroundStyle(palette.muted)
-                        .padding(.vertical)
+                    Text(reviewOnly ? "No more turns need review." : "No matching turns.")
+                        .foregroundStyle(muted)
                 }
                 ForEach(rows, id: \.self) { index in
                     if model.lines.indices.contains(index) {
-                        timelineRow(index, line: model.lines[index])
+                        transcriptTurn(model.lines[index], at: index)
                             .id(model.lines[index].id)
                             .onAppear {
                                 if rows.first == index { displayed("transcript") }
@@ -1011,8 +1192,7 @@ struct MeetingScreen: View {
                     }
                 }
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 14)
+            .padding(.horizontal, 23).padding(.vertical, 10)
         }
         .id(evidenceIDs)
         .onScrollPhaseChange { _, phase in
@@ -1020,200 +1200,168 @@ struct MeetingScreen: View {
         }
     }
 
-    private var timelineTools: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            let present = Set(model.lines.map(\.person))
-            let assigned = labels.filter { present.contains($0) }
-            if !assigned.isEmpty {
-                Text("Rename this speaker")
-                    .font(.headline).accessibilityAddTraits(.isHeader)
-                let minimum: CGFloat = typeSize.isAccessibilitySize ? 260 : 103
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: minimum), alignment: .leading)],
-                          alignment: .leading, spacing: 6) {
-                    ForEach(assigned, id: \.self) { speaker in
-                        Button { editName(speaker) } label: {
-                            HStack(spacing: 5) {
-                                badge(token(speaker))
-                                Text(model.aliases[speaker] ?? "Name")
-                                    .font(.subheadline.weight(.medium))
-                                    .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
-                            }
-                            .padding(.leading, 7)
-                            .padding(.trailing, 10)
-                            .frame(minHeight: 44)
-                            .background(palette.card, in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Rename \(speakerChoice(speaker)) in this meeting")
-                    }
-                }
-                Text("Names apply throughout this meeting. Tap a speaker below to change one turn. Tap words to edit.")
-                    .font(.footnote).foregroundStyle(palette.muted)
-            }
-            if !flagged.isEmpty || reviewOnly {
-                Button {
-                    followsInitialResults = false
-                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
-                        reviewOnly.toggle()
-                    }
-                } label: {
-                    Label(reviewOnly ? "Show all turns" : "Review flagged turns (\(flagged.count))",
-                          systemImage: reviewOnly ? "text.alignleft" : "line.3.horizontal.decrease.circle")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(minHeight: 44)
-                }
-            }
-        }
-        .padding(.bottom, 6)
-    }
-
-    private var performanceText: String? {
-        var values: [String] = []
-        if let first = model.realTime {
-            values.append(String(format: "First draft %.1f s", first))
-        }
-        if let finish = model.elapsed {
-            values.append(String(format: "Transcript %.1f s after stop", finish))
-        }
-        return values.isEmpty ? nil : values.joined(separator: " · ")
-    }
-
-    private func timelineRow(_ index: Int, line: ReviewLine) -> some View {
-        let focused = evidenceIDs.contains(line.id)
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .center, spacing: 8) {
-                Menu {
-                    Section("Change this turn") {
-                        ForEach(labels + ["?"], id: \.self) { speaker in
-                            Button {
-                                returnToNote = nil
-                                followsInitialResults = false
-                                model.relabel(index, as: speaker)
-                            } label: {
-                                if line.person == speaker {
-                                    Label(speakerChoice(speaker), systemImage: "checkmark")
-                                } else {
-                                    Text(speakerChoice(speaker))
-                                }
-                            }
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 7) {
-                        badge(token(line.person))
-                        Text(name(line.person)).font(.subheadline.bold())
-                        Image(systemName: "chevron.down").font(.caption2.bold())
-                    }
-                    .foregroundStyle(palette.speaker(token(line.person)))
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
-                }
-                .accessibilityLabel("Change this turn. Currently \(speakerChoice(line.person))")
-                .simultaneousGesture(TapGesture().onEnded { followsInitialResults = false })
-                Spacer(minLength: 0)
+    private func transcriptTurn(_ line: ReviewLine, at index: Int) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .center, spacing: 12) {
+                speakerMenu(line)
+                Spacer(minLength: 4)
                 Text(stamp(line))
-                    .font(.footnote.monospacedDigit().weight(.medium))
+                    .font(.footnote.weight(.medium)).monospacedDigit()
+                    .foregroundStyle(muted)
                     .multilineTextAlignment(.trailing)
-                    .frame(maxWidth: typeSize.isAccessibilitySize ? 125 : 105, alignment: .trailing)
                     .layoutPriority(1)
-                    .dynamicTypeSize(...DynamicTypeSize.accessibility1)
-                    .foregroundStyle(palette.muted)
             }
-            if let reason = MeetingPresentation.reviewMessage(line) {
-                Label(reason, systemImage: "exclamationmark.circle.fill")
-                    .font(.footnote.bold()).foregroundStyle(palette.warning)
+            if let reason = Display.reviewMessage(line) {
+                Label(reason, systemImage: "exclamationmark.circle")
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(warning)
+                    .padding(.bottom, 7)
+            } else if reviewOnly {
+                Text("Linked to a note that needs review")
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(warning)
+                    .padding(.bottom, 7)
             }
             Button {
+                guard let meeting = model.meetingID else { return }
                 followsInitialResults = false
-                editing = EditRequest(target: .phrase(index), initial: line.text,
+                editing = EditRequest(meeting: meeting, target: .phrase(line.id), initial: line.text,
                                       confirmsWording: line.uncertainWords)
             } label: {
                 Text(line.text)
-                    .lineSpacing(3)
-                    .multilineTextAlignment(.leading)
+                    .font(.body.weight(.regular))
+                    .lineSpacing(4)
                     .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .topLeading)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityHint(line.uncertainWords ? "Confirm or edit these words." : "Edit this line of the transcript.")
-            editHistory(index: index)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background(palette.card, in: .rect(cornerRadius: 18))
-        .overlay {
-            if focused {
-                RoundedRectangle(cornerRadius: 18)
-                    .stroke(palette.accent, lineWidth: 2)
-                    .allowsHitTesting(false)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func editHistory(index: Int) -> some View {
-        // Edits refer to one-based evidence IDs. The model exposes the
-        // original snapshot by the same zero-based index as the editor.
-        if model.editedRows.contains(index + 1) {
-            if let original = model.originalLine(index) {
+            .accessibilityHint(line.uncertainWords ? "Confirm or edit these words." : "Edit this turn.")
+            if model.editedRows.contains(index + 1), let original = model.originalLine(index) {
                 DisclosureGroup {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Label(original.person == "?" ? "Speaker uncertain" : "Speaker \(token(original.person))",
-                              systemImage: "person.fill")
-                            .font(.footnote.bold())
-                            .foregroundStyle(palette.speaker(token(original.person)))
-                        Text(original.text)
-                            .font(.subheadline)
-                            .foregroundStyle(palette.muted)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .textSelection(.enabled)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(Display.speaker(original.person, among: labels, aliases: [:]))
+                            .font(.footnote.weight(.semibold))
+                        Text(original.text).font(.subheadline).lineSpacing(3)
                     }
-                    .padding(.vertical, 8)
+                    .foregroundStyle(muted)
+                    .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.bottom, 6)
                 } label: {
-                    Label("Edited · Original line", systemImage: "clock.arrow.circlepath")
-                        .font(.footnote.weight(.semibold))
+                    Text("Edited · Original turn")
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(muted)
                         .frame(minHeight: 44)
                 }
-                .accessibilityHint("Expand to compare the original words and speaker.")
-            } else {
-                Label("Edited", systemImage: "pencil")
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(palette.muted)
             }
         }
     }
 
-    private func badge(_ label: String) -> some View {
-        let color = palette.speaker(label)
-        return Text(label)
-            .font(.subheadline.bold())
-            .foregroundStyle(color)
-            .padding(6)
-            .frame(minWidth: 32, minHeight: 32)
-            .dynamicTypeSize(...DynamicTypeSize.accessibility1)
-            .background(color.opacity(0.12), in: Circle())
-            .accessibilityHidden(true)
+    private func speakerMenu(_ line: ReviewLine) -> some View {
+        let meeting = model.meetingID
+        return Menu {
+            Section("Change this turn") {
+                ForEach(labels + ["?"], id: \.self) { speaker in
+                    Button {
+                        guard meeting == model.meetingID,
+                              let index = model.lines.firstIndex(where: { $0.id == line.id }) else { return }
+                        returnToNote = nil
+                        followsInitialResults = false
+                        model.relabel(index, as: speaker)
+                    } label: {
+                        if line.person == speaker && !line.voiceUnclear {
+                            Label(name(speaker), systemImage: "checkmark")
+                        } else {
+                            Text(name(speaker))
+                        }
+                    }
+                }
+            }
+            if labels.contains(line.person) {
+                Button("Rename this speaker", systemImage: "pencil") { rename(line.person) }
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Text(name(line.person)).font(.subheadline.weight(.semibold))
+                Image(systemName: "chevron.down").font(.caption2.weight(.semibold))
+            }
+            .multilineTextAlignment(.leading)
+            .foregroundStyle(muted)
+            .frame(minHeight: 44, alignment: .center)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .simultaneousGesture(TapGesture().onEnded { followsInitialResults = false })
+        .accessibilityLabel("Change this turn. Currently \(name(line.person))")
     }
 
-    private func editName(_ label: String) {
+    private func rename(_ id: String) {
+        guard let meeting = model.meetingID else { return }
         followsInitialResults = false
-        editing = EditRequest(target: .name(label), initial: model.aliases[label] ?? "")
+        editing = EditRequest(meeting: meeting, target: .name(id), initial: model.aliases[id] ?? "")
+    }
+}
+
+/// Measure the actual text height. Assign each subsequent meeting to the
+/// shorter column, retaining source order for VoiceOver and narrow layouts.
+private struct HistoryColumns: Layout {
+    private func frames(_ proposal: ProposedViewSize, _ subviews: Subviews) -> [CGRect] {
+        let width = proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? 360
+        let column = MeetingPresentation.columnWidth(width)
+        let proposal = ProposedViewSize(width: column, height: nil)
+        let heights = subviews.map { $0.sizeThatFits(proposal).height }
+        return MeetingPresentation.cards(width: width, heights: heights)
     }
 
-    private func clock(_ seconds: Double) -> String {
-        guard seconds.isFinite, seconds >= 0, seconds < Double(Int32.max) else { return "Time unknown" }
-        let value = Int(seconds)
-        return String(format: "%02d:%02d", value / 60, value % 60)
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let items = frames(proposal, subviews)
+        let width = proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? 360
+        return CGSize(width: width, height: items.map(\.maxY).max() ?? 0)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let frames = frames(ProposedViewSize(width: bounds.width, height: nil), subviews)
+        for (view, frame) in zip(subviews, frames) {
+            view.place(at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY),
+                       anchor: .topLeading, proposal: ProposedViewSize(frame.size))
+        }
+    }
+}
+
+/// Four quiet marks follow actual input. Silence and Reduce Motion never animate.
+private struct PearlMeter: View {
+    let level: Float
+    let still: Bool
+    var body: some View {
+        Group {
+            if still {
+                Image(systemName: "mic.fill").font(.title3)
+            } else {
+                HStack(spacing: 4) {
+                    ForEach(0..<4, id: \.self) { i in
+                        Capsule()
+                            .frame(width: 5, height: MeetingPresentation.meterHeight(level, index: i))
+                    }
+                }
+                .animation(.easeOut(duration: 0.11), value: level)
+            }
+        }
+        .foregroundStyle(Color(white: 0.89))
+        .frame(height: 30)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Microphone level")
+        .accessibilityValue("\(Int(min(1, max(0, level)) * 100)) percent")
     }
 }
 
 private struct EditRequest: Identifiable {
     enum Target {
-        case name(String), phrase(Int)
+        case name(String), phrase(String)
     }
     let id = UUID()
+    let meeting: UUID
     let target: Target
     let initial: String
     var confirmsWording = false
@@ -1291,65 +1439,4 @@ private struct MeetingEditor: View {
     }
 }
 
-/// Samples the real input meter instead of animating a pre-drawn pattern.
-private struct VoiceWave: View {
-    let samples: [Float]
-    let tint: Color
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        Canvas { context, size in
-            let count = 55
-            let spacing = size.width / CGFloat(count)
-            guard spacing > 0 else { return }
-            let width = max(1, spacing * 0.54)
-            let empty = count - samples.count
-            for i in 0..<count {
-                let index = i - empty
-                let sample = reduceMotion ? samples.last ?? 0 : (index >= 0 ? samples[index] : 0)
-                let level = CGFloat(min(1, sqrt(max(0, sample)) * 2.5))
-                let height = max(3, size.height * level)
-                let rect = CGRect(x: (CGFloat(i) + 0.5) * spacing - width / 2,
-                                  y: (size.height - height) / 2, width: width, height: height)
-                let opacity = index < 0 && !reduceMotion ? 0.18 : 0.88
-                context.fill(Path(roundedRect: rect, cornerRadius: width / 2),
-                             with: .color(tint.opacity(opacity)))
-            }
-        }
-    }
-}
-
-private struct BuddyPalette {
-    let dark: Bool
-    var paper: Color {
-        dark ? Color(red: 0.045, green: 0.079, blue: 0.084)
-             : Color(red: 0.955, green: 0.965, blue: 0.952)
-    }
-    var card: Color { dark ? Color(red: 0.093, green: 0.143, blue: 0.148) : .white }
-    var selectedTab: Color { dark ? Color(red: 0.17, green: 0.32, blue: 0.31) : .white }
-    var muted: Color {
-        dark ? Color(red: 0.72, green: 0.79, blue: 0.78)
-             : Color(red: 0.33, green: 0.38, blue: 0.37)
-    }
-    var recordButton: Color { Color(red: 0.018, green: 0.347, blue: 0.325) }
-    var stopButton: Color { Color(red: 0.728, green: 0.123, blue: 0.182) }
-    var accent: Color { dark ? Color(red: 0.50, green: 0.91, blue: 0.82) : recordButton }
-    var recording: Color { dark ? Color(red: 1, green: 0.53, blue: 0.54) : stopButton }
-    var warning: Color {
-        dark ? Color(red: 1, green: 0.79, blue: 0.48)
-             : Color(red: 0.52, green: 0.25, blue: 0.018)
-    }
-    func speaker(_ label: String) -> Color {
-        switch label {
-        case "A", "1": return accent
-        case "B", "2": return dark ? Color(red: 0.67, green: 0.77, blue: 1)
-                              : Color(red: 0.16, green: 0.30, blue: 0.65)
-        case "C", "3": return dark ? Color(red: 0.98, green: 0.68, blue: 0.85)
-                              : Color(red: 0.56, green: 0.16, blue: 0.41)
-        case "?": return warning
-        default: return dark ? Color(red: 0.82, green: 0.74, blue: 1)
-                             : Color(red: 0.40, green: 0.21, blue: 0.61)
-        }
-    }
-}
 #endif

@@ -15,6 +15,14 @@ Run the checks from this directory on a Mac with Xcode selected.
 
 The first command verifies iOS type checking, event handling, edit history, evidence validation, the optional model adapter and typed worksheet tests. Dialogue and expected results live separately in the test directory. The second command also runs the fictional mixed-language case through the local Apple model on the Mac. It requires an available on-device model. The simulator-only `ReviewHost.swift` is a separate test entry point. Never add it to the phone target.
 
+## Review a meeting
+
+The main screen opens in dark mode. Use the top-right control to switch between text cards and a list. Cards use reviewed facts instead of quoting the first few turns, which can contain an earlier deadline. Tap Record to request capture. Speech drafts start only when the host confirms capture. Scroll up during recording to inspect earlier words and tap Latest words to follow the draft again.
+
+Use the bottom menu for the summary, tasks or transcript. Tap a result to see the original evidence. Numbered speakers represent distinct voices inside one meeting. Unidentified means attribution is unresolved. Use the review banner, check the words and change one line or rename a speaker throughout that meeting. Undo and reopen to confirm.
+
+The search control finds meetings, tasks, notes, people and transcript lines on this device. The action list groups confirmed tasks by meeting. Groups with the nearest deadline come first. The original wording stays visible. Only unambiguous local dates affect ordering. No external task or event is created. Search results are rebuilt from saved meetings and are removed when the meeting is deleted.
+
 ## Connect the speech session
 
 Keep a single long-lived `@StateObject` instance of `MeetingProduct` and display `MeetingScreen(model: product)`. Call the following on the main actor. These are presentation methods. Keep the app’s own event and speech types.

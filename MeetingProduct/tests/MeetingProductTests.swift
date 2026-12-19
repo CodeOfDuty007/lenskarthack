@@ -163,6 +163,8 @@ import Combine
         try await validation(store, rows:rows)
         try await recovery(store, rows:rows)
         try await sharedHistory(store, rows:rows)
+        dueOrdering()
+        try await discovery(store)
         #if WORKSHEET_TESTS
         try await worksheet(store)
         #endif
@@ -418,6 +420,16 @@ private extension ProductTests {
         }
         precondition(initial.citedRows?.isEmpty == false && model.aliases.isEmpty && model.speakerIDs.count == 3)
         precondition(initial.items.filter { $0.category == "task" }.count == 2)
+        // Without a generated overview, a transcript excerpt would put Friday
+        // back on the card. The original must remain reachable in the transcript.
+        if var fallback = model.record {
+            fallback.summary = nil
+            let tile = fallback.item
+            precondition(!(tile.title+" "+tile.preview).lowercased().contains("friday"))
+        } else { preconditionFailure("Missing meeting after summary") }
+        precondition(!model.search("friday",filter:.transcript).isEmpty)
+        precondition(model.search("friday",filter:.meetings).isEmpty)
+        precondition(model.history.first?.title.contains("Jaipur") == true)
         precondition(first.owner == voice["B"] && first.due == "Monday" && !first.review &&
                      first.evidence == [2,5,6] && !first.text.contains("Friday"))
         precondition(refs.contains([rows[1].id,rows[4].id,rows[5].id]))
@@ -555,5 +567,132 @@ private extension ProductTests {
             }
         }
         print("PASS · two controllers, deleted file stays absent, newer edits and same-revision saves retained, no stale UI")
+    }
+}
+
+private extension ProductTests {
+    static func dueOrdering() {
+        let iso = ISO8601DateFormatter()
+        let anchor = iso.date(from:"2026-12-18T23:15:00Z")!
+        func due(_ wording:String?, review:Bool = false, dispute:Bool = false, zone:String = "Asia/Kolkata") -> Date? {
+            let card = SummaryEntry(category:"task",text:"Collect the samples",owner:"v",due:wording,
+                                    evidence:[1],review:review,dateNeedsReview:dispute)
+            return MeetingDue.date(for:card,anchor:anchor,timeZone:zone)
+        }
+        precondition(due("today") == iso.date(from:"2026-12-18T18:30:00Z"))
+        precondition(due("tomorrow 10 am") == iso.date(from:"2026-12-20T04:30:00Z"))
+        precondition(due("Monday 10 am") == iso.date(from:"2026-12-21T04:30:00Z"))
+        precondition(due("सोमवार 10 am") == due("Monday 10 am"))
+        precondition(due("Monday 16:25") == iso.date(from:"2026-12-21T10:55:00Z"))
+        precondition(due("2026-12-21") == due("Monday"))
+        precondition(due("Friday night") == due("Friday"))
+        precondition(due("Monday",review:true) == nil && due("Monday",dispute:true) == nil)
+        precondition(due("tomorrow",zone:"unknown") == nil)
+        for vague in [nil, "kal", "Monday or Tuesday", "next week", "2026-02-30", "Tuesday 27:75"] {
+            precondition(due(vague) == nil)
+        }
+        print("PASS · meeting-local deadline order, literal day/clock, no guessed ambiguous or disputed dates")
+    }
+
+    @MainActor static func discovery(_ storage: MeetingHistory) async throws {
+        let model = product(storage) { input in
+            let draft = LocalBrief.Draft(overview:"The team discussed lens samples.",evidence:[2],
+                decisions:[],open:[],tasks:[],dropped:[])
+            return LocalBrief.assemble(LocalBrief.cleanTurns(input),draft,reason:"Test")
+        }
+        func row(_ n:Int, _ content:String, _ speaker:String?, uncertain:Bool = false) -> ReviewLine {
+            ReviewLine(id:"source-\(n)",start:Double(n*2),end:Double(n*2+1),text:content,person:speaker,
+                       overlap:uncertain)
+        }
+        let observer = product(storage)
+        let first = stopped(model)
+        model.present(first,rows:[
+            row(1,"I am Elaine.",nil),
+            row(3,"I will file the permit.","source/opaque"),
+            row(2,"I will collect the lens samples tomorrow at 4 pm.","A"),
+            row(4,"The quasar marker is still here.",nil),
+            row(5,"I will check the disputed parcel tomorrow.","masked-key",uncertain:true),
+            row(6,"Taylor is assigned to inspect the shipment.","A"),
+            row(7,"The lens budget is ₹1,50,000.","A")
+        ],duration:20,configuration:"typed",inputRevision:"source-D")
+        try await settle(model)
+        model.rename("A",to:"Speaker 2")
+        precondition(model.aliases.isEmpty)
+        model.rename("A",to:"Zoë")
+        model.rename("masked-key",to:"Hidden")
+        model.ready()
+        precondition(model.history.first?.preview == "The team discussed lens samples.")
+        precondition(model.history.first?.speakerCount == 2 && model.actionGroups.count == 1)
+        precondition(model.search("elaine",filter:.people).isEmpty && model.search("Hidden",filter:.people).isEmpty)
+        precondition(model.search("quasar",filter:.transcript).first?.detail == "Unidentified")
+        precondition(model.search("disputed",filter:.transcript).first?.detail == "Speaker unconfirmed")
+        precondition(model.search("disputed",filter:.actions).isEmpty && model.search("disputed",filter:.notes).count == 1)
+        precondition(model.search("opaque").isEmpty && model.search("masked-key").isEmpty)
+        precondition(model.search("taylor",filter:.people).first?.turnIDs == ["source-6"])
+        precondition(model.search("permit",filter:.actions).first?.ownerName == "Speaker 2")
+        let best = model.search(" ZOE ").first
+        precondition(best?.kind == .people && best?.title == "Zoë" && best?.turnIDs == ["source-2","source-6","source-7"])
+        precondition(model.search("150000",filter:.transcript).first?.turnIDs == ["source-7"])
+        precondition(model.search("₹",filter:.transcript).count == 1 && model.search("#").isEmpty)
+        let action = model.search("zoe samples",filter:.actions).first!
+        precondition(action.ownerName == "Zoë" && action.turnIDs == ["source-2"] && action.dueDate != nil)
+        precondition(observer.search("zoe",filter:.actions).count == 1)
+        model.open(best!)
+        precondition(model.meetingID == first && model.focusedRows == [2,6,7])
+        model.ready()
+        precondition(model.focusedRows.isEmpty)
+        model.open(first,turnIDs:["source-2","unknown"])
+        precondition(model.phase == .idle && model.focusedRows.isEmpty)
+        model.open(action)
+        precondition(model.focusedRows == [2] && model.lines[1].id == "source-2")
+        model.rename("A",to:"Uma")
+        model.ready()
+        precondition(observer.search("Zoe").isEmpty && observer.search("Uma",filter:.people).count == 1)
+        observer.open(action)
+        precondition(observer.phase == .idle && !observer.alertText.isEmpty)
+        let earlier = stopped(model)
+        model.present(earlier,rows:[
+            row(1,"I will write the release today at 3 pm.","A"),
+            row(2,"I will collect the lens samples today at 9 am.","B"),
+            row(3,"I will inspect the scanner.","C")
+        ],duration:10,configuration:"typed",inputRevision:"source-E")
+        try await settle(model)
+        model.ready()
+        let undated = stopped(model)
+        model.present(undated,rows:[
+            row(1,"A short planning session.","B"),
+            row(2,"I will collect the lens samples.","A")
+        ],duration:8,configuration:"typed",inputRevision:"source-F")
+        try await settle(model)
+        model.ready()
+        let reopened = product(storage)
+        precondition(reopened.actionGroups.map(\.id) == [earlier,first,undated])
+        precondition(reopened.actionGroups[0].actions.map(\.turnIDs) == [["source-2"],["source-1"],["source-3"]])
+        precondition(reopened.actionGroups[2].nearestDue == nil)
+        precondition(reopened.search("lens",filter:.meetings).count == 3)
+        precondition(reopened.search("lens",filter:.notes).count == 3)
+        precondition(reopened.search("lens",filter:.actions).count == 3)
+        precondition(reopened.search("lens",filter:.transcript).count == 4)
+        precondition(reopened.search("Uma",filter:.people).map(\.meeting.id) == [first])
+        let outdated = reopened.search("scanner",filter:.actions).first!
+        observer.open(earlier)
+        observer.regenerateNotes()
+        try await settle(observer)
+        observer.ready()
+        precondition(reopened.search("scanner",filter:.actions).isEmpty)
+        reopened.open(outdated)
+        precondition(reopened.phase == .idle && reopened.focusedRows.isEmpty)
+        let transcript = reopened.search("quasar",filter:.transcript).first!
+        reopened.open(transcript)
+        precondition(reopened.meetingID == first && reopened.focusedRows == [4])
+        reopened.delete(first)
+        precondition(reopened.search("quasar").isEmpty && reopened.search("Uma").isEmpty)
+        precondition(observer.search("quasar").isEmpty && model.actionGroups.map(\.id) == [undated])
+        reopened.open(transcript)
+        precondition(reopened.phase == .idle && reopened.focusedRows.isEmpty)
+        reopened.delete(earlier)
+        reopened.delete(undated)
+        precondition(observer.history.isEmpty && observer.search("").isEmpty && observer.actionGroups.isEmpty)
+        print("PASS · five search filters, best match, aliases, private uncertainty, stable focus, grouped actions, live delete")
     }
 }

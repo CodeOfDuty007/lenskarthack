@@ -30,6 +30,9 @@ final class MeetingProduct: ObservableObject {
     @Published private(set) var voices = 0
     @Published private(set) var reviewing = false
     @Published private(set) var history: [MeetingListItem] = []
+    @Published private(set) var actionGroups: [MeetingActionGroup] = []
+    /// One-based positions resolved from stable source IDs after loading the target meeting.
+    @Published private(set) var focusedRows: [Int] = []
     @Published private(set) var realTime: Double?
     @Published private(set) var elapsed: Double?
     @Published private(set) var notesPanel: MeetingSummary?
@@ -47,6 +50,16 @@ final class MeetingProduct: ObservableObject {
     private(set) var meetingID: UUID?
     private(set) var record: ReviewRecord?
     private let storage: MeetingHistory
+    private var catalog: [UUID:MeetingSearchIndex] = [:]
+    private struct SavedChange {
+        let directory: URL
+        let sender: ObjectIdentifier
+        let id: UUID
+        let index: MeetingSearchIndex?
+    }
+    // Keep other open windows in this process current without another on-disk index.
+    private static let changes = PassthroughSubject<SavedChange,Never>()
+    private var catalogObserver: AnyCancellable?
     private let generate: Generator
     private let engineName: String
     private let notesAvailability: String
@@ -86,6 +99,12 @@ final class MeetingProduct: ObservableObject {
         self.notesAvailability = availability ?? (SystemLanguageModel.default.isAvailable
           ? "Local notes ready." : "Transcript available. Enable Apple Intelligence and finish downloading its model for summaries.")
         refreshHistory()
+        catalogObserver = Self.changes.sink { [weak self] change in
+            guard let self, change.sender != ObjectIdentifier(self),
+                  change.directory == self.storage.directory.standardizedFileURL else { return }
+            self.catalog[change.id] = change.index
+            self.rebuildLists()
+        }
     }
 
     func connect(availability: String? = nil, start: @escaping (UUID,Int) -> Void,
@@ -112,11 +131,49 @@ final class MeetingProduct: ObservableObject {
     }
     private func refreshHistory() {
         do {
-            let result = try storage.recent()
-            history = result.items
+            let result = try storage.records()
+            catalog = Dictionary(result.items.map { ($0.id,MeetingSearchIndex($0)) },uniquingKeysWith:{ first,_ in first })
+            rebuildLists()
             if result.unreadable > 0 { alertText = "Some meetings could not be read. Unlock the phone and reopen the app." }
         } catch { alertText = "Couldn’t open meeting history on this device." }
     }
+    private func rebuildLists() {
+        history = catalog.values.map(\.meeting).sorted {
+            $0.date == $1.date ? $0.id.uuidString < $1.id.uuidString : $0.date > $1.date
+        }
+        actionGroups = catalog.values.compactMap(\.group).sorted(by:MeetingActionGroup.precedes)
+    }
+    private func updateCatalog(_ id: UUID, record: ReviewRecord?) {
+        let index = record.map(MeetingSearchIndex.init)
+        catalog[id] = index
+        rebuildLists()
+        Self.changes.send(SavedChange(directory:storage.directory.standardizedFileURL,
+                            sender:ObjectIdentifier(self),id:id,index:index))
+    }
+
+    /// No disk or inference work occurs while typing. Match complete titles,
+    /// then prefixes or phrases, then all words. Ties retain newest meeting
+    /// first and deterministic source order inside a meeting.
+    func search(_ query: String, filter: MeetingSearchKind = .all) -> [MeetingSearchHit] {
+        let phrase = MeetingSearchIndex.normalize(query)
+        let terms = phrase.split(separator:" ").map(String.init)
+        let literal = query.trimmingCharacters(in:.whitespacesAndNewlines)
+        var ranked = [[MeetingSearchHit]](repeating:[],count:7)
+        for item in history {
+            guard let index = catalog[item.id] else { continue }
+            for doc in index.documents where filter == .all || filter == doc.hit.kind {
+                if phrase.isEmpty && !literal.isEmpty {
+                    let matches = doc.hit.title.contains(literal) ||
+                        (doc.hit.kind != .people && doc.hit.detail.contains(literal))
+                    if !matches { continue }
+                }
+                guard let score = doc.score(phrase,terms:terms) else { continue }
+                ranked[score].append(doc.hit)
+            }
+        }
+        return ranked.reversed().flatMap { $0 }
+    }
+
     func start() {
         guard phase == .idle, canRecord, let startCapture else { return }
         clearDisplay()
@@ -300,14 +357,13 @@ final class MeetingProduct: ObservableObject {
             record = snapshot
             if unsaved { alertText = "" }
             unsaved = false
-            history.removeAll { $0.id == snapshot.id }
-            history.append(snapshot.item)
-            history.sort { $0.date > $1.date }
+            updateCatalog(snapshot.id,record:snapshot)
         } catch let conflict as MeetingHistory.Conflict {
             let id = snapshot.id
             clearDisplay()
             phase = .idle
-            history.removeAll { $0.id == id }
+            catalog.removeValue(forKey:id)
+            rebuildLists()
             refreshHistory()
             switch conflict {
             case .deleted:
@@ -350,6 +406,8 @@ final class MeetingProduct: ObservableObject {
         guard spelling != "?", !speakerIDs.contains(where: { key in
             guard key != speaker else { return false }
             let label = displayName(key)
+            if aliases[key] == nil, let n = speakerIDs.firstIndex(of:key),
+               "Speaker \(n+1)".caseInsensitiveCompare(spelling) == .orderedSame { return true }
             return label.caseInsensitiveCompare(spelling) == .orderedSame ||
                 (label == key && "Speaker \(key)".caseInsensitiveCompare(spelling) == .orderedSame)
         }) else {
@@ -510,11 +568,28 @@ final class MeetingProduct: ObservableObject {
         redraw()
     }
 
-    func open(_ id: UUID) {
+    func open(_ id: UUID) { open(id,turnIDs:[]) }
+    func open(_ hit: MeetingSearchHit) { open(hit.meeting.id,turnIDs:hit.turnIDs,result:hit) }
+    func open(_ id: UUID, turnIDs: [String]) { open(id,turnIDs:turnIDs,result:nil) }
+
+    private func open(_ id: UUID, turnIDs: [String], result: MeetingSearchHit?) {
         guard phase == .idle, !deleted.contains(id) else { return }
         do {
             let stored = try storage.load(id)
+            let wanted = Set(turnIDs)
+            let positions = stored.original.indices.filter { wanted.contains(stored.original[$0].id) }
+            // A new generator pass can withdraw a card without editing a turn.
+            // Verify the result itself, not just the transcript revision.
+            let current = MeetingSearchIndex(stored)
+            catalog[id] = current
+            rebuildLists()
+            guard result.map(current.contains) ?? true,
+                  positions.count == wanted.count, wanted.count == turnIDs.count else {
+                alertText = "This result has changed. Choose it again from the latest results."
+                return
+            }
             clearDisplay()
+            focusedRows = positions.map { $0 + 1 }
             record = stored
             meetingID = id
             if usesLegacyCount && [2,3].contains(stored.expected) { count = stored.expected }
@@ -528,6 +603,9 @@ final class MeetingProduct: ObservableObject {
             if isPartial { notesStatus = "Partial transcript. Check the gaps before using this record." }
             else if notesPanel != nil || stored.notesState.contains("unavailable") { notesStatus = stored.notesState }
             else { notesStatus = "Transcript saved. Tap refresh to prepare notes." }
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+            updateCatalog(id,record:nil)
+            alertText = "This meeting is no longer available."
         } catch { alertText = "Couldn’t open this meeting. Unlock your phone and try again." }
     }
     /// Called only after the UI's destructive confirmation.
@@ -538,7 +616,7 @@ final class MeetingProduct: ObservableObject {
         do {
             try storage.remove(id)
             deleted.insert(id)
-            history.removeAll { $0.id == id }
+            updateCatalog(id,record:nil)
             if meetingID == id { clearDisplay(); phase = .idle }
             releaseCapture?(id)
         } catch { alertText = "This meeting couldn’t be removed. Please try again." }
@@ -564,6 +642,7 @@ final class MeetingProduct: ObservableObject {
         meter = 0
         draft = ""
         lines = []
+        focusedRows = []
         voices = 0
         realTime = nil
         elapsed = nil

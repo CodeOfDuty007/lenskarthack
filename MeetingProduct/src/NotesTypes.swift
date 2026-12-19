@@ -35,3 +35,11 @@ extension MeetingSummary {
         return ids
     }
 }
+
+extension MeetingSummary {
+    /// The citations are navigable metadata, not part of the searchable words.
+    var plainOverview: String? {
+        guard let ids = citedRows, !ids.isEmpty else { return nil }
+        return overview.split(whereSeparator: \.isWhitespace).dropLast(ids.count).joined(separator: " ")
+    }
+}
