@@ -5,7 +5,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 F=/Library/Developer/CommandLineTools/Library/Developer/Frameworks
 if xcode-select -p 2>/dev/null | grep -q CommandLineTools && [ -d "$F/Testing.framework" ]; then
-  exec swift test -Xswiftc "-F$F" -Xlinker "-F$F" -Xlinker -rpath -Xlinker "$F" "$@"
+  # CLT 6.2 ships Testing without the _Testing_Foundation cross-import overlay.
+  exec swift test -Xswiftc "-F$F" -Xswiftc -Xfrontend -Xswiftc -disable-cross-import-overlays \
+    -Xlinker "-F$F" -Xlinker -rpath -Xlinker "$F" "$@"
 else
   exec swift test "$@"
 fi
