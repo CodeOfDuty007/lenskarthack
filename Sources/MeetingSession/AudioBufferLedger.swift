@@ -49,6 +49,10 @@ public struct AudioBufferLedger: Sendable {
 
 /// A-only input to the local final recognizer. No samples cross MeetingContract.
 public struct CapturedAudio: Sendable {
+    package let originMS: Int
+    package let stopMS: Int?
+    package let drainedMS: Int
+    package let lastPreview: LiveSnapshot?
     public let request: SessionStart
     public let sampleRate: Int
     public let buffers: [CaptureBuffer]

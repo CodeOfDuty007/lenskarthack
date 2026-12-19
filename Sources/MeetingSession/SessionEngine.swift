@@ -19,7 +19,8 @@ public actor SessionEngine: SpeechSession {
     private var work: Task<Void, Never>?
     private var request: SessionStart?
     private var origin = 0
-    private var lastSequence: Int?
+    private var lastPreview: LiveSnapshot?
+    private var stopMS: Int?
     private var audio: AudioBufferLedger
     private var interruptions: [Gap] = []
 
@@ -51,9 +52,25 @@ public actor SessionEngine: SpeechSession {
 
     public func publish(_ snapshot: LiveSnapshot) {
         guard state == .recording, request?.meetingID == snapshot.meetingID,
-              lastSequence.map({ snapshot.sequence > $0 }) ?? true else { return }
-        lastSequence = snapshot.sequence
+              stopMS == nil, lastPreview.map({ snapshot.sequence > $0.sequence }) ?? true else { return }
+        lastPreview = snapshot
         output.yield(.snapshot(snapshot))
+    }
+
+    /// Close previews before the source flushes its last accepted frames.
+    package func beginDrain(_ meetingID: MeetingID) {
+        guard state == .recording, request?.meetingID == meetingID, stopMS == nil else { return }
+        stopMS = elapsedMS
+    }
+
+    package func recordGap(_ gap: Gap, meetingID: MeetingID) {
+        guard state == .recording, request?.meetingID == meetingID else { return }
+        interruptions.append(gap)
+    }
+
+    package func previewUnavailable(_ meetingID: MeetingID) {
+        guard state == .recording, request?.meetingID == meetingID, stopMS == nil else { return }
+        output.yield(.progress(meetingID: meetingID, stage: "liveRecognitionFailed"))
     }
 
     /// A missing resume callback leaves the end unknown, even after Stop.
@@ -75,12 +92,14 @@ public actor SessionEngine: SpeechSession {
     public func requestStop() {
         guard state == .recording, let request, let finalizer else { return }
         state = .finalising
-        let duration = max(elapsedMS, audio.durationMS)
+        let drainedMS = elapsedMS
+        let duration = max(stopMS ?? drainedMS, audio.durationMS, interruptions.compactMap(\.endMS).max() ?? 0)
         let buffers = audio.closeAndDrain()
         let gaps = interruptions + audio.gaps.filter { loss in
             !interruptions.contains { $0.startMS == loss.startMS && $0.endMS == loss.endMS }
         }
-        let capture = CapturedAudio(request: request, sampleRate: audio.sampleRate,
+        let capture = CapturedAudio(originMS: origin, stopMS: stopMS, drainedMS: drainedMS,
+                                    lastPreview: lastPreview, request: request, sampleRate: audio.sampleRate,
                                     buffers: buffers, durationMS: duration, gaps: gaps)
         guard !buffers.isEmpty else {
             let empty = transcript(for: capture, gaps: gaps)
@@ -111,6 +130,7 @@ public actor SessionEngine: SpeechSession {
         state = .terminal
         work = nil
         finalizer = nil
+        lastPreview = nil
         audio = AudioBufferLedger(sampleRate: audio.sampleRate)
         interruptions = []
         self.request = nil
@@ -174,8 +194,15 @@ public actor SessionEngine: SpeechSession {
         let turns = source?.turns ?? []
         let empty = words.isEmpty && turns.isEmpty
         let status: TerminalStatus = gaps.isEmpty ? (empty ? .empty : .complete) : .partial
-        let stages = [StageTiming(stage: "capture", startMS: 0, endMS: capture.durationMS)]
-            + (source?.stageTimings ?? [])
+        var stages = [StageTiming(stage: "capture", startMS: 0, endMS: capture.stopMS ?? capture.durationMS)]
+        if let stop = capture.stopMS {
+            stages.append(StageTiming(stage: "captureEnd", startMS: stop, endMS: capture.drainedMS))
+        }
+        stages += source?.stageTimings ?? []
+        if capture.stopMS != nil {
+            let start = stages.last?.endMS ?? capture.drainedMS
+            stages.append(StageTiming(stage: "delivery", startMS: start, endMS: max(start, elapsedMS)))
+        }
         return OriginalTranscript(meetingID: capture.request.meetingID, status: status,
                                   durationMS: capture.durationMS, words: words, turns: turns,
                                   speakerIDs: empty ? [] : source?.speakerIDs ?? [], gaps: gaps,
