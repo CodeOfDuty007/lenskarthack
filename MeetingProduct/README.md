@@ -4,7 +4,7 @@ SwiftUI screens, local notes and private meeting history for the iPhone meeting 
 
 ## Start here
 
-Add only the six Swift files from `src` to the iPhone target. Keep `tests` out of the app. The feature is checked with Swift language mode 5 and Xcode 27.3, targeting iOS 27. Its default generator uses Apple Foundation Models. If generation fails or the model is unavailable, the transcript remains readable, excerpt cards are flagged and the user can retry.
+Add the six Swift files from `src` to the iPhone target. For the merged app, also add `integration/HandoffAdapter.swift` and link the local `MeetingContract` product. Keep `tests` out of the app. The feature is checked with Swift language mode 5 and Xcode 27.3, targeting iOS 27. Its default generator uses Apple Foundation Models. If generation fails or the model is unavailable, the transcript remains readable, excerpt cards are flagged and the user can retry.
 
 Run the checks from this directory on a Mac with Xcode selected.
 
@@ -25,7 +25,26 @@ The search control finds meetings, tasks, notes, people and transcript lines on 
 
 Up next surfaces two confirmed actions. Search a weekday, last Monday, yesterday, day and month, or a YYYY-MM-DD date. A weekday includes today if it matches. Each meeting uses its own recorded time zone. Results distinguish meeting dates, deadlines and literal mentions. The live display takes the actual microphone level and the sequence of caption snapshots. Speaker tags use the final turn data.
 
-## Connect the speech session
+## Connect the shared speech session
+
+The adapter uses the repository’s real `MeetingContract`. The app owns microphone access, the engines and one new session per recording. The adapter owns the transition from replacement captions to a saved transcript. Keep one adapter per product instance. Do not register the test entry point in the phone target.
+
+1. Create `HandoffAdapter(product: product)` on the main actor. Install the one-UUID start callback, stop callback and cleanup callback via `product.connect`. Call `product.setAvailability(nil)` only after permission, local model loading and readiness checks succeed.
+2. On Start, make a unique `SessionStart` using the supplied UUID’s `uuidString` as the raw meeting ID. Call `adapter.begin(id, configuration: request.configurationID)` and subscribe to the session stream before starting the session. Call `product.recordingBegan(id)` once capture is acknowledged. Handle rejected starts using `product.fail`.
+3. Forward every event from that one consumer to `adapter.receive(event, id: id)` on the main actor. The stop callback asks the active session for `requestStop()`. Do not tear down at Stop. Let the single terminal event finish first. For a terminal event or abandoned session, clear the active ID, call `adapter.clear(id)`, then await `session.cleanup(request.meetingID)`. Never reuse a finished session.
+
+The adapter preserves source turns, word references, speaker IDs, review reasons, revisions and timing bounds. An unresolved voice cannot become a named owner. Recognition or attribution failure with recovered speech yields a review-only transcript. A late caption, failed final pass or empty result cannot become a fresh set of notes.
+
+Run these checks from this directory in the merged checkout. The second command exercises the Mac’s local Apple model with a fictional typed transcript.
+
+```sh
+./tests/check-handoff.sh
+./tests/check-handoff.sh --model
+```
+
+The app needs an iPhone target and both native recognition and speaker libraries. Verify that the guarded Whisper and Sherpa implementations are present. The app must bundle all four local speech models including the segmentation model. A build and typed tests do not measure microphone quality.
+
+## Product API for a different host
 
 Keep a single long-lived `@StateObject` instance of `MeetingProduct` and display `MeetingScreen(model: product)`. Call the following on the main actor. These are presentation methods. Keep the app’s own event and speech types.
 
