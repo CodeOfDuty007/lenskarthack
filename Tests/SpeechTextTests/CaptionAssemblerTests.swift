@@ -17,8 +17,9 @@ struct CaptionAssemblerTests {
         let tail = [word("soon", 60, 90), untimed("please")]
         captions.accept(sequence: 1, window: 0..<100, tokens: prefix + [word("go", 30, 60)] + tail)
         captions.accept(sequence: 2, window: 30..<60, tokens: [word("leave", 30, 60)])
-        #expect(captions.stable == prefix)
-        #expect(captions.draft == [word("leave", 30, 60)] + tail)
+        // The earlier prefix is still evidence, but was heard only once.
+        #expect(captions.stable.isEmpty)
+        #expect(captions.draft == prefix + [word("leave", 30, 60)] + tail)
     }
 
     @Test func overlappingRetriesReplaceOnlyCoveredSpeech() {
@@ -29,12 +30,12 @@ struct CaptionAssemblerTests {
         captions.accept(sequence: 1, window: 0..<700, tokens: [first, second, word("soon", 400, 600), last])
         for sequence in 2...4 {
             captions.accept(sequence: sequence, window: 200..<600, tokens: [second, word("now", 410, 600)])
-            #expect(captions.stable == [first])
-            #expect(captions.draft == [second, word("now", 410, 600), last])
+            #expect(captions.stable.isEmpty)
+            #expect(captions.draft == [first, second, word("now", 410, 600), last])
             #expect(captions.words.map(\.text) == ["go", "go", "now", "please"])
         }
         captions.accept(sequence: 5, window: 700..<900, tokens: [word("go", 700, 900)])
-        #expect(captions.stable.last == last)
+        #expect(captions.words.dropLast().last == last)
         #expect(captions.words.count == 5)
     }
 
@@ -43,8 +44,8 @@ struct CaptionAssemblerTests {
         let segment = ["अब", "चलो"].map { RecognizedToken(text: $0, startMS: 200, endMS: 600, timing: .segment) }
         captions.accept(sequence: 0, window: 0..<600, tokens: [word("हाँ", 0, 200)] + segment)
         captions.accept(sequence: 1, window: 300..<800, tokens: segment + [word("yes", 600, 800)])
-        #expect(captions.stable == [word("हाँ", 0, 200)])
-        #expect(captions.draft == segment + [word("yes", 600, 800)])
+        #expect(captions.stable.isEmpty)
+        #expect(captions.draft == [word("हाँ", 0, 200)] + segment + [word("yes", 600, 800)])
         captions.accept(sequence: 2, window: 700..<900, tokens: [word("ok", 800, 900)])
         #expect(captions.words.map(\.text) == ["हाँ", "अब", "चलो", "yes", "ok"])
     }

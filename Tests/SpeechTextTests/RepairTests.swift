@@ -55,7 +55,8 @@ struct RepairTests {
         let first = word("come", 0, 200), last = word("along", 200, 600)
         for end in [201, 399, 599] {
             let result = refresh([first, last], [first], 0..<600, 0..<end)
-            #expect(result == (end < 400 ? [first, last] : [first]))
+            // Omission alone cannot replace the last word, even for a long retry.
+            #expect(result == [first, last])
         }
         #expect(refresh([first, last], [first, last], 0..<600, 0..<201) == [first, last])
     }

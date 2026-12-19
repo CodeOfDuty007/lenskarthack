@@ -1,3 +1,4 @@
+import Foundation
 import MeetingContract
 
 /// One contiguous draft/final difference. Readings contain original speech
@@ -27,7 +28,12 @@ public struct RecognitionDispute: Equatable, Sendable {
 
 /// Immutable text for speaker attribution. Only final tokens supply words.
 public struct FinalText: Equatable, Sendable {
+    /// Separators are not encoded in Word.text. Keep attached punctuation
+    /// and source script. Turn rendering inserts a single space between
+    /// words and none before punctuation-only tokens.
     public let words: [Word]
+    /// Anonymous diagnostic count for final inputs omitted before assigning IDs.
+    public let droppedWhitespaceTokenCount: Int
     public let disputes: [RecognitionDispute]
 
     /// Meeting-local IDs to flag when building turns.
@@ -50,13 +56,15 @@ public struct FinalTextBuilder {
     public static func build(final: [RecognizedToken], drafts: [RecognizedToken],
                              captureDurationMS: Int) -> FinalText {
         let orderedFinal = ordered(final)
+        let dropped = final.count - orderedFinal.count
         let words = orderedFinal.enumerated().map { index, token in
             Word(id: "w\(index + 1)", text: token.text, startMS: token.startMS, endMS: token.endMS,
                  timingQuality: token.interval == nil ? .unknown : token.timing)
         }
-        guard !drafts.isEmpty else { return FinalText(words: words, disputes: []) }
-
         let draft = ordered(drafts)
+        guard !draft.isEmpty else {
+            return FinalText(words: words, droppedWhitespaceTokenCount: dropped, disputes: [])
+        }
         let capture = 0..<max(0, captureDurationMS)
         let changes = RecognitionReview.disputes(draft: draft, final: orderedFinal)
         let disputes = changes.map { change in
@@ -70,11 +78,16 @@ public struct FinalTextBuilder {
                                                      capture: capture)
             )
         }
-        return FinalText(words: words, disputes: disputes)
+        return FinalText(words: words, droppedWhitespaceTokenCount: dropped, disputes: disputes)
     }
 
     /// Match Turn.ordered by sorting known starts stably in their own slots.
-    private static func ordered(_ tokens: [RecognizedToken]) -> [RecognizedToken] {
+    private static func ordered(_ input: [RecognizedToken]) -> [RecognizedToken] {
+        let tokens = input.compactMap { token -> RecognizedToken? in
+            var cleaned = token
+            cleaned.text = token.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return cleaned.text.isEmpty ? nil : cleaned
+        }
         let slots = tokens.indices.filter { (tokens[$0].startMS ?? -1) >= 0 }
         let sorted = slots.sorted { tokens[$0].startMS! < tokens[$1].startMS! }
         var result = tokens
