@@ -1,0 +1,92 @@
+/// Internal input for the contract adapter. Segment offsets bound the segment
+/// only. Missing edges are never interpolated from neighbours.
+struct TimedWord: Equatable {
+    let id: Int
+    let text: String
+    let startMS: Int?
+    let endMS: Int?
+    var segmentOnly = false
+    var uncertainText = false
+    var separatorBefore = " "
+    var startsTurn = false
+
+    var span: Range<Int>? {
+        guard let startMS, let endMS, startMS >= 0, endMS > startMS else { return nil }
+        return startMS..<endMS
+    }
+}
+
+/// Trial cutoffs on duration fractions, never confidence estimates.
+struct CoverageThresholds {
+    var minCoverage = 0.60
+    var minLead = 0.20
+}
+
+struct WordEvidence: Equatable {
+    enum Issue: Hashable {
+        case missingTiming, invalidTiming, segmentOnly, invalidActivity
+        case noActivity, simultaneousSpeech, tie, insufficientCoverage, insufficientLead
+        case invalidThresholds
+        case identityReview(IdentityMatch.Issue)
+    }
+
+    enum Decision: Equatable {
+        case assigned(Int)
+        case unresolved(Set<Issue>)
+
+        var label: Int? {
+            if case .assigned(let label) = self { return label }
+            return nil
+        }
+    }
+
+    let word: TimedWord
+    let coveredMS: [Int: Int]
+    let overlap: Bool
+    let decision: Decision
+
+    func coverage(for label: Int) -> Double? {
+        guard !word.segmentOnly, let span = word.span else { return nil }
+        return Double(coveredMS[label, default: 0]) / Double(span.count)
+    }
+}
+
+extension SpeakerTimeline {
+    func resolve(_ word: TimedWord, thresholds: CoverageThresholds = .init()) -> WordEvidence {
+        var issues = Set<WordEvidence.Issue>()
+        if word.segmentOnly { issues.insert(.segmentOnly) }
+        if hasInvalidActivity { issues.insert(.invalidActivity) }
+        if !(0...1).contains(thresholds.minCoverage) || !(0...1).contains(thresholds.minLead) {
+            issues.insert(.invalidThresholds)
+        }
+        guard let span = word.span else {
+            issues.insert(word.startMS == nil || word.endMS == nil ? .missingTiming : .invalidTiming)
+            return WordEvidence(word: word, coveredMS: [:], overlap: false, decision: .unresolved(issues))
+        }
+
+        let overlap = !simultaneous.intersections(with: span).isEmpty
+        if overlap { issues.insert(.simultaneousSpeech) }
+        guard !word.segmentOnly else {
+            return WordEvidence(word: word, coveredMS: [:], overlap: overlap, decision: .unresolved(issues))
+        }
+
+        let measured = activity.mapValues { $0.coveredMS(in: span) }
+        guard let best = measured.max(by: { $0.value < $1.value }), best.value > 0 else {
+            issues.insert(.noActivity)
+            return WordEvidence(word: word, coveredMS: measured, overlap: overlap, decision: .unresolved(issues))
+        }
+        let second = measured.filter { $0.key != best.key }.values.max() ?? 0
+        if best.value == second { issues.insert(.tie) }
+        if Double(best.value) / Double(span.count) < thresholds.minCoverage {
+            issues.insert(.insufficientCoverage)
+        }
+        // Subtract integer durations first so 60/40 passes exactly at a 20-point lead.
+        if Double(best.value - second) / Double(span.count) < thresholds.minLead {
+            issues.insert(.insufficientLead)
+        }
+        return WordEvidence(
+            word: word, coveredMS: measured, overlap: overlap,
+            decision: issues.isEmpty ? .assigned(best.key) : .unresolved(issues)
+        )
+    }
+}
