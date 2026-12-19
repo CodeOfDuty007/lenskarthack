@@ -68,7 +68,8 @@ struct FinalPass: Sendable {
         let attributionStart = elapsed()
         do {
             let parts = try await transcript.assemble(meetingID: capture.request.meetingID,
-                                                      tokens: tokens, segments: segments)
+                                                      tokens: tokens, segments: segments,
+                                                      captureDurationMS: capture.durationMS)
             guard !parts.words.isEmpty, !parts.turns.isEmpty else { throw SpeechFailure.attributionFailed }
             record("attribution", from: attributionStart)
             return result(parts)

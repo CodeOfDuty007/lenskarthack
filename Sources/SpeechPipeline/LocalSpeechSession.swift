@@ -132,6 +132,7 @@ public actor LocalSpeechSession: SpeechSession {
         rolling = []
         drain = Task {
             await engine.beginDrain(meetingID)
+            await captions.freeze()
             await capture.stop()
             await reader?.value
             reader = nil

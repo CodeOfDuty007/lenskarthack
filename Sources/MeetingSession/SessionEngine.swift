@@ -103,7 +103,7 @@ public actor SessionEngine: SpeechSession {
                                     buffers: buffers, durationMS: duration, gaps: gaps)
         guard !buffers.isEmpty else {
             let empty = transcript(for: capture, gaps: gaps)
-            finish(gaps.isEmpty ? .complete(empty) : .partial(empty, gaps: gaps))
+            finish(outcome(for: empty))
             return
         }
         output.yield(.progress(meetingID: request.meetingID, stage: "finalising"))
@@ -144,6 +144,7 @@ public actor SessionEngine: SpeechSession {
         let source: OriginalTranscript
         var gaps = capture.gaps
         var requiresGap = false
+        var failure: SpeechFailure?
         func failed(_ reason: SpeechFailure) -> TerminalOutcome {
             .failed(reason, partial: capture.gaps.isEmpty ? nil : transcript(for: capture, gaps: capture.gaps))
         }
@@ -153,6 +154,7 @@ public actor SessionEngine: SpeechSession {
             return failed(reason)
         case .failed(let reason, let partial?):
             source = partial
+            failure = reason
             let gapReason: GapReason
             switch reason {
             case .attributionFailed, .missingAsset(.embedding), .missingAsset(.segmentation),
@@ -185,7 +187,21 @@ public actor SessionEngine: SpeechSession {
             return .failed(.recognitionFailed, partial: source)
         }
         let result = transcript(for: capture, source: source, gaps: gaps)
-        return gaps.isEmpty ? .complete(result) : .partial(result, gaps: gaps)
+        return self.outcome(for: result, failure: failure)
+    }
+
+    private func outcome(for result: OriginalTranscript, failure: SpeechFailure? = nil) -> TerminalOutcome {
+        guard !result.gaps.isEmpty else { return .complete(result) }
+        if result.words.contains(where: { word in word.text.contains { !$0.isWhitespace } }) {
+            return .partial(result, gaps: result.gaps)
+        }
+        // Keep metadata on the failure when no speech survived.
+        let reason: SpeechFailure
+        if let failure { reason = failure }
+        else if result.gaps.contains(where: { $0.reason == .recognitionFailed }) { reason = .recognitionFailed }
+        else if result.gaps.contains(where: { $0.reason == .attributionFailed }) { reason = .attributionFailed }
+        else { reason = .captureFailed }
+        return .failed(reason, partial: result)
     }
 
     private func transcript(for capture: CapturedAudio, source: OriginalTranscript? = nil,
@@ -194,11 +210,17 @@ public actor SessionEngine: SpeechSession {
         let turns = source?.turns ?? []
         let empty = words.isEmpty && turns.isEmpty
         let status: TerminalStatus = gaps.isEmpty ? (empty ? .empty : .complete) : .partial
-        var stages = [StageTiming(stage: "capture", startMS: 0, endMS: capture.stopMS ?? capture.durationMS)]
+        var stages = [StageTiming(stage: "capture", startMS: 0, endMS: capture.stopMS ?? capture.drainedMS)]
         if let stop = capture.stopMS {
             stages.append(StageTiming(stage: "captureEnd", startMS: stop, endMS: capture.drainedMS))
         }
-        stages += source?.stageTimings ?? []
+        // The engine owns capture and, in the local pipeline, drain and delivery.
+        // For other stages keep the first observation of each name.
+        var seen = Set(stages.map(\.stage))
+        if capture.stopMS != nil { seen.insert("delivery") }
+        for stage in source?.stageTimings ?? [] where seen.insert(stage.stage).inserted {
+            stages.append(stage)
+        }
         if capture.stopMS != nil {
             let start = stages.last?.endMS ?? capture.drainedMS
             stages.append(StageTiming(stage: "delivery", startMS: start, endMS: max(start, elapsedMS)))

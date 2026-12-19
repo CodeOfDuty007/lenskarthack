@@ -44,7 +44,9 @@ Register any separately shipped ONNX Runtime and ggml binaries the same way. Car
 
 ## 4. Wire the existing entry point
 
-Add the following factory in A's existing app composition code. Construct the engines using the verified asset URLs. C2 supplies LiveRecognizer, FinalRecognizer and CaptionStage. C3 supplies SpeakerDiarizer and the attribution implementation behind TranscriptStage. Wire their concrete types or narrow wrappers at the composition point once their actual symbols are available. The last stage returns TranscriptParts with word and speaker review reasons on Turn. Use one caption history per session. Return absolute capture offsets from both recognizers, never add the window origin twice.
+Use the package factory below in A's existing app composition code. Construct C2's live and final recognizers and C3's diarizer from the verified asset URLs. Both recognizers return absolute capture offsets. Apply the window origin once.
+
+Each LocalSpeechSession.make call pairs a fresh DefaultCaptionStage with DefaultTranscriptStage. Stop freezes LiveCaptionBuilder before draining. FinalTextBuilder compares the final decode to the complete accepted draft, including its stable prefix. TranscriptAttributor receives the final words, activity intervals and disputed word IDs. Review word disagreements independently of speaker uncertainty. An uncovered word gets its own unresolved turn. A failure with gap evidence but no surviving words remains failed. The capture timing ends at measured Stop even when accepted audio extends beyond that boundary.
 
 ```swift
 import Foundation
@@ -63,13 +65,10 @@ func speechAssets() -> LocalModelAssets {
 }
 
 func makeSpeech(assets: any ModelAssetCatalog, live: any LiveRecognizer,
-                final: any FinalRecognizer, diarizer: any SpeakerDiarizer,
-                captions: any CaptionStage, transcript: any TranscriptStage) -> any SpeechSession {
-    LocalSpeechSession(capture: MicrophoneCaptureSource(), assets: assets,
-                       live: live, final: final, diarizer: diarizer,
-                       captions: captions, transcript: transcript,
-                       mode: .automatic, windowMS: 8_000, stepMS: 1_000,
-                       nowMS: { Int(ProcessInfo.processInfo.systemUptime * 1_000) })
+                final: any FinalRecognizer, diarizer: any SpeakerDiarizer) -> any SpeechSession {
+    LocalSpeechSession.make(capture: MicrophoneCaptureSource(), assets: assets,
+                            live: live, final: final, diarizer: diarizer,
+                            mode: .automatic, windowMS: 8_000, stepMS: 1_000)
 }
 ```
 
