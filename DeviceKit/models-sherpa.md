@@ -57,7 +57,7 @@ Prepare one actor per engine lifetime. It loads both models once, serializes acc
 
 ```swift
 let settings = SherpaDiarizationSettings(clusteringThreshold: 0.5,
-    minDurationOnSeconds: 0.05, minDurationOffSeconds: 0.01,
+    minDurationOnSeconds: 0.3, minDurationOffSeconds: 0.5,
     windowShiftRatio: 0.10, minActiveRatio: 0.20)
 let diarizer = try SherpaSpeakerDiarizer(assets: assets, settings: settings)
 // Inject diarizer into LocalSpeechSession with mode .automatic.
@@ -71,9 +71,9 @@ Keep the trace with A's anonymous case ID and frozen configuration ID. It record
 |---|---|
 | Capture | 16,000 Hz mono Float32 in [-1, 1], full original clock including gaps. Compare sample count divided by 16, rounded down, to the accepted audio duration in ms. |
 | Count | Automatic sets `num_clusters = -1` and uses the distance threshold. `.knownDiagnostic(n)` requires a positive Int32 and bypasses the threshold. Record the disclosed count. Switch back to automatic and verify results on the same input. |
-| Segmentation | Trial minimum on 0.05 s, off 0.01 s. Compare with the installed settings. Longer minimum on can remove short denials. Longer minimum off can bridge interruptions. Check false fragments as well as missed speech. |
+| Segmentation | Default minimum on 0.3 s, off 0.5 s. Compare with the installed settings. Longer minimum on can remove short denials. Longer minimum off can bridge interruptions. Check false fragments as well as missed speech. |
 | Window | The model fixes window size. Read its metadata and pass the verified sample count as `modelWindowSamples` for the trace, otherwise leave it unknown. Shift 0.10 is a fraction of the window. Compare 0.20 on identical development audio. Measure lost switches and end-to-end latency. Keep the faster setting only if critical attribution holds. |
-| Embedding activity | `minActiveRatio = 0.20` controls which windows contribute directly to clustering. Check sparse and quiet speech. This is separate from the word lead rule. Both networks use CPU, one thread each. |
+| Embedding activity | `minActiveRatio = 0.20` controls which windows contribute directly to clustering. Check sparse and quiet speech. Both networks use CPU, one thread each. |
 | Conversion | Round each endpoint to nearest ms, halfway away from zero. Clip to the capture range. Drop invalid indices, nonfinite bounds, reversed, empty or collapsed intervals. Preserve ties and overlap. Investigate every nonzero invalid count before scoring. All-invalid native output fails attribution. |
 
 The [C stream options](https://github.com/k2-fsa/sherpa-onnx/blob/v2.0.4/sherpa-onnx/c-api/c-api.h#L4298-L4321) set the duration and window controls on each call, including explicit zero durations. Output labels are decimal local indices. Only the attributor can assign meeting IDs.
@@ -82,35 +82,28 @@ The [C stream options](https://github.com/k2-fsa/sherpa-onnx/blob/v2.0.4/sherpa-
 
 Use consented fictional recordings on the intended phone. Freeze reference turns and opening identities independently. Include short negations, overlapping corrections, a returning speaker and a later joiner. Replay identical samples with the same capture gaps. Establish the installed pipeline as control. In automatic mode start at 0.50 and compare 0.40 and 0.60, varying only the distance threshold. Inspect splits and merges by voice. Rank critical wrong-speaker errors first, then weakest-speaker recall, whole-turn accuracy and finalization time. Unknown and missing turns count as misses. Keep the control on a tie. Freeze model hashes, runtime, settings and measured minimum before unseen input. Never tune on an unseen or scored meeting.
 
-### Measure the voice-check minimum
+### Measure the optional embedding probe minimum
 
 1. Select multiple independently verified, continuous solo runs from every development voice, including the quietest one. Exclude gaps, overlap and clipped speech. Prepare independent long reference spans and deliberately mismatched comparisons. Keep all samples and vectors temporary on the phone.
 2. For the calibration probe only, initialize the optional extractor with `CoverageThresholds(voiceCheckMinimumMS: 1)` so the fallback cannot censor short trials. Call `embedding(samples:spanMS:localSpeaker:segments:)` with the full indexed audio and complete segmentation. Sweep contained spans from short to long, for example 50 ms increments through 2 s, then narrow around the transition. Vary offsets, repeat each trial, and never pad a short sample. Record only duration, trial counts, readiness failures, invalid vectors and correct or incorrect comparisons.
 3. Establish a repeatable lower bound across voices. Require ready, finite, nonzero vectors and reliable same-voice separation from impostors on independent development spans using the app's frozen comparison rule. Readiness alone cannot confirm identity. If no stable minimum emerges, leave calibration unknown and withhold unsupported matches. Remeasure after model, preprocessing or runtime changes.
-4. Supply the verified positive integer to both consumers. The measured value replaces the 400 ms fallback in either direction. A clean short reply can retain interval attribution even when a second check is unavailable. A short switch with conflicting voices stays unresolved.
+4. Supply the verified positive duration to the optional extractor. It replaces the 400 ms fallback for selecting clean samples. Discard vectors after use.
 
 ```swift
 guard let thresholds = CoverageThresholds().withMeasuredVoiceMinimum(ms: measuredMS)
 else { throw SpeechFailure.attributionFailed }
-let attributor = TranscriptAttributor(thresholds: thresholds)
 let embedder = try SherpaVoiceEmbedder(assets: assets, thresholds: thresholds)
 ```
 
-`DefaultTranscriptStage` constructs `TranscriptAttributor()` directly. C1 must inject the configured attributor there or supply a custom `TranscriptStage` through the session initializer. The factory alone retains the trial fallback. The optional extractor produces evidence only. The caller must decide whether a comparison is supported and discard vectors after use.
-
-For both windows and reruns, count only continuous intersections where each pass reports exactly one active voice. Each contributing intersection must independently meet the voice minimum. Silence or simultaneous speech breaks a run. The former 20 ms floor and 20% relative-duration rule are retired. Use `reconcile(_:with:confirmedNewLocalLabels:)` only with independently established joiner labels from the current pass. The two-argument call assumes no confirmed joiners. Without a supported match or confirmation, keep the words and withhold the ID.
-
 ### Challenge each assumption before freezing
+
+`DefaultTranscriptStage` uses `SimpleAttributor` on a single diarization pass. The optional embedding probe has no role in assigning words. Compare `SherpaRunTrace.segmentCount` with the final turn count and an independent hand count. On a five-minute, three-person replay, look for tens of segments and a turn count within about 25% of the hand count. Record missed replies separately.
 
 | Trial rule | Observation supporting retention | Observation requiring review |
 |---|---|---|
-| 60% word coverage | Independently labelled boundary words at or above the cutoff stay with the right speaker. | Quiet corrections attach to a neighbour, or reliable clean words just below it repeatedly go missing. |
-| 20 percentage point lead | Close splits remain uncertain and wider leads track the reference. | A wide lead often picks the wrong speaker or clean changes are withheld unnecessarily. |
-| Continuous shared minimum | A single clean match at the measured minimum can transfer. Disconnected shorter matches cannot add up to qualify. | A sliver or mixed span transfers a name, or a well-supported return loses its identity. |
-| Independent joiner evidence | A confirmed new voice gets a fresh ID. A separate run after a gap stays unresolved without confirmation or matching evidence. | A long silence creates an identity or transfers the previous speaker's alias. |
-| 20% global margin | A match persists after discounting its weight. Near ties are withheld. | A fragile permutation transfers a name or robust opening matches are frequently rejected. |
-| 100 ms boundary tolerance | A short discrepancy adjoins a supported run within one continuous solo span, and the other voice is independently accounted for. | An isolated rejection across silence is treated as jitter, or merged speakers share one old identity. |
-| 400 ms fallback | The measured minimum is similar and the short-switch safeguard protects corrections. | Shorter spans reliably separate voices or longer spans are needed for reliable checks. Replace with measured data. |
+| Maximum overlap, nearest segment in silence | Words across breaths stay with the same voice. | Misaligned words attach to the wrong neighbour around a change. |
+| Overlap flag when two voices each cover at least half a word | The turn keeps its speaker and reviewers see the disputed span. | Overlapping corrections go unflagged or a clean handoff is repeatedly flagged. |
+| Fold at most two words spanning under 1,000 ms between matching voices | Brief diarizer errors disappear and longer changes remain. | Genuine short answers or denials are absorbed into another voice. |
 | Automatic versus disclosed known count | Automatic recovers established voices and joiners without swaps. | A diagnostic count masks merges or splits, or automatic misses the quietest voice. Keep automatic for joiner and unseen runs. |
 
 Run `scripts/test.sh --disable-sandbox` for the normal package. Run `scripts/test.sh --disable-sandbox -Xswiftc -DSHERPA_HELPER_TESTS --filter DiarizationConversionTests` for the opt-in Swift Testing fixtures under the round 3 source-only write scope. Neither command qualifies iOS inference.
