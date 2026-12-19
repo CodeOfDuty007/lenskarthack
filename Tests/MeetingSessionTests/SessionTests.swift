@@ -228,3 +228,40 @@ private func collected(_ session: SessionEngine) async -> [SpeechEvent] {
     #expect(partial.words == transcript(start).words)
     #expect(gaps == [Gap(reason: .attributionFailed)])
 }
+
+@Test func finalizerEchoingCaptureGapDoesNotDuplicateIt() async throws {
+    let start = startRequest()
+    let engine = SessionEngine(readiness: .ready, sampleRate: 1_000, nowMS: { 100 }) { capture in
+        .partial(transcript(capture.request), gaps: capture.gaps)
+    }
+    try await engine.start(start)
+    await engine.accept(CaptureBuffer(startSample: 10, samples: [0.2]), meetingID: start.meetingID)
+    await engine.requestStop()
+    let events = await collected(engine)
+    guard case .terminal(start.meetingID, .partial(let result, let gaps)) = events.last else {
+        Issue.record("Missing sample discontinuity")
+        return
+    }
+    #expect(result.durationMS == 11)
+    #expect(result.gaps == gaps)
+    #expect(gaps == [Gap(startMS: 0, endMS: 10, reason: .bufferLoss)])
+}
+
+@Test func interruptionSurvivesForeignTerminalPayload() async throws {
+    let start = startRequest()
+    let engine = SessionEngine(readiness: .ready, nowMS: { 100 }) { _ in
+        .complete(transcript(startRequest()))
+    }
+    try await engine.start(start)
+    await engine.accept(tail, meetingID: start.meetingID)
+    await engine.interrupt(start.meetingID)
+    await engine.requestStop()
+    let events = await collected(engine)
+    guard case .terminal(start.meetingID, .failed(.recognitionFailed, let partial?)) = events.last else {
+        Issue.record("Missing local failure evidence")
+        return
+    }
+    #expect(partial.meetingID == start.meetingID)
+    #expect(partial.words.isEmpty && partial.turns.isEmpty)
+    #expect(partial.gaps == [Gap(startMS: 0, reason: .interruption)])
+}

@@ -123,36 +123,49 @@ public actor SessionEngine: SpeechSession {
     private func normalize(_ outcome: TerminalOutcome, for capture: CapturedAudio) -> TerminalOutcome {
         let source: OriginalTranscript
         var gaps = capture.gaps
+        var requiresGap = false
+        func failed(_ reason: SpeechFailure) -> TerminalOutcome {
+            .failed(reason, partial: capture.gaps.isEmpty ? nil : transcript(for: capture, gaps: capture.gaps))
+        }
         switch outcome {
         case .cancelled: return .cancelled
         case .failed(let reason, nil):
-            guard !gaps.isEmpty else { return outcome }
-            return .failed(reason, partial: transcript(for: capture, gaps: gaps))
+            return failed(reason)
         case .failed(let reason, let partial?):
             source = partial
-            let gapReason: GapReason = reason == .attributionFailed ? .attributionFailed : .recognitionFailed
-            gaps.append(Gap(reason: gapReason))
+            let gapReason: GapReason
+            switch reason {
+            case .attributionFailed, .missingAsset(.embedding), .missingAsset(.segmentation),
+                 .invalidAsset(.embedding), .invalidAsset(.segmentation):
+                gapReason = .attributionFailed
+            case .microphonePermissionRequired, .microphoneDenied, .microphoneUnavailable, .captureFailed:
+                gapReason = .inputLost
+            case .recognitionFailed, .missingAsset, .invalidAsset:
+                gapReason = .recognitionFailed
+            case .duplicateStart:
+                return failed(reason)
+            }
+            if !(gaps + source.gaps).contains(where: { $0.reason == gapReason }) {
+                gaps.append(Gap(reason: gapReason))
+            }
         case .partial(let partial, let reported):
             source = partial
-            gaps += reported
+            requiresGap = true
+            for gap in reported where !gaps.contains(gap) { gaps.append(gap) }
         case .complete(let complete):
             source = complete
         }
         guard source.meetingID == capture.request.meetingID,
               source.configurationID == capture.request.configurationID, source.revision == 1 else {
-            return .failed(.recognitionFailed, partial: nil)
+            return failed(.recognitionFailed)
         }
         for gap in source.gaps where !gaps.contains(gap) { gaps.append(gap) }
-        if (source.status == .partial || isPartial(outcome)) && gaps.isEmpty {
-            gaps.append(Gap(reason: .recognitionFailed))
+        if (source.status == .partial || requiresGap) && gaps.isEmpty {
+            // A partial without a gap has no evidence for its cause or interval.
+            return .failed(.recognitionFailed, partial: source)
         }
         let result = transcript(for: capture, source: source, gaps: gaps)
         return gaps.isEmpty ? .complete(result) : .partial(result, gaps: gaps)
-    }
-
-    private func isPartial(_ outcome: TerminalOutcome) -> Bool {
-        if case .partial = outcome { return true }
-        return false
     }
 
     private func transcript(for capture: CapturedAudio, source: OriginalTranscript? = nil,
