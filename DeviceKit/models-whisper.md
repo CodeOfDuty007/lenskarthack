@@ -86,7 +86,7 @@ Copy the actual values into the matching worksheet rows, including any deviation
 | Phone model, iOS build, storage available | Actual device, OS build, free space, installed assets and cold-start readiness |
 | Live ASR, final ASR, quantisation and decoding settings | Both filenames and quantizations, live 8 s window and 1 s step, one full final pass, four threads per context, greedy best-of-one, temperature 0, temperature increment 0, no prior context, non-speech suppression on |
 | Sample rate, channel count, audio route, language, translation | 16,000 Hz mono Float32, actual route, automatic language (`"auto"`, detection-only mode off), translation off |
-| Short-segment policy, extra check and alignment version | Token timestamps enabled, absolute milliseconds from the supplied origin once, 10 ms ticks, segment fallback, unknown if neither usable, D2-v2 WER, C3 alignment version and thresholds |
+| Short-segment policy, extra check and alignment version | Token timestamps enabled, absolute milliseconds from the supplied origin once, 10 ms ticks, segment fallback, unknown if neither usable, D2-v3 WER, C3 alignment version and thresholds |
 | Other worksheet rows | Record actual segmentation and embedding assets, count mode, notes settings, room and seat geometry, battery, charging and thermal state, date, time zone, anonymous case and observer IDs |
 
 Greedy decoding with one candidate and no temperature fallback avoids stochastic retries and bounds the number of searches per window. It does not guarantee identical outputs across devices or backends. Both contexts use zero decoder offset. Only the merger adds the original window or recording offset. The adapter retains the actual byte stream across subword boundaries and does no language or script rewriting.
@@ -100,3 +100,16 @@ Greedy decoding with one candidate and no temperature fallback avoids stochastic
 5. With local weights missing, swapped or damaged, is Record blocked with the correct role? Test in Airplane Mode after a cold launch and inspect logging and networking separately. Replay the same fictional fixture twice before the two fresh scored runs.
 
 All model identity, native compilation, device performance and release results remain unverified until those checks run.
+
+## Freeze D2-v3 for the WER sample
+
+Scoring keys never replace transcript text or hide draft/final disputes. Freeze the protected names and object words before viewing either hypothesis. Keep the number of spoken reference words as the denominator, even when multiple words match one written amount.
+
+| Input in the sample | D2-v3 comparison |
+|---|---|
+| `rupaye`, `rupees`, `rupaiya`, `rupay`, `rs`, `Rs.`, `रुपये`, `रुपए`, `₹`, `INR` | One rupee unit before or after an amount. Match case-insensitively and ignore incidental punctuation. Protected words cannot use these aliases. |
+| Hindi cardinal or 1–99 in ASCII or Devanagari digits followed by a listed scale | Match the product as a single numeric value. A following spoken rupee unit can match a leading symbol. |
+| Missing or changed currency on an otherwise equal amount | One edit, including for a spoken compound. Keep distinct currency symbols distinct. |
+| Leading decimal point, sign, trailing currency or percent | Preserve the marker. Changing it changes the amount. |
+
+Record the version returned by `WordErrorScorer.version` with the sample. The complete cardinal, scale and spelling tables live in [WordError.swift](../Sources/SpeechText/WordError.swift).

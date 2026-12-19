@@ -16,7 +16,8 @@ struct BuilderTests {
         let next = builder.ingest(sequence: 3, windowStartMS: 200, windowEndMS: 900,
                                   tokens: revised, elapsedMS: 980, micLevel: 0.8)
         let snapshot = try #require(next)
-        #expect(snapshot.stableText == "go")
+        // Only the second occurrence was confirmed. It cannot commit past the first.
+        #expect(snapshot.stableText.isEmpty)
         #expect(snapshot.stableText + snapshot.draftText == "go go now please.")
         #expect(snapshot.meetingID == id)
         #expect(snapshot.sequence == 3)
@@ -61,7 +62,8 @@ struct BuilderTests {
         let unknown = untimed("जी")
         let final = [late, unknown] + segment
         let result = FinalTextBuilder.build(final: final, drafts: [], captureDurationMS: 400)
-        let ordered = [segment[0], unknown, segment[1], late]
+        let ordered = [segment[0], unknown, RecognizedToken(text: "नहीं।", startMS: 100,
+                                                               endMS: 300, timing: .segment), late]
         #expect(result.words.map { Array($0.text.utf8) } == ordered.map { Array($0.text.utf8) })
         #expect(result.words.map(\.timingQuality) == [.segment, .unknown, .segment, .word])
         #expect(result.words.map(\.startMS) == [100, nil, 100, 300])

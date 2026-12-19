@@ -13,8 +13,8 @@ struct WordErrorTests {
     }
 
     @Test func frozenMapAndSpokenDenominator() {
-        #expect(WordErrorScorer.version == "D2-v2")
-        // V2 requires matching units. Keep both sides of the compound unitless.
+        #expect(WordErrorScorer.version == "D2-v3")
+        // V3 requires matching units. Keep both sides of the compound unitless.
         let score = WordErrorScorer.score(reference: "Haan, hoon! दस pachaas hazaar चालीस १२",
                                           hypothesis: "han हूँ 10 50,000 40 12")
         #expect(score.referenceWords == 7)

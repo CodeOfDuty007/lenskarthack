@@ -97,7 +97,8 @@ enum RecognitionReview {
                 while number < parts.count && isAmountPrefix(parts[number]) { number += 1 }
                 if number < parts.count && parts[number].contains(where: \.isNumber) {
                     var end = number + 1
-                    if end < parts.count && parts[end] == "%" { end += 1 }
+                    if end < parts.count, parts[end].count == 1, let c = parts[end].first,
+                       c == "%" || isCurrencySymbol(c) { end += 1 }
                     let text = parts[i..<end].joined()
                     keys.append(lexicalWords(text).joined(separator: " "))
                     i = end

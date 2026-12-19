@@ -119,6 +119,6 @@ struct WhisperTokenMergerTests {
         #expect(live.draftTokens == expected)
         let final = FinalTextBuilder.build(final: expected, drafts: live.draftTokens, captureDurationMS: 600)
         #expect(final.disputes.isEmpty)
-        #expect(final.words.map(\.text).joined() == "start अभी go")
+        #expect(final.words.map(\.text) == ["start", "अभी", "go"])
     }
 }

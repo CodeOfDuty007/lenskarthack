@@ -1,18 +1,6 @@
 import MeetingContract
 
 extension RecognizedToken {
-    /// Match case and incidental punctuation only. Never render this key.
-    fileprivate var captionKey: String {
-        let words = lexicalWords(text)
-        return words.isEmpty ? text : words.joined(separator: " ")
-    }
-
-    fileprivate func sameOccurrence(as other: Self) -> Bool {
-        guard let a = interval, let b = other.interval, captionKey == other.captionKey else { return false }
-        let overlap = min(a.upperBound, b.upperBound) - max(a.lowerBound, b.lowerBound)
-        return overlap > max(a.count, b.count) / 2
-    }
-
     var interval: Range<Int>? {
         guard timing != .unknown, let startMS, let endMS,
               startMS >= 0, startMS < endMS else { return nil }
@@ -20,21 +8,20 @@ extension RecognizedToken {
     }
 }
 
-/// One instance per capture. The session routes results by meeting ID and
-/// assigns sequence numbers when scheduling recognition, before decoding.
+/// The committed prefix is immutable. Unconfirmed evidence stays in the
+/// ordered draft across omissions, including empty recognizer responses.
 struct CaptionAssembler: Sendable {
     private(set) var sequence: Int?
-    private(set) var stable: [RecognizedToken] = []
-    private(set) var draft: [RecognizedToken] = []
+    private var units: [CaptionUnit] = []
+    private var trailingPunctuation: [RecognizedToken] = []
+    private var committed = 0
     private var stopped = false
     private var previousWindow: Range<Int>?
 
-    /// Replace the whole display with these words on each accepted update.
-    var words: [RecognizedToken] { stable + draft }
+    var stable: [RecognizedToken] { units.prefix(committed).flatMap(\.pieces) }
+    var draft: [RecognizedToken] { units.dropFirst(committed).flatMap(\.pieces) + trailingPunctuation }
+    var words: [RecognizedToken] { units.flatMap(\.pieces) + trailingPunctuation }
 
-    /// A rolling window is a complete reading of [start, end) on the original
-    /// clock. The left edge advances the stable prefix. A shorter retry can
-    /// revise the middle without discarding a previously observed tail.
     @discardableResult
     mutating func accept(sequence next: Int, window: Range<Int>, tokens: [RecognizedToken]) -> Bool {
         guard !stopped, window.lowerBound >= 0, !window.isEmpty,
@@ -42,105 +29,95 @@ struct CaptionAssembler: Sendable {
               previousWindow.map({ window.lowerBound >= $0.lowerBound }) ?? true
         else { return false }
 
-        var incoming = tokens.filter { $0.interval?.overlaps(window) ?? true }
-        if let previousWindow {
-            let left = window.lowerBound
-            // Only words entirely before the window can become stable.
-            var prefixEnd = 0
-            for (index, token) in draft.enumerated() {
-                guard let span = token.interval else {
-                    if previousWindow.upperBound <= left { prefixEnd = index + 1 }
-                    continue
-                }
-                guard span.upperBound <= left else { break }
-                // Keep untimed fragments preceding this anchor in source order.
-                prefixEnd = index + 1
+        let visible = tokens.filter { $0.interval?.overlaps(window) ?? true }
+        let incoming = CaptionUnit.hypothesis(visible, window: window, sequence: next)
+        if incoming.isEmpty {
+            // A punctuation-only update has no lexical vote. Repeated
+            // updates replace that suffix without changing committed text.
+            let suffix = visible.map(\.text).joined()
+            if suffix.contains(where: { !$0.isWhitespace }) {
+                let last = units.last?.pieces.map(\.text).joined() ?? ""
+                trailingPunctuation = last.hasSuffix(suffix) ? [] : visible
             }
-            stable.append(contentsOf: draft.prefix(prefixEnd))
-            // A small shift of the end offset can bring a stable word back
-            // into the new window. Keep stable text immutable.
-            if let last = stable.last, last.timing == .word,
-               let first = incoming.first, first.timing == .word,
-               last.sameOccurrence(as: first) {
-                incoming.removeFirst()
-            }
-            let remainder = draft.dropFirst(prefixEnd)
-            restoreUntimedRuns(from: remainder, in: &incoming)
-            // A short retry must cover a majority of a word before its
-            // absence can remove that word from the right edge.
-            let tail = remainder.drop { old in
-                guard let span = old.interval else { return true }
-                guard span.lowerBound < window.upperBound else { return false }
-                if span.upperBound <= window.upperBound { return true }
-                let covered = window.upperBound - max(span.lowerBound, left)
-                return covered > span.count / 2 || incoming.contains {
-                    $0.sameOccurrence(as: old)
-                }
-            }
-
-            // A word across the edge may reappear on a retry of this window.
-            // Keep it replaceable until the window advances past its end.
-            let boundary = remainder.prefix { token in
-                guard let span = token.interval else { return false }
-                return span.lowerBound < left
-            }
-            var retained = boundary.prefix { ($0.endMS ?? left) <= (incoming.first?.interval?.lowerBound ?? left) }
-
-            // A coarse segment can straddle the edge with only its last
-            // few words repeated. Keep the prefix without dividing its time.
-            if !boundary.isEmpty, boundary.allSatisfy({ $0.timing == .segment }),
-               let first = incoming.first?.interval, boundary.last?.interval?.overlaps(first) == true {
-                let count = overlapCount(boundary, incoming)
-                if count > 0 { retained = boundary.dropLast(count) }
-            }
-
-            // With no old clock, require a normalized suffix/prefix match.
-            if previousWindow.lowerBound < left, previousWindow.overlaps(window),
-               remainder.allSatisfy({ $0.interval == nil }) {
-                stable.append(contentsOf: remainder.dropLast(overlapCount(remainder, incoming)))
-            }
-            draft = Array(retained) + incoming + Array(tail)
+        } else if let previousWindow {
+            trailingPunctuation = []
+            merge(incoming, window: window, previous: previousWindow)
         } else {
-            draft = incoming
+            units = incoming
         }
         previousWindow = window
         sequence = next
         return true
     }
 
-    // An untimed run belongs before its next source anchor. A refresh
-    // that repeats the anchor alone cannot establish that the run was
-    // absent. Carry it forward without assigning it the anchor's time.
-    private func restoreUntimedRuns(from remainder: ArraySlice<RecognizedToken>,
-                                    in incoming: inout [RecognizedToken]) {
-        var cursor = incoming.startIndex
-        var pending: [RecognizedToken] = []
-        for token in remainder {
-            guard token.interval != nil else {
-                pending.append(token)
-                continue
-            }
-            defer { pending.removeAll(keepingCapacity: true) }
-            guard !pending.isEmpty,
-                  let index = incoming[cursor...].firstIndex(where: {
-                      $0.sameOccurrence(as: token)
-                  }) else { continue }
-            if index == 0 || incoming[index - 1].interval != nil {
-                incoming.insert(contentsOf: pending, at: index)
-                cursor = index + pending.count + 1
-            } else {
-                cursor = index + 1
+    /// Clip the search to the shared audio. A decoder can report a word or
+    /// segment starting before the requested edge. Its center can extend the
+    /// search left, without using duration as an identity test.
+    private func overlap(_ incoming: [CaptionUnit], window: Range<Int>) -> Range<Int> {
+        var left = window.lowerBound
+        if let first = incoming.first?.interval, first.lowerBound < left {
+            left = min(left, first.lowerBound + first.count / 2)
+        }
+        let right = window.upperBound
+        var start = units.count
+        while start > 0 {
+            let unit = units[start - 1]
+            guard (unit.interval ?? unit.window).upperBound > left else { break }
+            start -= 1
+        }
+        // Once a known anchor is beyond this retry, preserve its entire
+        // suffix, including any untimed fragments following the anchor.
+        let end = units[start...].firstIndex { ($0.interval ?? $0.window).lowerBound >= right }
+        return start..<(end ?? units.count)
+    }
+
+    private mutating func merge(_ incoming: [CaptionUnit], window: Range<Int>, previous: Range<Int>) {
+        let range = overlap(incoming, window: window)
+        // When the previous window included the committed edge but this
+        // one starts beyond it, the match is a suffix, not a common prefix.
+        // Keep that agreement pending until the new boundary is established.
+        let crossedBoundary = committed > 0 && range.lowerBound == committed &&
+            units[committed - 1].sequence == sequence
+        let old = units[range]
+        let sharedEnd = old.map(\.window.upperBound).max() ?? window.lowerBound
+        let count = incoming.prefix { ($0.interval?.lowerBound ?? window.lowerBound) < sharedEnd }.count
+        let steps = CaptionAlignment.steps(old, Array(incoming.prefix(count)),
+                                           sliding: window.lowerBound > previous.lowerBound,
+                                           extending: window.upperBound > previous.upperBound)
+        var i = range.lowerBound, j = 0
+        var merged: [CaptionUnit] = []
+        for step in steps {
+            switch step {
+            case .retain:
+                merged.append(units[i])
+                i += 1
+            case .insert:
+                if i >= committed { merged.append(incoming[j]) }
+                j += 1
+            case .match, .substitute:
+                if i < committed {
+                    var fixed = units[i]
+                    if step == .match {
+                        fixed.window = window
+                        fixed.interval = incoming[j].interval
+                        fixed.sequence = incoming[j].sequence
+                    }
+                    merged.append(fixed)
+                } else {
+                    var current = incoming[j]
+                    current.confirmed = step == .match && (units[i].confirmed || units[i].sequence == sequence)
+                    merged.append(current)
+                }
+                i += 1
+                j += 1
             }
         }
+        if i >= committed { merged.append(contentsOf: incoming.dropFirst(j)) }
+        units.replaceSubrange(range, with: merged)
+        guard !crossedBoundary else { return }
+        while committed < units.count && units[committed].confirmed { committed += 1 }
     }
 
-    private func overlapCount(_ old: ArraySlice<RecognizedToken>, _ new: [RecognizedToken]) -> Int {
-        stride(from: min(old.count, new.count), through: 1, by: -1).first { count in
-            old.suffix(count).elementsEqual(new.prefix(count)) { $0.captionKey == $1.captionKey }
-        } ?? 0
-    }
-
-    /// Freeze previews while the session drains accepted audio.
     mutating func stop() { stopped = true }
 }
 

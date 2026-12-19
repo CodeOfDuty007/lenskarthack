@@ -1,5 +1,9 @@
 import Foundation
 
+func isCurrencySymbol(_ character: Character) -> Bool {
+    character.unicodeScalars.first?.properties.generalCategory == .currencySymbol
+}
+
 /// Currency symbols and leading signs are meaningful next to a number.
 func isAmountPrefix(_ text: String) -> Bool {
     if text == "rs" || text == "rs." { return true }
@@ -17,14 +21,30 @@ func lexicalWords(_ text: String) -> [String] {
     for (index, character) in characters.enumerated() {
         if character.isLetter || character.isNumber {
             if character.isNumber && current.isEmpty { current = prefix }
+            if character.isLetter && prefix.first.map(isCurrencySymbol) == true {
+                result.append(prefix)
+            }
             prefix = ""
             current.append(character)
+        } else if character == ".", current.isEmpty, index + 1 < characters.count,
+                  characters[index + 1].isNumber {
+            current = prefix + "."
+            prefix = ""
+        } else if character == "%" || isCurrencySymbol(character) {
+            if current.last?.isNumber == true {
+                current.append(character)
+            } else if current.isEmpty, result.last?.last?.isNumber == true,
+                      index + 1 == characters.count || !characters[index + 1].isNumber {
+                result[result.count - 1].append(character)
+            } else if character != "%" {
+                if !current.isEmpty {
+                    result.append(current)
+                    current = ""
+                }
+                prefix.append(character)
+            }
         } else if current.isEmpty && isAmountPrefix(String(character)) {
             prefix.append(character)
-        } else if character == "%", current.last?.isNumber == true {
-            current.append(character)
-        } else if character == "%", current.isEmpty, result.last?.last?.isNumber == true {
-            result[result.count - 1].append(character)
         } else if character == "'" || character == "’" {
             continue
         } else if [".", ":", ","].contains(character), current.last?.isNumber == true,
@@ -39,22 +59,32 @@ func lexicalWords(_ text: String) -> [String] {
         }
     }
     if !current.isEmpty { result.append(current) }
+    if prefix.first.map(isCurrencySymbol) == true { result.append(prefix) }
     return result
 }
 
-/// D2-v2 keeps currency symbols, signs and percent markers with digit
+/// D2-v3 keeps currency symbols, signs and percent markers with digit
 /// strings. Changing a marker changes one scored word. Incidental punctuation
-/// remains ignored. V2 maps Devanagari digits to ASCII, the listed Hindi
+/// remains ignored. V3 maps Devanagari digits to ASCII, the listed Hindi
 /// cardinals 0...99 in Roman/Devanagari to digits, and sau, hazaar, lakh
 /// and crore to their scales. A single nonzero cardinal followed by one
 /// scale may match one digit string at zero edits. No general transliteration.
+/// Currency words adjacent to amounts follow the currencyAliases table.
 /// The only other groups are haan/han/हाँ/हां, hoon/hun/हूँ/हूं and
 /// hain/हैं. Names or objects homographic with entries can be protected
 /// explicitly on both sides. No negation, weekday or task-specific aliases.
 /// Freeze this version before viewing output. Never render these keys.
 public enum WordErrorScorer {
     /// Frozen worksheet equivalence map identifier.
-    public static let version = "D2-v2"
+    public static let version = "D2-v3"
+
+    /// Scoring only. Case and incidental periods are ignored (Rs. → rs).
+    /// One such unit before or after a number matches the same symbol.
+    /// An absent or changed unit costs one edit for the same numeric value.
+    public static let currencyAliases = [
+        "rupaye": "₹", "rupees": "₹", "rupaiya": "₹", "rupay": "₹",
+        "rs": "₹", "रुपये": "₹", "रुपए": "₹", "₹": "₹", "inr": "₹"
+    ]
 
     /// Roman and Devanagari Hindi forms keyed by lowercase spelling.
     public static let cardinals: [String: Int] = {
@@ -127,22 +157,50 @@ public enum WordErrorScorer {
         }
         let source = lexicalWords(reference)
         let target = lexicalWords(hypothesis)
-        func compounds(_ words: [String], normalized: [String]) -> [Int: String] {
-            var values: [Int: String] = [:]
-            for i in words.indices.dropFirst() {
-                let first = words[i - 1]
-                guard !protected.contains(first), !protected.contains(words[i]),
-                      let scale = scales[words[i]], normalized[i - 1].allSatisfy(\.isNumber),
-                      let factor = Int(normalized[i - 1]),
-                      (1...99).contains(factor) else { continue }
-                values[i + 1] = String(factor * scale)
+        // Keep every original word in the edit graph. Optional amount
+        // spans preserve the spoken denominator and ordinary deletion costs.
+        func amounts(_ words: [String], _ keys: [String]) -> [Int: [AmountSpan]] {
+            var result: [Int: [AmountSpan]] = [:]
+            func currency(_ index: Int) -> String? {
+                guard words.indices.contains(index), !protected.contains(words[index]) else { return nil }
+                let word = words[index]
+                if let alias = currencyAliases[word] { return alias }
+                if word.count == 1, let c = word.first, isCurrencySymbol(c) { return word }
+                return nil
             }
-            return values
+            for i in words.indices where !protected.contains(words[i]) {
+                var value = keys[i]
+                var symbol: String?
+                if let first = value.first, isCurrencySymbol(first) {
+                    symbol = String(value.removeFirst())
+                } else if let last = value.last, isCurrencySymbol(last) {
+                    symbol = String(value.removeLast())
+                }
+                guard value.first?.isNumber == true, !protected.contains(value),
+                      !protected.contains(symbol ?? "") else { continue }
+
+                func add(_ number: String, end: Int) {
+                    let amount = AmountSpan(start: i, value: number, symbol: symbol)
+                    result[end, default: []].append(amount)
+                    guard symbol == nil else { return }
+                    if let before = currency(i - 1) {
+                        result[end, default: []].append(AmountSpan(start: i - 1, value: number, symbol: before))
+                    }
+                    if let after = currency(end) {
+                        result[end + 1, default: []].append(AmountSpan(start: i, value: number, symbol: after))
+                    }
+                }
+                add(value, end: i + 1)
+                if i + 1 < words.count, !protected.contains(words[i + 1]),
+                   let scale = scales[words[i + 1]], let factor = Int(value), (1...99).contains(factor) {
+                    add(String(factor * scale), end: i + 2)
+                }
+            }
+            return result
         }
         let sourceKeys = keys(source), targetKeys = keys(target)
-        let edits = wordEdits(sourceKeys, targetKeys,
-                              sourcePairs: compounds(source, normalized: sourceKeys),
-                              targetPairs: compounds(target, normalized: targetKeys))
+        let edits = wordEdits(sourceKeys, targetKeys, sourceAmounts: amounts(source, sourceKeys),
+                              targetAmounts: amounts(target, targetKeys))
         return Score(referenceWords: source.count,
                      substitutions: edits.filter { !$0.source.isEmpty && !$0.target.isEmpty }.count,
                      deletions: edits.filter { $0.target.isEmpty }.count,
