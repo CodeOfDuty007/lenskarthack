@@ -242,6 +242,15 @@ import MeetingTestSupport
         }
         precondition(product.isPartial && product.gaps.count == 1 && product.reviewItems.count == 1)
         precondition(product.reviewItems.first?.nearby == [confirmed.id] && product.notesPanel == nil && !product.notesBusy)
+        // A later unknown loss must override any reassuring earlier interval.
+        let bounded = Gap(startMS: 2_100, endMS: 2_800, reason: .recognitionFailed)
+        try await scripted { id in
+            .partial(record(id, status: .partial, gaps: [bounded]), gaps: [bounded, recognition])
+        }
+        precondition(product.isPartial && product.gaps.count == 2)
+        precondition(product.gaps.contains("Transcription interrupted · 2100–2800 ms"))
+        precondition(product.lines.allSatisfy { $0.uncertainWords && $0.voiceUnclear })
+        precondition(product.notesPanel == nil && !product.notesBusy)
         let historyCount = product.history.count
         let unconfirmed = TranscriptReviewItem(id: "preview", category: .unconfirmedSpeech,
                                                draftReading: privateDraft, finalReading: "")

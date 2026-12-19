@@ -14,6 +14,14 @@ struct SummaryEntry: Codable, Sendable, Equatable {
     var namedOwner: String? = nil
 }
 
+extension SummaryEntry {
+    var isActionCandidate: Bool {
+        let kind = category.lowercased()
+        return ["task", "action", "open"].contains(kind) ||
+            (kind == "review" && (dateNeedsReview == true || owner != nil || namedOwner != nil))
+    }
+}
+
 struct MeetingSummary: Codable, Sendable, Equatable {
     var overview: String
     var items: [SummaryEntry]
@@ -37,6 +45,10 @@ extension MeetingSummary {
 }
 
 extension MeetingSummary {
+    /// A topic names the conversation but cannot replace its outcomes.
+    /// Keep distinct points with their own sources below a topic-only lead.
+    var isTopicLead: Bool { plainOverview?.hasPrefix("The team discussed ") == true }
+
     /// The citations are navigable metadata, not part of the searchable words.
     var plainOverview: String? {
         guard let ids = citedRows, !ids.isEmpty else { return nil }

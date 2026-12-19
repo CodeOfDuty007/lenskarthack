@@ -31,13 +31,15 @@ public actor SessionEngine: SpeechSession {
     private var origin = 0
     private var lastPreview: LiveSnapshot?
     private var stopMS: Int?
+    private let continuousPCM: Bool
     private var audio: AudioBufferLedger
     private var interruptions: [Gap] = []
 
     public init(readiness: SpeechReadiness, sampleRate: Int = 16_000,
                 nowMS: @escaping @Sendable () -> Int = { Int(ProcessInfo.processInfo.systemUptime * 1_000) },
-                finalize: @escaping Finalizer) {
+                continuousPCM: Bool = false, finalize: @escaping Finalizer) {
         (events, output) = AsyncStream.makeStream()
+        self.continuousPCM = continuousPCM
         availability = readiness
         self.nowMS = nowMS
         audio = AudioBufferLedger(sampleRate: sampleRate)
@@ -58,7 +60,7 @@ public actor SessionEngine: SpeechSession {
     @discardableResult
     public func accept(_ buffer: CaptureBuffer, meetingID: MeetingID) -> Bool {
         guard state == .recording, request?.meetingID == meetingID else { return false }
-        return audio.accept(buffer)
+        return audio.accept(buffer, continuousPCM: continuousPCM)
     }
 
     public func publish(_ snapshot: LiveSnapshot) {
@@ -109,7 +111,16 @@ public actor SessionEngine: SpeechSession {
         state = .finalising
         let drainedMS = elapsedMS
         let duration = max(stopMS ?? drainedMS, audio.durationMS, interruptions.compactMap(\.endMS).max() ?? 0)
-        let buffers = audio.closeAndDrain()
+        let buffers: [CaptureBuffer]
+        if continuousPCM {
+            guard let packed = audio.closeContinuous() else {
+                finish(.failed(.captureFailed, partial: nil))
+                return
+            }
+            buffers = packed
+        } else {
+            buffers = audio.closeAndDrain()
+        }
         let gaps = interruptions + audio.gaps.filter { loss in
             !interruptions.contains { $0.startMS == loss.startMS && $0.endMS == loss.endMS }
         }

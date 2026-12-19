@@ -1,4 +1,4 @@
-// COMPILE-UNVERIFIED. Requires the sherpa-onnx v2.0.4 C API and iOS SDK.
+// Requires the sherpa-onnx v2.0.4 C API and device SDK.
 // See DeviceKit/models-sherpa.md for the local SherpaOnnx Clang module.
 #if canImport(SherpaOnnx) && os(iOS)
 import Foundation
@@ -76,10 +76,13 @@ private final class NativeHandle {
 /// independent full-recording stream. Only the clustering config changes.
 public actor SherpaSpeakerDiarizer: SpeakerDiarizer {
     private let engine: NativeHandle
+    private let progress: InferenceProgress?
     public let settings: SherpaDiarizationSettings
     public private(set) var lastTrace: SherpaRunTrace?
 
-    public init(assets: any ModelAssetCatalog, settings: SherpaDiarizationSettings = .init()) throws {
+    public init(assets: any ModelAssetCatalog, settings: SherpaDiarizationSettings = .init(),
+                progress: InferenceProgress? = nil) throws {
+        self.progress = progress
         try settings.validate()
         let segmentation = try localPath(.segmentation, in: assets)
         let embedding = try localPath(.embedding, in: assets)
@@ -111,6 +114,22 @@ public actor SherpaSpeakerDiarizer: SpeakerDiarizer {
     }
 
     public func diarize(samples: [Float], mode: SpeakerCountMode) async throws -> [DiarizationSegment] {
+        try run(samples, mode: mode, regroup: nil)
+    }
+
+    /// Sherpa 2.0.4 permits changing clustering on a populated stream.
+    /// The second pass still performs inference. Keep the native model,
+    /// input allocation and validation only once, and release the first
+    /// result before attempting the alternate. No state is shared between calls.
+    typealias Alternate = (threshold: Float, accepts: @Sendable (Int) -> Bool)
+    typealias Regroup = @Sendable ([DiarizationSegment]) -> Alternate?
+
+    func automatic(samples: [Float], regroup: @escaping Regroup) async throws -> [DiarizationSegment] {
+        try run(samples, mode: .automatic, regroup: regroup)
+    }
+
+    private func run(_ samples: [Float], mode: SpeakerCountMode,
+                     regroup: Regroup?) throws -> [DiarizationSegment] {
         var trace = SherpaRunTrace(runtimeVersion: String(cString: SherpaOnnxGetVersionStr()),
                                    settings: settings, mode: mode, sampleCount: samples.count)
         defer { lastTrace = trace }
@@ -146,29 +165,64 @@ public actor SherpaSpeakerDiarizer: SpeakerDiarizer {
             SherpaOnnxAcceptWaveformOffline(stream, 16_000, $0.baseAddress, count)
         }
         try Task.checkCancellation()
-        guard let result = SherpaOnnxOfflineSpeakerDiarizationProcessStream(sd, stream)
-        else { throw SpeechFailure.attributionFailed }
-        defer { SherpaOnnxOfflineSpeakerDiarizationDestroyResult(result) }
-        try Task.checkCancellation()
-        let size = Int(SherpaOnnxOfflineSpeakerDiarizationResultGetNumSegments(result))
-        guard size >= 0 else { throw SpeechFailure.attributionFailed }
-        if size == 0 {
+        func pass(_ progress: InferenceProgress?, _ trace: inout SherpaRunTrace) throws -> [DiarizationSegment] {
+            // The C API invokes these callbacks synchronously. A cancelled owner
+            // still waits for the decoder to drain before releasing the stream.
+            let response = withExtendedLifetime(progress) {
+                guard let progress else { return SherpaOnnxOfflineSpeakerDiarizationProcessStream(sd, stream) }
+                return SherpaOnnxOfflineSpeakerDiarizationProcessStreamWithCallback(sd, stream, { done, total, raw in
+                    guard let raw else { return 0 }
+                    Unmanaged<InferenceProgress>.fromOpaque(raw).takeUnretainedValue().separated(done, of: total)
+                    return 0
+                }, Unmanaged.passUnretained(progress).toOpaque())
+            }
+            guard let result = response else { throw SpeechFailure.attributionFailed }
+            defer { SherpaOnnxOfflineSpeakerDiarizationDestroyResult(result) }
+            try Task.checkCancellation()
+            let size = Int(SherpaOnnxOfflineSpeakerDiarizationResultGetNumSegments(result))
+            guard size >= 0 else { throw SpeechFailure.attributionFailed }
+            if size == 0 {
+                trace.completed = true
+                return []
+            }
+            guard let rows = SherpaOnnxOfflineSpeakerDiarizationResultSortByStartTime(result)
+            else { throw SpeechFailure.attributionFailed }
+            defer { SherpaOnnxOfflineSpeakerDiarizationDestroySegment(rows) }
+            let converted = DiarizationConversion(rawSegments: UnsafeBufferPointer(start: rows, count: size).map {
+                (Double($0.start), Double($0.end), Int($0.speaker))
+            }, captureDurationMS: samples.count / 16)
+            trace.segmentCount = converted.segments.count
+            trace.invalidCount = converted.invalidCount
+            trace.clampedCount = converted.clampedCount
+            guard !converted.segments.isEmpty else { throw SpeechFailure.attributionFailed }
+            try Task.checkCancellation()
             trace.completed = true
-            return []
+            return converted.segments
         }
-        guard let rows = SherpaOnnxOfflineSpeakerDiarizationResultSortByStartTime(result)
-        else { throw SpeechFailure.attributionFailed }
-        defer { SherpaOnnxOfflineSpeakerDiarizationDestroySegment(rows) }
-        let converted = DiarizationConversion(rawSegments: UnsafeBufferPointer(start: rows, count: size).map {
-            (Double($0.start), Double($0.end), Int($0.speaker))
-        }, captureDurationMS: samples.count / 16)
-        trace.segmentCount = converted.segments.count
-        trace.invalidCount = converted.invalidCount
-        trace.clampedCount = converted.clampedCount
-        guard !converted.segments.isEmpty else { throw SpeechFailure.attributionFailed }
+        let first = try pass(progress, &trace)
+        let decision = regroup?(first)
         try Task.checkCancellation()
-        trace.completed = true
-        return converted.segments
+        guard let (threshold, accept) = decision, threshold.isFinite, threshold > 0,
+              threshold != settings.clusteringThreshold else { return first }
+        let other = SherpaDiarizationSettings(clusteringThreshold: threshold,
+            minDurationOnSeconds: settings.minDurationOnSeconds, minDurationOffSeconds: settings.minDurationOffSeconds,
+            windowShiftRatio: settings.windowShiftRatio, minActiveRatio: settings.minActiveRatio,
+            modelWindowSamples: settings.modelWindowSamples)
+        var alternate = SherpaRunTrace(runtimeVersion:trace.runtimeVersion, settings:other,
+                                       mode:mode, sampleCount:samples.count)
+        config.clustering.threshold = threshold
+        SherpaOnnxOfflineSpeakerDiarizationSetConfig(sd, &config)
+        progress?.report(.refining)
+        let refining = progress.map { target in
+            InferenceProgress { target.report(.refining,percent:$0.percent) }
+        }
+        let candidate = try? pass(refining, &alternate)
+        try Task.checkCancellation()
+        if let candidate, !candidate.isEmpty, accept(Set(candidate.map(\.localSpeaker)).count) {
+            trace = alternate
+            return candidate
+        }
+        return first
     }
 }
 

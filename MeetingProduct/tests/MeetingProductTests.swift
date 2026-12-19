@@ -28,7 +28,14 @@ import Combine
         precondition(starts.count == 1 && model.phase == .asking)
         let one = starts[0]
         model.recordingBegan(one)
+        precondition(model.holdsScreenAwake)
         model.display(one,sequence:1,seconds:1,level:0.11,caption:"I will")
+        model.setCaptionsVisible(false,for:UUID())
+        precondition(!model.hadHiddenCaptions && model.meter > 0)
+        model.setCaptionsVisible(false,for:one)
+        model.display(one,sequence:2,seconds:2,level:0.6,caption:"hidden")
+        precondition(model.hadHiddenCaptions && model.meter == 0 && model.seconds == 1 && model.draft == "I will")
+        model.setCaptionsVisible(true,for:one)
         model.display(one,sequence:3,seconds:3,level:0.16,caption:"I will collect")
         model.display(one,sequence:2,seconds:2,level:0.16,caption:"stale")
         model.display(UUID(),sequence:9,seconds:8,level:0.5,caption:"foreign")
@@ -70,11 +77,28 @@ import Combine
         model.start()
         let two = starts[1]
         precondition(one != two && model.aliases.isEmpty && model.draft.isEmpty && model.lines.isEmpty)
-        model.recordingBegan(two)
+        model.recordingBegan(two, continuesWhenLocked: true)
+        model.recordingBegan(one)
+        precondition(!model.holdsScreenAwake)
         model.stop()
+        precondition(model.holdsScreenAwake)
         model.present(one,rows:rows,duration:9,configuration:"fake",inputRevision:"0")
         precondition(model.phase == .processing)
+        model.inferenceProgress(two, order: 35, message: "Transcribing · 35%")
+        model.inferenceProgress(two, order: 30, message: "Transcribing · 30%")
+        model.inferenceProgress(one, order: 200, message: "Old session")
+        precondition(model.subtitle == "Transcribing · 35%")
+        model.offerReading(one, passages: ["Earlier meeting"])
+        precondition(model.earlyReading.isEmpty)
+        model.offerReading(two, passages: ["A paragraph", "Another paragraph"])
+        model.offerReading(two, passages: ["Duplicate"])
+        precondition(model.earlyReading == ["A paragraph", "Another paragraph"])
+        precondition(model.record == nil && model.lines.isEmpty && model.notesPanel == nil)
+        model.inferenceProgress(two, order: 101, message: "Separating voices")
+        precondition(model.subtitle == "Separating voices" && model.recordingClock == model.seconds)
         model.present(two,rows:rows,duration:9,partial:true,gaps:["Gap at 3s"],configuration:"mock",inputRevision:"b")
+        model.offerReading(two, passages: ["Late reading"])
+        precondition(model.earlyReading.isEmpty)
         precondition(model.isPartial && model.notesPanel == nil && !model.notesBusy && model.history.count == 2)
         model.ready()
         model.open(one)
@@ -163,7 +187,9 @@ import Combine
         try await validation(store, rows:rows)
         try await recovery(store, rows:rows)
         try await sharedHistory(store, rows:rows)
+        try await asynchronousHistory(store, rows:rows)
         try await speechReview(store)
+        try await taskReviewIsolation(store)
         dueOrdering()
         try calendarSearch(store)
         try await discovery(store)
@@ -224,6 +250,12 @@ private extension ProductTests {
         func assigned() -> SummaryEntry? { model.notesPanel?.items.first { $0.evidence == [3] } }
         precondition(personal()?.owner == "voice:03" && assigned()?.namedOwner == "Taylor" && assigned()?.owner == nil)
         precondition(model.ownerName(assigned()!) == "Taylor" && model.record?.summarySources.contains(["anchor"]) == true)
+        for invalid in [String(repeating:"a",count:49), "Two\nLines", "Two\u{2028}Lines", "Speaker  2", "Speaker 1", "?"] {
+            precondition(model.speakerNameIssue("voice:03",invalid) != nil)
+            model.rename("voice:03",to:invalid)
+            precondition(model.aliases.isEmpty && model.record?.revision == 0)
+        }
+        precondition(model.speakerNameIssue("voice:03",String(repeating:"a",count:48)) == nil)
         model.rename("voice:03",to:"Dani")
         model.rename("voice:29",to:"  dani  ")
         precondition(model.aliases == ["voice:03":"Dani"] && !model.alertText.isEmpty)
@@ -258,6 +290,64 @@ private extension ProductTests {
         precondition(reopened.editedRows.isEmpty && reopened.lines == ReviewLine.timeline(rows))
         reopened.delete(id)
         print("PASS · opaque late voices, ties, untimed slots, word IDs, one-turn edits, third-party owner, offline undo")
+        try await combineVoices(storage)
+    }
+
+    @MainActor static func combineVoices(_ storage: MeetingHistory) async throws {
+        let model = product(storage), id = stopped(model)
+        let rows = [
+            ReviewLine(id:"open",start:0,end:1,text:"How is the delivery?",person:"A"),
+            ReviewLine(id:"agree",start:1,end:3,text:"I will send the order by Monday.",person:"C",firstPass:"C",wordIDs:["a","b"]),
+            ReviewLine(id:"third",start:3,end:5,text:"I will check the lights on Thursday.",person:"B"),
+            ReviewLine(id:"maybe",start:5,end:6,text:"We also need signs.",person:"C",firstPass:"B"),
+            ReviewLine(id:"words",start:6,end:7,text:"The steps are green.",person:"C",uncertainWords:true,reviewReason:"Words uncertain"),
+            ReviewLine(id:"shared",start:7,end:8,text:"Over here.",person:"C",overlap:true)
+        ]
+        model.present(id,rows:rows,duration:8,configuration:"synthetic",inputRevision:"group")
+        try await settle(model)
+        let earlier = model.record!.sourceRevision
+        model.rename("A",to:"Robin")
+        let revision = model.record!.sourceRevision
+        precondition(!model.combineVoice("C",into:"A",at:earlier) && !model.combineVoice("C",into:"?",at:revision))
+        precondition(!model.combineVoice("C",into:"C",at:revision) && !model.combineVoice("C",into:"missing",at:revision))
+        precondition(model.voices == 3 && model.combineVoice("C",into:"A",at:revision))
+        precondition(!model.combineVoice("C",into:"B",at:revision))
+        try await settle(model)
+        precondition(model.voices == 2 && model.editedRows == [2,5] && model.record?.changes.count == 2)
+        precondition(model.lines[1].sourceSpeakerID == "C" && model.lines[1].wordIDs == ["a","b"])
+        precondition(model.lines[3] == rows[3] && model.lines[5] == rows[5] && model.lines[4].uncertainWords)
+        precondition(model.lines[4].reviewReason == "Words uncertain" && model.originalLine(1) == rows[1])
+        precondition(model.lines.map(\.text) == rows.map(\.text))
+        precondition(model.notesPanel!.items.contains { $0.owner == "A" && $0.evidence == [2] })
+        model.ready()
+        let opened = product(storage)
+        opened.open(id)
+        precondition(opened.voices == 2 && opened.lines[1].person == "A" && opened.aliases == ["A":"Robin"])
+        precondition(!opened.combineVoice("C",into:"B",at:opened.record!.sourceRevision))
+        opened.undo()
+        try await settle(opened)
+        precondition(opened.lines == rows && opened.voices == 3 && opened.editedRows.isEmpty)
+        precondition(opened.notesPanel!.items.contains { $0.owner == "C" && $0.evidence == [2] })
+        let sourceTitle = opened.record!.item.title
+        let prior = opened.record!.validated
+        let actions = opened.actionGroups.flatMap { $0.actions }.count
+        opened.setMeetingTitle("Different meeting",meeting:UUID())
+        opened.setMeetingTitle(String(repeating:"a",count:101),meeting:id)
+        precondition(opened.record?.customTitle == nil)
+        opened.setMeetingTitle("  Spring lighting · बिल  ",meeting:id)
+        precondition(opened.record?.item.title == "Spring lighting · बिल" && opened.record?.validated == prior && !opened.notesBusy)
+        precondition(opened.actionGroups.flatMap { $0.actions }.count == actions)
+        let renamed = try storage.load(id)
+        precondition(renamed.item.title == "Spring lighting · बिल" && renamed.validated == prior)
+        opened.setMeetingTitle("",meeting:id)
+        precondition(opened.record?.item.title == sourceTitle)
+        opened.undo()
+        precondition(opened.record?.item.title == renamed.item.title)
+        opened.undo()
+        precondition(opened.record?.item.title == sourceTitle && opened.record?.validated == prior)
+        opened.delete(id)
+        print("PASS · single-edit voice merge, identity, review flags, ownership, saved reopen and undo")
+        print("PASS · meeting title, guarded edits, reset and undo preserve notes and actions")
     }
 
     @MainActor static func lifecycle(_ storage: MeetingHistory, rows: [ReviewLine]) async throws {
@@ -500,6 +590,12 @@ private extension ProductTests {
 
 private extension ProductTests {
     @MainActor static func recovery(_ storage: MeetingHistory, rows: [ReviewLine]) async throws {
+        let cancelledStart = product(storage)
+        cancelledStart.start()
+        let abandoned = cancelledStart.meetingID!
+        cancelledStart.cancelled(abandoned)
+        cancelledStart.recordingBegan(abandoned)
+        precondition(cancelledStart.phase == .idle && cancelledStart.meetingID == nil && !cancelledStart.holdsScreenAwake)
         let failed = product(storage) { _ in throw CocoaError(.featureUnsupported) }
         let unavailable = stopped(failed)
         failed.present(unavailable,rows:rows,duration:9,configuration:"typed",inputRevision:"one")
@@ -519,23 +615,119 @@ private extension ProductTests {
         let blocked = storage.directory.appendingPathComponent("storage-test-"+UUID().uuidString)
         try Data().write(to:blocked)
         let repaired = MeetingHistory(directory:blocked)
+        let locked = product(repaired)
+        precondition(locked.incompleteHistory && locked.history.isEmpty)
         let unsaved = product(repaired)
         let id = stopped(unsaved)
         unsaved.present(id,rows:rows,duration:9,configuration:"typed",inputRevision:"two")
         try await settle(unsaved)
         unsaved.ready()
         precondition(unsaved.phase == .done && unsaved.lines == rows && !unsaved.alertText.isEmpty)
+        precondition(unsaved.hasPendingSave && unsaved.currentMeetingActions.isEmpty &&
+                     unsaved.currentMeetingSuggestions.isEmpty)
+        unsaved.retryPendingSave()
+        precondition(unsaved.phase == .done && !unsaved.alertText.isEmpty)
         try FileManager.default.removeItem(at:blocked)
+        unsaved.retryPendingSave()
+        unsaved.retryPendingSave()
+        precondition(unsaved.phase == .done && unsaved.alertText.isEmpty && unsaved.history.map(\.id) == [id])
+        precondition(!unsaved.hasPendingSave && unsaved.currentMeetingSuggestions.first?.turnIDs == ["source-17"])
+        locked.retryHistoryIfNeeded()
+        precondition(!locked.incompleteHistory && locked.alertText.isEmpty && locked.history.map(\.id) == [id])
+        let generation = locked.libraryChange
+        locked.retryHistoryIfNeeded()
+        precondition(generation == locked.libraryChange)
         unsaved.ready()
         precondition(unsaved.phase == .idle && unsaved.history.map(\.id) == [id])
         let persisted = try repaired.load(id)
         precondition(persisted.original == rows && persisted.validated != nil)
+        // A stale summary can stay readable while another window changes the
+        // task. It may no longer schedule or complete the previous action.
+        locked.open(id)
+        unsaved.open(id)
+        precondition(locked.currentMeetingSuggestions.first?.entry?.due == "Monday")
+        unsaved.editText(1, to: "The lens samples are in the cupboard.")
+        try await settle(unsaved)
+        precondition(locked.notesPanel?.items.contains { $0.due == "Monday" } == true)
+        precondition(locked.currentMeetingActions.isEmpty && locked.currentMeetingSuggestions.isEmpty)
+        precondition(unsaved.currentMeetingActions.isEmpty)
         unsaved.delete(id)
         print("PASS · unavailable generator, explicit retry after reopen, save failure retains transcript and retries")
     }
 }
 
 private extension ProductTests {
+    @MainActor static func asynchronousHistory(_ storage: MeetingHistory, rows:[ReviewLine]) async throws {
+        let local = MeetingHistory(directory:storage.directory,localNotes:true)
+        let producer = product(local)
+        let first = stopped(producer)
+        producer.present(first,rows:rows,duration:9,configuration:"typed",inputRevision:"first")
+        try await settle(producer)
+        producer.ready()
+        let second = stopped(producer)
+        producer.present(second,rows:rows,duration:9,configuration:"typed",inputRevision:"second")
+        try await settle(producer)
+        producer.ready()
+
+        let browser = MeetingProduct(storage:local,availability:"Test",backgroundReads:true)
+        browser.connect(start:{ _ in },stop:{ _ in },clear:{ _ in })
+        precondition(browser.loadingHistory)
+        // A mutation must win over any stale snapshot in the background.
+        producer.delete(first)
+        for _ in 0..<600 where browser.loadingHistory { try await Task.sleep(for:.milliseconds(10)) }
+        precondition(!browser.loadingHistory && browser.history.map(\.id) == [second])
+        let copy = MeetingProduct(storage:local,availability:"Test",backgroundReads:true,sharingHistoryFrom:browser)
+        precondition(!copy.loadingHistory && copy.history == browser.history)
+
+        // Opening an old meeting must never displace a newer recording, even
+        // if the new recording has already been cancelled by callback time.
+        browser.open(second)
+        precondition(browser.openingID == second)
+        browser.start()
+        let captured = browser.meetingID!
+        browser.cancelled(captured)
+        precondition(browser.phase == .idle && browser.openingID == nil)
+        copy.open(second)
+        for _ in 0..<600 where copy.openingID != nil { try await Task.sleep(for:.milliseconds(10)) }
+        precondition(copy.phase == .done && copy.meetingID == second)
+        precondition(browser.phase == .idle && browser.meetingID == nil)
+        precondition(copy.overviewPassages.map(\.text) == copy.record?.overviewPassages.map(\.text))
+        browser.open(second)
+        producer.delete(second)
+        await Task.yield()
+        precondition(copy.history.isEmpty && browser.history.isEmpty && copy.phase == .idle)
+        precondition(browser.openingID == nil && browser.meetingID == nil)
+        let publisher = MeetingProduct(storage: local, availability:"Test", backgroundReads:true,
+            generator: { turns in LocalBrief.quickSummary(turns)! })
+        let discarded = UUID()
+        precondition(publisher.beginImport(discarded, recordedAt:Date()))
+        publisher.present(discarded, rows: rows, duration:9, configuration:"typed",inputRevision:"dropped")
+        precondition(publisher.preparingTranscript && publisher.phase == .processing)
+        publisher.cancelled(discarded)
+        let next = UUID()
+        precondition(publisher.beginImport(next, recordedAt:Date()))
+        publisher.present(next, rows:rows, duration:9, configuration:"typed",inputRevision:"fresh")
+        publisher.inferenceProgress(next, order:999, message:"Late progress")
+        precondition(publisher.subtitle != "Late progress")
+        publisher.present(next, rows:[], duration:0, configuration:"late",inputRevision:"duplicate")
+        for _ in 0..<600 where publisher.preparingTranscript || publisher.loadingHistory {
+            try await Task.sleep(for:.milliseconds(10))
+        }
+        try await settle(publisher)
+        precondition(publisher.phase == .done && publisher.lines == rows && publisher.meetingID == next)
+        precondition(publisher.history.map(\.id) == [next] && publisher.record?.inputRevision == "fresh")
+        let saved = try local.records()
+        precondition(saved.items.map(\.id) == [next] && saved.unreadable == 0)
+        precondition(publisher.history == saved.items.map(\.item))
+        precondition(publisher.overviewPassages.map(\.text) == saved.items[0].overviewPassages.map(\.text))
+        let prior = publisher.record?.storageVersion
+        publisher.viewUpdated("transcript")
+        precondition(prior != publisher.record?.storageVersion && publisher.history == saved.items.map(\.item))
+        publisher.delete(next)
+        precondition(publisher.history.isEmpty && copy.history.isEmpty && browser.history.isEmpty)
+        print("PASS · background library scan, recording/open races, cancelled import, duplicate callback, indexed publication and deletion")
+    }
+
     @MainActor static func sharedHistory(_ storage: MeetingHistory, rows: [ReviewLine]) async throws {
         let result = excerpts(ReviewLine.turns(rows))
         enum ConcurrentAction { case delete, rename, freshNotes }
@@ -673,7 +865,12 @@ private extension ProductTests {
         precondition(model.phase == .idle && model.focusedRows.isEmpty)
         model.open(action)
         precondition(model.focusedRows == [2] && model.lines[1].id == "source-2")
+        let previous = product(storage)
+        previous.open(first)
+        precondition(previous.currentMeetingActions.contains { $0.id == action.id })
         model.rename("A",to:"Uma")
+        precondition(previous.notesPanel != nil && previous.currentMeetingActions.isEmpty)
+        precondition(model.currentMeetingActions.contains { $0.id == action.id && $0.ownerName == "Uma" })
         model.ready()
         precondition(observer.search("Zoe").isEmpty && observer.search("Uma",filter:.people).count == 1)
         observer.open(action)
@@ -703,6 +900,20 @@ private extension ProductTests {
         precondition(reopened.search("lens",filter:.notes).count == 3)
         precondition(reopened.search("lens",filter:.actions).count == 3)
         precondition(reopened.search("lens",filter:.transcript).count == 4)
+        let version = reopened.libraryChange
+        let settledResults = await reopened.searchLibrary("lens",filter:.transcript,revision:version)
+        precondition(settledResults?.map(\.id) == reopened.search("lens",filter:.transcript).map(\.id))
+        let retired = await reopened.searchLibrary("lens",filter:.all,revision:version &- 1)
+        precondition(retired == nil)
+        let cancelled = Task { @MainActor in
+            await reopened.searchLibrary("lens",filter:.notes,revision:version)
+        }
+        cancelled.cancel()
+        let stale = await cancelled.value
+        precondition(stale == nil)
+        let browsing = reopened.libraryBrowser()
+        precondition(browsing.history == reopened.history && !browsing.loadingHistory && !browsing.canRecord)
+        precondition(browsing.actionCounts(for:earlier).confirmed == 3)
         precondition(reopened.search("Uma",filter:.people).map(\.meeting.id) == [first])
         let outdated = reopened.search("scanner",filter:.actions).first!
         observer.open(earlier)
@@ -742,6 +953,8 @@ private extension ProductTests {
         precondition(precision("Thursday at ten am") == .clock(instant("2026-12-17T04:30:00Z")))
         precondition(precision("Thursday at ten pm") == .clock(instant("2026-12-17T16:30:00Z")))
         precondition(precision("Thursday at ten a.m.") == precision("Thursday at ten am"))
+        precondition(precision("मंडे सुबह 10 बजे") == precision("Monday 10 am"))
+        precondition(precision("संडे") == precision("Sunday"))
         precondition(precision("Thursday at 1 2 pm") == .unknown)
         precondition(precision("Thursday at 1.0 pm") == .unknown)
         precondition(precision("Thursday at 10") == precision("Thursday"))
@@ -756,6 +969,13 @@ private extension ProductTests {
         precondition(MeetingDateQuery("2026-02-29")?.interval(reference:reference,timeZone:india) == nil)
         precondition(MeetingDateQuery("2027-03-14")?.interval(reference:reference,timeZone:eastern)?.duration == 23*3600)
         precondition(MeetingDateQuery("2027-11-07")?.interval(reference:reference,timeZone:eastern)?.duration == 25*3600)
+        precondition(MeetingDateQuery("today")?.nextRefresh(reference:reference,timeZones:[india,eastern]) ==
+                     instant("2026-12-16T18:30:00Z"))
+        precondition(MeetingDateQuery("आज")?.nextRefresh(reference:instant("2027-03-14T05:00:00Z"),timeZones:[eastern]) ==
+                     instant("2027-03-15T04:00:00Z"))
+        precondition(MeetingDateQuery("yesterday")?.nextRefresh(reference:instant("2027-11-07T04:00:00Z"),timeZones:[eastern,""]) ==
+                     instant("2027-11-08T05:00:00Z"))
+        precondition(MeetingDateQuery("2026-12-16")?.nextRefresh(reference:reference,timeZones:[india,eastern]) == nil)
 
         func add(_ stamp:String, _ zone:String, _ words:String, notes:Bool = false) throws -> UUID {
             let id = UUID()
@@ -820,6 +1040,40 @@ private extension ProductTests {
 }
 
 private extension ProductTests {
+    @MainActor static func taskReviewIsolation(_ storage: MeetingHistory) async throws {
+        let first = "I will collect the signed forms by Monday."
+        let second = "I will send the invitations by Thursday."
+        let other = ReviewLine(id:"existing",start:10,end:15,text:"I will test the projector by Friday.",person:"B")
+        // Use the shipping instant-notes path. The diagnostic generator used
+        // elsewhere deliberately marks all excerpts as requiring review.
+        let local = MeetingHistory(directory:storage.directory,localNotes:true)
+        for multiple in [false, true] {
+            let model = product(local, generator: { LocalBrief.quickSummary($0) ?? excerpts($0) })
+            let id = stopped(model)
+            let row = ReviewLine(id:"uncertain",start:0,end:8,text:multiple ? first+" "+second : first,
+                                 person:"A",uncertainWords:true,reviewReason:"Check wording")
+            model.present(id,rows:[row,other],duration:16,configuration:"test",inputRevision:"v1",
+                          knownSpeakerIDs:["A","B"])
+            try await settle(model)
+            let suggestions = model.suggestedGroups.first { $0.id == id }?.actions ?? []
+            precondition(suggestions.count == (multiple ? 2 : 1), "Expected distinct draft tasks, multiple \(multiple), actual \(suggestions.count)")
+            precondition(model.actionGroups.first { $0.id == id }?.actions.count == 1)
+            guard let review = model.reviewAction(suggestions[0]) else { preconditionFailure("Missing source review") }
+            if multiple {
+                precondition(review.proposed == nil && !model.confirmAction(review),
+                             "One tap must not promote a sibling commitment")
+                precondition(model.actionGroups.first { $0.id == id }?.actions.count == 1)
+                precondition(model.lines[0].uncertainWords)
+            } else {
+                precondition(review.proposed != nil && model.confirmAction(review))
+                precondition(model.actionGroups.first { $0.id == id }?.actions.count == 2)
+                precondition(!model.confirmAction(review), "A stale review cannot be applied twice")
+            }
+            model.delete(id)
+        }
+        print("PASS · single-task confirmation preserves other tasks and cannot confirm a sibling")
+    }
+
     @MainActor static func speechReview(_ storage: MeetingHistory) async throws {
         let rows = [
             ReviewLine(id:"promise",start:0,end:2,text:"I will collect the lens samples on Monday.",person:"voiceA"),

@@ -88,6 +88,43 @@ public enum WhisperTokenMerger {
                                timing: timing != nil ? .word : segment != nil ? .segment : .unknown)
     }
 
+    /// A missing token time falls back to the *entire* Whisper segment. Its
+    /// start can precede words already spoken. Before sorting a transcript,
+    /// constrain each such run between its reliable neighbors. Every word in
+    /// the run keeps the same coarse bounds. Never interpolate word times.
+    static func anchorFallbacks(_ tokens: inout [RecognizedToken]) {
+        var index = 0
+        while index < tokens.count {
+            let token = tokens[index]
+            guard token.timing == .segment, let start = token.startMS, let end = token.endMS,
+                  start >= 0, end > start else {
+                index += 1
+                continue
+            }
+            let first = index
+            repeat { index += 1 }
+            while index < tokens.count && tokens[index].timing == .segment &&
+                  tokens[index].startMS == start && tokens[index].endMS == end
+
+            var lower = start
+            var upper = end
+            if first > 0, tokens[first - 1].timing == .word,
+               let prior = tokens[first - 1].interval, prior.overlaps(start..<end) {
+                lower = max(start, prior.upperBound)
+            }
+            if index < tokens.count, tokens[index].timing == .word,
+               let next = tokens[index].interval, next.overlaps(start..<end) {
+                upper = min(end, next.lowerBound)
+            }
+            guard lower != start || upper != end else { continue }
+            for slot in first..<index {
+                // If adjacent words touch, there is no defensible narrower
+                // interval. Untimed words keep their original source slots.
+                tokens[slot] = word(tokens[slot].text, nil, lower < upper ? lower..<upper : nil)
+            }
+        }
+    }
+
     private static func isClosingPunctuation(_ character: Character) -> Bool {
         guard let scalar = character.unicodeScalars.first else { return false }
         switch scalar.properties.generalCategory {

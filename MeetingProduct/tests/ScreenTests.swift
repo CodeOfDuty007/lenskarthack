@@ -21,6 +21,46 @@ import Foundation
             UI.group(item, in: rows, speakerIDs: ids, partial: partial)
         }
 
+        var lead = MeetingSummary(overview:"The team discussed the safety briefing. [1]",items:[
+            SummaryEntry(category:"decision",text:"The briefing is confirmed for Friday.",owner:nil,due:nil,evidence:[2],review:false),
+            SummaryEntry(category:"open",text:"Who will bring the projector?",owner:nil,due:nil,evidence:[3],review:false)
+        ])
+        func outcome(_ rows:[ReviewLine] = turns, partial:Bool = false) -> Int? {
+            UI.outcomeIndex(lead,in:rows,speakerIDs:ids,partial:partial)
+        }
+        check(outcome() == 0 && lead.items[outcome()!].evidence == [2], "Use the exact outcome's own evidence")
+        check(outcome(partial:true) == nil,"Never present an outcome across a gap")
+        var held = turns
+        held[1].uncertainWords = true
+        check(outcome(held) == nil,"Unclear wording cannot headline the notes")
+        held[1] = ReviewLine(id:"turn-31",start:1,end:2,text:"Shared voice",person:ids[0],overlap:true)
+        held[1].speakerConfirmed = true
+        check(outcome(held) == nil,"A manual name does not remove overlap")
+        lead.items[1].evidence = [2]
+        lead.items[1].review = true
+        check(outcome() == nil,"Disagreement on another item blocks the same line")
+        lead.items[1].review = false
+        lead.overview = "The briefing includes two workshops. [1]"
+        check(outcome() == nil,"Keep the existing descriptive lead")
+        check(UI.cardPreview("For the spring market, we agreed to use blue tents.",title:"Spring market")
+              == "We agreed to use blue tents.", "Remove exact repeated heading on tiles")
+        check(UI.cardPreview("For the autumn market, we agreed to use blue tents.",title:"Spring market")
+              == "For the autumn market, we agreed to use blue tents.", "Keep a different subject")
+        check(UI.cardPreview("If the stage is ready, we can proceed.",title:"Stage") == "If the stage is ready, we can proceed.",
+              "Never strip a condition")
+        var paragraphs = UI.LiveParagraphs()
+        let opening = "Will the auditorium be available? Our speaker will need a screen."
+        let closing = "क्या आप भेज सकते हैं? I’ll check with the café staff at 3 p.m."
+        for text in [opening, opening + " " + closing, opening + " " + closing + " 👍🏽",
+                     opening.replacingOccurrences(of:"auditorium",with:"library") + " " + closing,
+                     Array(repeating:"हाँ",count:73).joined(separator:" "), "", "Short draft."] {
+            paragraphs.update(text)
+            let readback = (paragraphs.settled + [paragraphs.current]).joined(separator:" ")
+            check(readback.split(whereSeparator: \.isWhitespace) == text.split(whereSeparator: \.isWhitespace),
+                  "Live reading preserves all words including corrected prefixes")
+            check(paragraphs.current.split(whereSeparator: \.isWhitespace).count <= 30, "Current live paragraph is bounded")
+        }
+
         check(UI.reviewHeading("negation").contains("missing"), "A dropped negation has a dedicated warning")
         check(UI.reviewHeading("number").contains("number"), "Number disagreement has its own prompt")
         check(UI.reviewHeading("private detail") == "Check the transcript", "Unknown kinds never echo private data")
@@ -56,6 +96,12 @@ import Foundation
         check(retracted.incoming.isEmpty && retracted.before == "We agreed", "A retraction cannot invent a new word")
         let duplicate = UI.Caption(previous: "Already visible", current: "Already visible")
         check(duplicate.incoming.isEmpty && duplicate.after.isEmpty, "Repeated snapshots never replay")
+        let firstDeadline = Date(timeIntervalSince1970:1000)
+        let laterDeadline = firstDeadline.addingTimeInterval(3600)
+        check(UI.followUpOrder([(9,true,firstDeadline),(6,false,laterDeadline),(3,false,nil),
+                                (7,false,firstDeadline),(8,false,firstDeadline),(10,true,nil)]) == [7,8,6,3,9,10],
+              "Tasks keep source IDs and sort by completion, deadline and source order")
+        check(UI.followUpOrder([]).isEmpty, "No placeholder actions")
         let cards = UI.cards(width: 354, heights: [198, 80, 134, 126, 99, 212, 76])
         check(cards[0].minY == 0 && cards[1].minY > 0, "Grid has staggered starts")
         check(cards[2].minX == cards[1].minX && cards[2].minY == cards[1].maxY + 12, "Shortest column gets next item")
@@ -76,6 +122,10 @@ import Foundation
               "Display title never mutates source or provenance")
         phrasing.text = "I’ll review the quote before next Tuesday."
         check(UI.actionTitle(phrasing) == "Review the quote before next Tuesday.", "Keep a distinct before constraint")
+        phrasing.text = "And I will, I will check and reply on that thread by next Tuesday."
+        check(UI.actionTitle(phrasing) == "Check and reply on that thread", "Keep one action through a spoken restart")
+        phrasing.text = "So, um, I’ll also book the room by next Tuesday."
+        check(UI.actionTitle(phrasing) == "Book the room", "Do not put spoken filler in an event title")
         phrasing.text = "I will not approve the quote."
         check(UI.actionTitle(phrasing) == phrasing.text, "Preserve negation")
         phrasing.text = "Could you send it? Yes, I will."
@@ -123,6 +173,17 @@ import Foundation
         check(UI.reviewRows(turns, entries: [item], speakers: ids) == [1, 4, 5, 6],
               "Review joins contested evidence and unknown voices without duplicates")
         check(UI.reviewRows(turns, entries: [], speakers: ids) == [6], "Clearing a claim preserves independent speaker warnings")
+        var excerpts = (1...9).map {
+            SummaryEntry(category: "review", text: "I could help.", owner: nil, due: nil, evidence: [$0], review: true)
+        }
+        excerpts[1] = item
+        excerpts[3].due = "Tuesday"
+        excerpts[4].evidence = [1,5]
+        excerpts[6].namedOwner = "Ari"
+        excerpts[7].owner = ids[0]
+        check(UI.secondaryReviews([0,1,2,3,4,5], in:excerpts).isEmpty, "Three uncertain excerpts need no disclosure")
+        check(UI.secondaryReviews(Array(excerpts.indices), in:excerpts) == [5,8],
+              "A long review keeps names, ownership, corrections, deadlines and disputed dates in view")
         item.dateNeedsReview = nil
         item.evidence = [4]
         item.owner = ids[3]

@@ -1,0 +1,9 @@
+[project]
+name = "buddy-local-connector"
+version = "0.1.0"
+description = "Opt-in local stdio connector for explicitly selected meeting snapshots"
+requires-python = ">=3.11,<3.16"
+dependencies = ["mcp==2.3.0", "pydantic>=2.12,<3"]
+
+[tool.uv]
+package = false

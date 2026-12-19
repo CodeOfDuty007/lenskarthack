@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "meetings": [
+    {
+      "id": "mock-meeting",
+      "title": "Sample studio check-in",
+      "date": "2026-12-19T09:30:00Z",
+      "summary": "The team chose a studio and will check the lighting on Monday.",
+      "transcript": [
+        {"id": "line-1", "speaker": "Speaker 1", "text": "We agreed on the studio."},
+        {"id": "line-2", "speaker": "Speaker 2", "text": "I will check the lighting on Monday."}
+      ],
+      "actions": [
+        {"id": "task-1", "title": "Check the lighting", "owner": "Speaker 2", "due": "Monday", "status": "open", "version": 1}
+      ]
+    },
+    {
+      "id": "mock-other",
+      "title": "Another sample meeting",
+      "date": "2026-12-18T14:00:00Z",
+      "summary": "The group discussed packing materials.",
+      "actions": [
+        {"id": "task-1", "title": "Count boxes", "owner": null, "due": null}
+      ]
+    }
+  ]
+}

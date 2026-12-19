@@ -9,16 +9,47 @@ struct ReviewedText {
     private let duration: Int
 
     init(tokens: [RecognizedToken], drafts: [RecognizedToken], duration: Int, trace: RunTrace?) {
+        self.init(tokens: tokens, drafts: drafts, duration: duration, trace: trace, checkCancellation: {})
+    }
+
+    init(tokens: [RecognizedToken], drafts: [RecognizedToken], duration: Int, trace: RunTrace?,
+         windows: [Range<Int>] = [], checkCancellation: () throws -> Void) rethrows {
         self.drafts = drafts
         self.duration = duration
         // Avoid anchoring disputes to punctuation that will be discarded.
         let final = tokens.contains { Word.hasSpeech($0.text) } ? tokens : []
-        text = FinalTextBuilder.build(final: final, drafts: drafts, captureDurationMS: duration)
+        text = try FinalTextBuilder.build(final: final, drafts: drafts, captureDurationMS: duration,
+                                          previewWindows: windows, checkCancellation: checkCancellation)
         trace?.reviewed(text.disputes, unconfirmedSpeech: !hasWords && hadPreview)
     }
 
     var hasWords: Bool { !text.words.isEmpty }
     var hadPreview: Bool { drafts.contains { Word.hasSpeech($0.text) } }
+
+    /// The rolling caption often ends early and rewrites filler words. Only
+    /// materially competing readings should hold a task for user review.
+    /// Keep the raw comparisons available for diagnostics.
+    static func needsReview(_ dispute: RecognitionDispute) -> Bool {
+        guard dispute.categories == [.objectWord] else { return true }
+        let skip: Set<String> = ["a","an","the","uh","um","erm","umm","okay","ok","then","well","also","actually"]
+        let equivalents = ["photo":"photograph","photos":"photographs","pics":"pictures","docs":"documents",
+                           "doc":"document","ppt":"presentation","mailing":"emailing"]
+        func content(_ text: String) -> [String] {
+            text.lowercased().split { !$0.isLetter && !$0.isNumber }.compactMap { token in
+                let value = String(token)
+                return skip.contains(value) ? nil : equivalents[value] ?? value
+            }
+        }
+        let preview = content(dispute.draftReading)
+        let final = content(dispute.finalReading)
+        // New final-only words after the last caption aren't an alternate
+        // reading. Never ignore a lost clause, negation, number or date here.
+        return !preview.isEmpty && preview != final
+    }
+
+    var materialWordIDs: Set<WordID> {
+        Set(text.disputes.filter(Self.needsReview).flatMap(\.wordIDs))
+    }
 
     func noWords(preview: LiveSnapshot? = nil) -> TranscriptParts {
         var items = reviews(near: [])
@@ -33,13 +64,38 @@ struct ReviewedText {
 
     func unresolved(unclear: Bool = false) -> TranscriptParts {
         let disputed = text.disputedWordIDs
-        let turns = text.words.map { word in
+        // Failure to assign a speaker must not expand a conversation into
+        // thousands of one-word UI rows. Keep each word and its exact timing
+        // underneath short, explicitly unattributed phrases. Split at pauses,
+        // sentence endings, unknown timing boundaries and disputed readings.
+        var turns: [Turn] = []
+        var phrase: [Word] = []
+        func flush() {
+            guard let first = phrase.first, let last = phrase.last else { return }
             var reasons: [ReviewReason] = unclear ? [.unclearWords] : []
-            if disputed.contains(word.id) { reasons.append(.draftFinalDisagreement) }
-            return Turn(id: "t-\(word.id)", startMS: word.startMS, endMS: word.endMS,
-                        wordIDs: [word.id], text: word.text, status: .unresolved,
-                        wordReviewReasons: reasons, speakerReviewReasons: [.insufficientEvidence])
+            if disputed.contains(first.id) { reasons.append(.draftFinalDisagreement) }
+            turns.append(Turn(id:"t-\(first.id)", startMS:first.startMS, endMS:last.endMS,
+                              wordIDs:phrase.map(\.id), text:phrase.map(\.text).joined(separator:" "),
+                              status:.unresolved, wordReviewReasons:reasons,
+                              speakerReviewReasons:[.insufficientEvidence]))
+            phrase.removeAll(keepingCapacity:true)
         }
+        for word in text.words {
+            if let last = phrase.last {
+                let boundary = last.text.last.map { ".?!।॥".contains($0) } ?? false
+                let pause: Bool
+                if let start = word.startMS, let end = last.endMS {
+                    pause = start >= end && start - end >= 800
+                } else {
+                    pause = (last.endMS == nil) != (word.startMS == nil)
+                }
+                if boundary || pause || phrase.count == 24 || disputed.contains(last.id) != disputed.contains(word.id) {
+                    flush()
+                }
+            }
+            phrase.append(word)
+        }
+        flush()
         return TranscriptParts(words: text.words, turns: turns, speakerIDs: [], reviewItems: reviews(near: turns))
     }
 
@@ -63,7 +119,7 @@ struct ReviewedText {
     func reviews(near turns: [Turn]) -> [TranscriptReviewItem] {
         var items: [TranscriptReviewItem] = []
         var cursor = 0
-        for (index, dispute) in text.disputes.enumerated() where dispute.wordIDs.isEmpty {
+        for (index, dispute) in text.disputes.enumerated() where dispute.wordIDs.isEmpty && Self.needsReview(dispute) {
             let nearest = neighbours(of: dispute, in: turns, cursor: &cursor)
             for kind in RecognitionDispute.Category.allCases where dispute.categories.contains(kind) {
                 let category: TranscriptReviewItem.Category

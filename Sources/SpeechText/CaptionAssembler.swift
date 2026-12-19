@@ -15,12 +15,26 @@ struct CaptionAssembler: Sendable {
     private var units: [CaptionUnit] = []
     private var trailingPunctuation: [RecognizedToken] = []
     private var committed = 0
+    private var stableText = ""
+    private var draftPrefix = ""
+    private var draftPrefixEnd = 0
     private var stopped = false
     private var previousWindow: Range<Int>?
 
     var stable: [RecognizedToken] { units.prefix(committed).flatMap(\.pieces) }
     var draft: [RecognizedToken] { units.dropFirst(committed).flatMap(\.pieces) + trailingPunctuation }
     var words: [RecognizedToken] { units.flatMap(\.pieces) + trailingPunctuation }
+
+    /// Read only the uncached tail. Punctuation can change without a lexical vote.
+    var display: (stable: String, draft: String) {
+        var text = draftPrefix
+        let previous = stableText.last
+        for unit in units[draftPrefixEnd...] {
+            appendReading(unit.pieces, to: &text, after: previous)
+        }
+        appendReading(trailingPunctuation, to: &text, after: previous)
+        return (stableText, text)
+    }
 
     @discardableResult
     mutating func accept(sequence next: Int, window: Range<Int>, tokens: [RecognizedToken]) -> Bool {
@@ -78,10 +92,11 @@ struct CaptionAssembler: Sendable {
         // Keep that agreement pending until the new boundary is established.
         let crossedBoundary = committed > 0 && range.lowerBound == committed &&
             units[committed - 1].sequence == sequence
-        let old = units[range]
-        let sharedEnd = old.map(\.window.upperBound).max() ?? window.lowerBound
+        // Keep slices temporary so replacing a rolling suffix can mutate
+        // the backing array in place, even on long recordings.
+        let sharedEnd = units[range].lazy.map(\.window.upperBound).max() ?? window.lowerBound
         let count = incoming.prefix { ($0.interval?.lowerBound ?? window.lowerBound) < sharedEnd }.count
-        let steps = CaptionAlignment.steps(old, Array(incoming.prefix(count)),
+        let steps = CaptionAlignment.steps(units[range], Array(incoming.prefix(count)),
                                            sliding: window.lowerBound > previous.lowerBound,
                                            extending: window.upperBound > previous.upperBound)
         var i = range.lowerBound, j = 0
@@ -114,8 +129,31 @@ struct CaptionAssembler: Sendable {
         }
         if i >= committed { merged.append(contentsOf: incoming.dropFirst(j)) }
         units.replaceSubrange(range, with: merged)
-        guard !crossedBoundary else { return }
-        while committed < units.count && units[committed].confirmed { committed += 1 }
+        let former = committed
+        if !crossedBoundary {
+            while committed < units.count && units[committed].confirmed { committed += 1 }
+        }
+        updateDisplayPrefix(previouslyCommitted: former, unchangedUntil: range.lowerBound)
+    }
+
+    /// Committed pieces never change, even when their alignment bounds move.
+    /// A missed confirmation can keep most of a long meeting in the draft.
+    /// Cache only the draft before the current overlap, and rebuild it if a
+    /// clipped retry reaches further back or if the stable boundary changed.
+    private mutating func updateDisplayPrefix(previouslyCommitted: Int, unchangedUntil: Int) {
+        for unit in units[previouslyCommitted..<committed] {
+            appendReading(unit.pieces, to: &stableText)
+        }
+        let end = max(committed, unchangedUntil)
+        if previouslyCommitted != committed || end < draftPrefixEnd {
+            draftPrefix = ""
+            draftPrefixEnd = committed
+        }
+        let previous = stableText.last
+        for unit in units[draftPrefixEnd..<end] {
+            appendReading(unit.pieces, to: &draftPrefix, after: previous)
+        }
+        draftPrefixEnd = end
     }
 
     mutating func stop() { stopped = true }
@@ -125,6 +163,11 @@ struct CaptionAssembler: Sendable {
 /// across the stable/draft boundary, so the display can concatenate both parts.
 func reading(_ tokens: [RecognizedToken], after previous: Character? = nil) -> String {
     var result = ""
+    appendReading(tokens, to: &result, after: previous)
+    return result
+}
+
+private func appendReading(_ tokens: [RecognizedToken], to result: inout String, after previous: Character? = nil) {
     for token in tokens {
         guard let first = token.text.first else { continue }
         if let last = result.last ?? previous, !last.isWhitespace, !first.isWhitespace,
@@ -133,7 +176,6 @@ func reading(_ tokens: [RecognizedToken], after previous: Character? = nil) -> S
         }
         result.append(token.text)
     }
-    return result
 }
 
 /// One rolling caption stream per meeting. Assign sequence numbers when
@@ -159,9 +201,9 @@ public struct LiveCaptionBuilder: Sendable {
               captions.accept(sequence: sequence, window: windowStartMS..<windowEndMS, tokens: tokens)
         else { return nil }
 
-        let stable = reading(captions.stable)
+        let text = captions.display
         return LiveSnapshot(meetingID: meetingID, sequence: sequence, elapsedMS: elapsedMS, micLevel: micLevel,
-                            stableText: stable, draftText: reading(captions.draft, after: stable.last))
+                            stableText: text.stable, draftText: text.draft)
     }
 
     /// Call at Stop before draining audio. The last accepted draft remains readable.

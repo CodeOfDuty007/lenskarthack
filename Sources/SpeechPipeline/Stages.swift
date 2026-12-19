@@ -29,10 +29,17 @@ public protocol FinalRecognizer: Sendable {
     func recognize(samples: [Float], startMS: Int) async throws -> [RecognizedToken]
 }
 
-/// Throw this if the final decoder can salvage a prefix before it fails.
+/// Salvaged words and any known losses on the original capture timeline.
+/// Supply ordered, non-overlapping half-open millisecond ranges. Leave the
+/// list empty when the failed audio cannot be located reliably.
 public struct PartialRecognitionFailure: Error, Sendable {
     public let tokens: [RecognizedToken]
-    public init(tokens: [RecognizedToken]) { self.tokens = tokens }
+    public let missingMS: [Range<Int>]
+
+    public init(tokens: [RecognizedToken], missingMS: [Range<Int>] = []) {
+        self.tokens = tokens
+        self.missingMS = missingMS
+    }
 }
 
 /// Apply the same sample-lifetime rule as LiveRecognizer.

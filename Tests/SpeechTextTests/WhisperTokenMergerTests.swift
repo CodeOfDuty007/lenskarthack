@@ -105,6 +105,38 @@ struct WhisperTokenMergerTests {
         #expect(try merge([("tail", 7, 12, false)], duration: 0) == [untimed("tail")])
     }
 
+    @Test func missingTimeInAnIntroductionCannotJumpInFrontOfGreeting() throws {
+        let source = try merge([(" Hi,", 7, 15, false), (" I'm", -1, -1, false),
+                                (" Kavish.", 58, 95, false)], start: 0, end: 714, offset: 0)
+        let final = FinalTextBuilder.build(final: source, drafts: source, captureDurationMS: 7_140)
+        #expect(final.words.map(\.text) == ["Hi,", "I'm", "Kavish."])
+        #expect(final.words.map(\.startMS) == [70, 150, 580])
+        #expect(final.words.map(\.endMS) == [150, 580, 950])
+        #expect(final.words.map(\.timingQuality) == [.word, .segment, .word])
+        #expect(final.disputes.isEmpty)
+    }
+
+    @Test func mixedScriptFallbacksShareBoundsWithoutReordering() throws {
+        let source = try merge([(" नमस्ते,", 1, 31, false), (" मैं", 45, 54, false),
+                                (" अभिनव", -1, -1, false), (" हूँ.", -1, -1, false),
+                                (" हमारा", -1, -1, false), (" project", 243, 260, false),
+                                (" Friday", -1, -1, false), (" को", -1, -1, false)],
+                               start: 0, end: 830, offset: 0)
+        let final = FinalTextBuilder.build(final: source, drafts: [], captureDurationMS: 8_300)
+        #expect(final.words.map(\.text) == ["नमस्ते,", "मैं", "अभिनव", "हूँ.", "हमारा", "project", "Friday", "को"])
+        #expect(final.words[2...4].allSatisfy { $0.startMS == 540 && $0.endMS == 2_430 && $0.timingQuality == .segment })
+        #expect(final.words[6...7].allSatisfy { $0.startMS == 2_600 && $0.endMS == 8_300 })
+    }
+
+    @Test func touchingWordTimesKeepAmbiguousWordsInPlace() throws {
+        let source = try merge([(" Hi,", 7, 15, false), (" I'm", -1, -1, false),
+                                (" Kavish.", 15, 95, false)], start: 0, end: 714, offset: 0)
+        let final = FinalTextBuilder.build(final: source, drafts: [], captureDurationMS: 7_140)
+        #expect(final.words.map(\.text) == ["Hi,", "I'm", "Kavish."])
+        #expect(final.words[1].timingQuality == .unknown)
+        #expect(final.words[1].startMS == nil && final.words[1].endMS == nil)
+    }
+
     @Test func overlappingDecodesApplyTheirOriginsOnlyOnce() throws {
         let first = try merge([("start", 0, 20, false), (" अभी", 20, 50, false)],
                               start: 0, end: 50, offset: 0)

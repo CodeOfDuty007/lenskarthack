@@ -14,8 +14,11 @@ final class MeetingProduct: ObservableObject {
     @Published private(set) var phase = Phase.idle
     @Published private(set) var seconds = 0.0
     @Published private(set) var meter: Float = 0
+    @Published private(set) var hadHiddenCaptions = false
+    private var captionsVisible = true
     @Published private(set) var subtitle = ""
     @Published private(set) var draft = ""
+    @Published private(set) var earlyReading: [String] = []
     @Published private(set) var lines: [ReviewLine] = []
     @Published private(set) var reviewItems: [SpeechReview] = []
     @Published private(set) var deletingID: UUID?
@@ -34,13 +37,23 @@ final class MeetingProduct: ObservableObject {
     @Published private(set) var voices = 0
     @Published private(set) var reviewing = false
     @Published private(set) var history: [MeetingListItem] = []
+    @Published private(set) var libraryChange = 0
+    @Published private(set) var loadingHistory = false
+    @Published private(set) var incompleteHistory = false
+    // A list may retain already displayed hits across pure append batches.
+    // Any edit, removal, visibility change or replacement invalidates them.
+    private(set) var searchGeneration = UUID()
+    var loadingOlderMeetings: Bool { loadingHistory && activeRead?.progressive == true && !history.isEmpty }
+    @Published private(set) var openingID: UUID?
     @Published private(set) var actionGroups: [MeetingActionGroup] = []
+    @Published private(set) var suggestedGroups: [MeetingActionGroup] = []
     @Published private(set) var homeActions: [MeetingSearchHit] = []
     /// One-based positions resolved from stable source IDs after loading the target meeting.
     @Published private(set) var focusedRows: [Int] = []
     @Published private(set) var realTime: Double?
     @Published private(set) var elapsed: Double?
     @Published private(set) var notesPanel: MeetingSummary?
+    private(set) var overviewPassages: [LocalBrief.DigestPassage] = []
     @Published private(set) var notesStatus = ""
     @Published private(set) var notesBusy = false
     @Published private(set) var aliases: [String:String] = [:]
@@ -55,12 +68,25 @@ final class MeetingProduct: ObservableObject {
     private(set) var meetingID: UUID?
     private(set) var record: ReviewRecord?
     private let storage: MeetingHistory
-    private var catalog: [UUID:MeetingSearchIndex] = [:]
+    private typealias Catalog = [UUID:MeetingSearchIndex]
+    private var catalog: Catalog = [:]
+    private let backgroundReads: Bool
+    private var scanID = UUID()
+    private var activeRead: LibraryRead?
+    private var readObserver: AnyCancellable?
+    private var openID = UUID()
+    private var changedDuringScan = Set<UUID>()
+    private var preparation: Task<Void, Never>?
+    var preparingTranscript: Bool { preparation != nil }
+    // These belong to saved files, not the currently visible meeting. A
+    // quick Back tap still needs the revised tasks to reach the library.
+    private var editIndexing: [UUID:Task<Void,Never>] = [:]
     private struct SavedChange {
         let directory: URL
         let sender: ObjectIdentifier
         let id: UUID
         let index: MeetingSearchIndex?
+        let sameFile: Bool
     }
     // Keep other open windows in this process current without another on-disk index.
     private static let changes = PassthroughSubject<SavedChange,Never>()
@@ -76,6 +102,14 @@ final class MeetingProduct: ObservableObject {
     private var startedAt = Date()
     private var startedZone = TimeZone.current.identifier
     private var began: Double?
+    private var lastProgress = -1
+
+    /// Only the small live clock ticks. Never publish a synthetic audio
+    /// duration or feed the UI clock back into the saved recording.
+    var recordingClock: Double {
+        guard phase == .recording, let began else { return seconds }
+        return max(seconds, Self.clock - began)
+    }
     private var stopped: Double?
     private var generation: Task<Void,Never>?
     private var generationID = UUID()
@@ -88,25 +122,55 @@ final class MeetingProduct: ObservableObject {
     private var observedStages: Set<String> = []
     private var deleted: Set<UUID> = []
     private static var clock: Double { ProcessInfo.processInfo.systemUptime }
-    private static func keepAwake(_ value: Bool) {
+    #if os(iOS)
+    private static let awakeOwners = NSHashTable<MeetingProduct>.weakObjects()
+    #endif
+    private(set) var holdsScreenAwake = false
+    private func keepAwake(_ value: Bool) {
+        guard holdsScreenAwake != value else { return }
+        holdsScreenAwake = value
         #if os(iOS)
-        UIApplication.shared.isIdleTimerDisabled = value
+        // An independent history controller must not re-enable auto-lock
+        // while its parent still owns the recording.
+        if value { Self.awakeOwners.add(self) }
+        else { Self.awakeOwners.remove(self) }
+        UIApplication.shared.isIdleTimerDisabled = Self.awakeOwners.anyObject != nil
         #endif
     }
 
     init(storage: MeetingHistory = MeetingHistory(), engine: String = "Apple Foundation Models",
          availability: String? = nil, notesTimeout: Duration = .seconds(55),
+         backgroundReads: Bool = false, sharingHistoryFrom source: MeetingProduct? = nil,
          generator: @escaping Generator = { try await LocalBrief.extract($0) }) {
         self.storage = storage
+        self.backgroundReads = backgroundReads
         self.notesTimeout = notesTimeout
         self.generate = generator
         self.engineName = engine
-        self.notesAvailability = availability ?? (SystemLanguageModel.default.isAvailable
-          ? "Local notes ready." : "Transcript available. Enable Apple Intelligence and finish downloading its model for summaries.")
-        refreshHistory()
+        self.notesAvailability = availability ?? "Local notes ready."
+        if let source, !source.loadingHistory || backgroundReads, source.storage.localNotes == storage.localNotes,
+           source.storage.directory.standardizedFileURL == storage.directory.standardizedFileURL {
+            // Browsing while recording or finishing shares the immutable index.
+            // A new browser can also join a scan already in progress.
+            catalog = source.catalog
+            incompleteHistory = source.incompleteHistory
+            if let read = source.activeRead {
+                changedDuringScan = source.changedDuringScan
+                observe(read,token:scanID)
+            }
+            rebuildLists()
+        } else {
+            refreshHistory()
+        }
         catalogObserver = Self.changes.sink { [weak self] change in
             guard let self, change.sender != ObjectIdentifier(self),
                   change.directory == self.storage.directory.standardizedFileURL else { return }
+            if change.sameFile {
+                guard let version = change.index?.storageVersion,
+                      self.catalog[change.id]?.storageVersion == version else { return }
+            }
+            if change.index == nil { self.editIndexing.removeValue(forKey:change.id)?.cancel() }
+            self.willChangeCatalog(change.id, sameFile:change.sameFile)
             self.catalog[change.id] = change.index
             self.rebuildLists()
             // A second scene can delete a meeting while its private readings
@@ -138,37 +202,192 @@ final class MeetingProduct: ObservableObject {
         connect(availability:availability, start:{ id,_ in start(id) }, stop:stop, retry:retry, clear:clear)
         usesLegacyCount = false
     }
+    /// Reuse the active library even when its directory is supplied by the host.
+    /// The browser has no microphone connection or pending recording of its own.
+    func libraryBrowser() -> MeetingProduct {
+        MeetingProduct(storage:storage, backgroundReads:true, sharingHistoryFrom:self)
+    }
+
+    func actionCounts(for id: UUID) -> (confirmed: Int, pending: Int) {
+        (catalog[id]?.group?.actions.count ?? 0, catalog[id]?.suggestions.count ?? 0)
+    }
+
     func setAvailability(_ problem: String?) {
         canRecord = problem == nil && startCapture != nil && endCapture != nil
         readiness = problem ?? (canRecord ? notesAvailability : "Waiting for the on-device recorder.")
     }
-    private func refreshHistory() {
-        do {
+    private struct Scan: Sendable {
+        var entries: Catalog
+        let unreadable: Int
+        init(entries:Catalog, unreadable:Int) {
+            self.entries = entries
+            self.unreadable = unreadable
+        }
+        init(_ storage: MeetingHistory) throws {
             let result = try storage.records()
-            catalog = Dictionary(result.items.map { ($0.id,MeetingSearchIndex($0)) },uniquingKeysWith:{ first,_ in first })
-            rebuildLists()
-            if result.unreadable > 0 { alertText = "Some meetings could not be read. Unlock the phone and reopen the app." }
-        } catch { alertText = "Couldn’t open meeting history on this device." }
+            entries = Dictionary(result.items.map { ($0.id,MeetingSearchIndex($0)) },
+                                 uniquingKeysWith:{ first,_ in first })
+            unreadable = result.unreadable
+        }
     }
-    private func rebuildLists() {
-        history = catalog.values.map(\.meeting).sorted {
+
+    /// One reader for the recording screen and any browsers it creates.
+    /// Subscribers own the work, so dismissing the last one stops the scan.
+    @MainActor private final class LibraryRead {
+        enum Update: Sendable {
+            case append(Catalog)
+            case finished(Scan?)
+        }
+        let updates = PassthroughSubject<Update,Never>()
+        let progressive: Bool
+        private var worker: Task<Void,Never>?
+
+        init(storage:MeetingHistory, progressive:Bool) {
+            self.progressive = progressive
+            let publish: @MainActor @Sendable (Update) -> Void = { [weak self] value in
+                self?.updates.send(value)
+            }
+            worker = Task.detached(priority:.userInitiated) {
+                do {
+                    var entries = Catalog(), batch = Catalog()
+                    var limit = 1
+                    var nextUpdate = ProcessInfo.processInfo.systemUptime + 1.5
+                    let unreadable = try await storage.scanRecords { record, last in
+                        try Task.checkCancellation()
+                        let index = MeetingSearchIndex(record)
+                        entries[record.id] = index
+                        guard progressive, !last else { return }
+                        batch[record.id] = index
+                        // Show the newest immediately. Amortize later list
+                        // rebuilds while still making progress on long files.
+                        if batch.count >= limit || ProcessInfo.processInfo.systemUptime >= nextUpdate {
+                            try Task.checkCancellation()
+                            await publish(.append(batch))
+                            batch.removeAll(keepingCapacity:true)
+                            limit = min(64,limit * 4)
+                            nextUpdate = ProcessInfo.processInfo.systemUptime + 1.5
+                        }
+                    }
+                    try Task.checkCancellation()
+                    await publish(.finished(Scan(entries:entries,unreadable:unreadable)))
+                } catch {
+                    if !Task.isCancelled { await publish(.finished(nil)) }
+                }
+            }
+        }
+        deinit { worker?.cancel() }
+    }
+
+    private func observe(_ read:LibraryRead, token:UUID) {
+        loadingHistory = true
+        activeRead = read
+        readObserver = read.updates.sink { [weak self] update in
+            guard let self, self.scanID == token else { return }
+            switch update {
+            case .append(let batch):
+                var added = false
+                for (id,index) in batch where !self.changedDuringScan.contains(id) && !self.deleted.contains(id) {
+                    self.catalog[id] = index
+                    added = true
+                }
+                if added { self.rebuildLists(appending:true) }
+            case .finished(let snapshot):
+                self.applyScan(snapshot,token:token)
+            }
+        }
+    }
+
+    private func willChangeCatalog(_ id: UUID, sameFile: Bool = false) {
+        if loadingHistory { changedDuringScan.insert(id) }
+        if !sameFile && openingID == id { cancelOpen() }
+    }
+
+    private static let historyUnavailable = "Couldn’t open meeting history on this device."
+    private static let historyIncomplete = "Some meetings couldn’t be read. Unlock your phone and retry."
+
+    /// A locked device can yield an empty catalog even though meetings are
+    /// present. Re-read only after an incomplete scan. Never displace an edit.
+    func retryHistoryIfNeeded() {
+        guard incompleteHistory, !loadingHistory, activeRead == nil else { return }
+        refreshHistory()
+    }
+
+    private func refreshHistory() {
+        let token = UUID()
+        scanID = token
+        readObserver = nil
+        activeRead = nil
+        changedDuringScan.removeAll()
+        guard backgroundReads else {
+            loadingHistory = true
+            applyScan(try? Scan(storage), token:token)
+            return
+        }
+        // An existing catalog stays intact until its replacement is ready.
+        observe(LibraryRead(storage:storage,progressive:catalog.isEmpty),token:token)
+    }
+
+    private func applyScan(_ snapshot: Scan?, token: UUID) {
+        guard scanID == token else { return }
+        defer {
+            changedDuringScan.removeAll()
+            readObserver = nil
+            activeRead = nil
+            loadingHistory = false
+        }
+        guard var snapshot else {
+            incompleteHistory = true
+            if !unsaved { alertText = Self.historyUnavailable }
+            return
+        }
+        // If a save or deletion raced the read, prefer the later in-process
+        // change, including a nil entry. Never resurrect a removed record.
+        for id in changedDuringScan { snapshot.entries[id] = catalog[id] }
+        for id in deleted { snapshot.entries[id] = nil }
+        catalog = snapshot.entries
+        incompleteHistory = snapshot.unreadable > 0
+        rebuildLists(appending:activeRead?.progressive == true)
+        if !unsaved && (alertText.isEmpty || alertText == Self.historyUnavailable || alertText == Self.historyIncomplete) {
+            alertText = incompleteHistory ? Self.historyIncomplete : ""
+        }
+    }
+
+    private var writingElsewhere: UUID?
+    func hideActiveRecording(_ id:UUID?) {
+        writingElsewhere = id
+        rebuildLists()
+    }
+    private func rebuildLists(appending:Bool = false) {
+        if !appending { searchGeneration = UUID() }
+        defer { libraryChange &+= 1 }
+        let visible = catalog.values.filter { $0.meeting.id != writingElsewhere }
+        history = visible.map(\.meeting).sorted {
             $0.date == $1.date ? $0.id.uuidString < $1.id.uuidString : $0.date > $1.date
         }
-        actionGroups = catalog.values.compactMap(\.group).sorted(by:MeetingActionGroup.precedes)
+        actionGroups = visible.compactMap(\.group).sorted(by:MeetingActionGroup.precedes)
+        suggestedGroups = history.compactMap { meeting in
+            guard let hits = catalog[meeting.id]?.suggestions, !hits.isEmpty else { return nil }
+            return MeetingActionGroup(meeting:meeting,actions:hits)
+        }
         // Interleave groups on the home screen so one meeting's undated
         // actions cannot hide an earlier deadline from another meeting.
         homeActions = actionGroups.flatMap(\.actions).enumerated().sorted {
-            let left = $0.element.dueDate, right = $1.element.dueDate
+            let left = $0.element.homeDeadline, right = $1.element.homeDeadline
             if left == right { return $0.offset < $1.offset }
             return (left ?? .distantFuture) < (right ?? .distantFuture)
         }.map(\.element)
     }
-    private func updateCatalog(_ id: UUID, record: ReviewRecord?) {
-        let index = record.map(MeetingSearchIndex.init)
+    private func updateCatalog(_ id: UUID, record: ReviewRecord?, prepared: MeetingSearchIndex? = nil,
+                               sameFile: Bool = false) {
+        if record == nil { editIndexing.removeValue(forKey:id)?.cancel() }
+        let index = record.map { stored in
+            prepared?.savedCopy(version: stored.storageVersion) ?? MeetingSearchIndex(stored)
+        }
+        willChangeCatalog(id,sameFile:sameFile)
         catalog[id] = index
         rebuildLists()
         Self.changes.send(SavedChange(directory:storage.directory.standardizedFileURL,
-                            sender:ObjectIdentifier(self),id:id,index:index))
+                            sender:ObjectIdentifier(self),id:id,index:index,sameFile:sameFile))
     }
 
     /// No disk or inference work occurs while typing. An exact day query
@@ -176,25 +395,60 @@ final class MeetingProduct: ObservableObject {
     /// Other queries rank titles, prefixes, phrases and all-word matches.
     func search(_ query: String, filter: MeetingSearchKind = .all,
                 referenceDate: Date = Date()) -> [MeetingSearchHit] {
-        let phrase = MeetingSearchIndex.normalize(query)
-        let terms = phrase.split(separator:" ").map(String.init)
+        Self.rank(query, filter:filter, referenceDate:referenceDate, history:history, catalog:catalog)
+    }
+
+    /// A library snapshot shares immutable buffers. Cancel superseded searches
+    /// between meetings and again inside a long transcript. Never publish an old
+    /// result after a rename, correction, save or deletion.
+    func searchLibrary(_ query: String, filter: MeetingSearchKind, revision: Int,
+                       referenceDate: Date = Date()) async -> [MeetingSearchHit]? {
+        guard revision == libraryChange, !Task.isCancelled, !loadingHistory || !history.isEmpty else { return nil }
+        let worker = Task.detached(priority:.userInitiated) { [history, catalog] in
+            Self.rank(query, filter:filter, referenceDate:referenceDate, history:history, catalog:catalog)
+        }
+        let matches = await withTaskCancellationHandler {
+            await worker.value
+        } onCancel: { worker.cancel() }
+        guard revision == libraryChange, !Task.isCancelled else { return nil }
+        return matches
+    }
+
+    private nonisolated static func rank(_ query: String, filter: MeetingSearchKind,
+                                          referenceDate: Date, history: [MeetingListItem],
+                                          catalog: Catalog) -> [MeetingSearchHit] {
         let literal = query.trimmingCharacters(in:.whitespacesAndNewlines)
+        if literal.isEmpty && (filter == .all || filter == .meetings) {
+            // Every index starts with its meeting. A whitespace-only query
+            // should show recent meetings, not thousands of transcript rows.
+            return history.compactMap { catalog[$0.id]?.documents.first?.hit }
+        }
+        let phrase = MeetingSearchIndex.normalize(literal)
+        let terms = phrase.split(separator:" ").map(String.init)
+        // Canonical decomposition handles equivalent spellings. An ASCII-only
+        // body cannot contain a remaining non-ASCII character, even as part
+        // of an all-word match. Date matches below still have priority.
+        let needsUnicode = phrase.decomposedStringWithCanonicalMapping.utf8.contains { $0 >= 128 }
         let dateQuery = MeetingDateQuery(literal)
         var days = [String:DateInterval]()
         var ranked = [[MeetingSearchHit]](repeating:[],count:9)
         for item in history {
+            if Task.isCancelled { return [] }
             guard let index = catalog[item.id] else { continue }
             if let dateQuery, days[item.timeZone] == nil {
                 days[item.timeZone] = dateQuery.interval(reference:referenceDate,timeZone:item.timeZone)
             }
             let day = days[item.timeZone]
-            for doc in index.documents where filter == .all || filter == doc.hit.kind {
+            for (position,doc) in index.documents.enumerated() {
+                if position.isMultiple(of: 128) && Task.isCancelled { return [] }
+                guard filter == .all || filter == doc.hit.kind else { continue }
                 if let day, let reason = doc.hit.match(in:day) {
                     var hit = doc.hit
                     hit.dateMatch = reason
                     ranked[hit.kind == .meetings ? 8 : 7].append(hit)
                     continue
                 }
+                if needsUnicode && doc.ascii { continue }
                 if phrase.isEmpty && !literal.isEmpty {
                     let matches = doc.hit.title.contains(literal) ||
                         (doc.hit.kind != .people && doc.hit.detail.contains(literal))
@@ -218,21 +472,32 @@ final class MeetingProduct: ObservableObject {
         subtitle = "Starting microphone…"
         startCapture(id,count)
     }
-    func recordingBegan(_ id: UUID) {
+    func recordingBegan(_ id: UUID, continuesWhenLocked: Bool = false) {
         guard id == meetingID, phase == .asking else { return }
         began = Self.clock
         phase = .recording
         subtitle = ""
-        Self.keepAwake(true)
+        // A foreground-only take would end on automatic lock. Once the
+        // user opts into background audio the display may sleep normally.
+        keepAwake(!continuesWhenLocked)
     }
+    func setCaptionsVisible(_ visible: Bool, for id: UUID) {
+        guard id == meetingID, phase == .recording || phase == .asking else { return }
+        captionsVisible = visible
+        if !visible && phase == .recording {
+            if !hadHiddenCaptions { hadHiddenCaptions = true }
+            if meter != 0 { meter = 0 }
+        }
+    }
+
     /// Accept a replacement snapshot, never append overlapping drafts.
     func display(_ id: UUID, sequence: Int, seconds time: Double, level: Float, caption: String) {
-        guard id == meetingID, phase == .recording, sequence > lastSequence,
+        guard id == meetingID, phase == .recording, captionsVisible, sequence > lastSequence,
               time.isFinite, time >= seconds else { return }
         lastSequence = sequence
         seconds = time
         meter = level.isFinite ? max(0,min(1,level)) : 0
-        draft = caption
+        if draft != caption { draft = caption }
         if realTime == nil, !caption.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty, let began {
             realTime = Self.clock - began
         }
@@ -259,7 +524,7 @@ final class MeetingProduct: ObservableObject {
             record?.visibleElapsed = sinceStop
         }
         record?.measurements.append(item)
-        guard persistChanges() else { return }
+        guard persistChanges(prepared: currentIndex) else { return }
         visibleElapsed = record?.visibleElapsed
         details.append(item)
         onScreenUpdate?(id,stage)
@@ -269,21 +534,54 @@ final class MeetingProduct: ObservableObject {
         processing(id, message:"Finishing the transcript…")
         endCapture?(id)
     }
+    /// Imported audio joins the same finishing pipeline as a microphone capture.
+    @discardableResult func beginImport(_ id: UUID, recordedAt: Date) -> Bool {
+        guard deletingID == nil, phase == .idle else { return false }
+        clearDisplay()
+        meetingID = id
+        startedAt = recordedAt
+        startedZone = TimeZone.current.identifier
+        phase = .processing
+        processing(id, message: "Reading recording…")
+        return true
+    }
+    func setImportDate(_ id: UUID, recordedAt: Date) {
+        guard meetingID == id, phase == .processing else { return }
+        startedAt = recordedAt
+    }
+    /// This temporary text is never indexed, saved, sent to agents or used
+    /// to make notes. Only a completed handoff can populate the library.
+    func offerReading(_ id: UUID, passages: [String]) {
+        guard meetingID == id, phase == .processing, !preparingTranscript,
+              earlyReading.isEmpty, !passages.isEmpty else { return }
+        earlyReading = passages
+    }
+    func inferenceProgress(_ id: UUID, order: Int, message: String) {
+        // A queued callback can arrive after cancellation or even after a
+        // different meeting has started. Never reopen or roll a pass back.
+        guard meetingID == id, phase == .processing, !preparingTranscript, order > lastProgress else { return }
+        lastProgress = order
+        if subtitle != message { subtitle = message }
+    }
     func processing(_ id: UUID, message: String) {
         guard meetingID == id, phase == .recording || phase == .processing else { return }
         if stopped == nil { stopped = Self.clock }
+        // Final recognition needs the foreground after microphone release.
+        keepAwake(true)
         meter = 0
         phase = .processing
         subtitle = message
     }
     func fail(_ id: UUID, reason: String, retryable: Bool = false) {
         guard id == meetingID, [.asking,.recording,.processing].contains(phase) else { return }
+        cancelPreparation()
         phase = .failed
+        earlyReading = []
         draft = ""
         canRetry = retryable && retryCapture != nil
         subtitle = reason
         meter = 0
-        Self.keepAwake(false)
+        keepAwake(false)
     }
     /// A cancelled capture is terminal. Invalidate its ID before asking the
     /// host to clear transient audio, including synchronously delivered callbacks.
@@ -298,7 +596,7 @@ final class MeetingProduct: ObservableObject {
         phase = .processing
         canRetry = false
         subtitle = "Retrying on this device…"
-        Self.keepAwake(true)
+        keepAwake(true)
         retryCapture(id)
     }
 
@@ -306,8 +604,10 @@ final class MeetingProduct: ObservableObject {
     func present(_ id: UUID, rows: [ReviewLine], duration: Double, partial: Bool = false,
                  gaps: [String] = [], configuration: String, inputRevision: String,
                  measurements: [String] = [], firstDraft: Double? = nil, hostGenerating: Bool = false,
-                 knownSpeakerIDs: [String] = [], reviewItems: [SpeechReview] = []) {
-        guard id == meetingID, !deleted.contains(id), [.processing,.recording].contains(phase) else { return }
+                 knownSpeakerIDs: [String] = [], reviewItems: [SpeechReview] = [],
+                 suggestedNames: [String:String] = [:], nameOrigins: [String:String] = [:]) {
+        guard id == meetingID, !preparingTranscript, !deleted.contains(id),
+              [.processing,.recording].contains(phase) else { return }
         let time = Self.clock
         guard duration.isFinite, duration >= 0, !rows.isEmpty,
               rows.contains(where: { !$0.text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty }) else {
@@ -338,7 +638,9 @@ final class MeetingProduct: ObservableObject {
             configuration:configuration, inputRevision:inputRevision, measurements:measurements,
             firstDraft:realTime, labelled:elapsed,
             knownSpeakerIDs:knownSpeakerIDs.compactMap(ReviewLine.identity) + legacyIDs,
-            reviewItems:reviewItems.isEmpty ? nil : reviewItems)
+            reviewItems:reviewItems.isEmpty ? nil : reviewItems,
+            suggestedNames:suggestedNames.isEmpty ? nil : suggestedNames,
+            nameOrigins:nameOrigins.isEmpty ? nil : nameOrigins)
         if let firstUIUpdate {
             record?.measurements.append(String(format:"First draft UI update · %.2f s",firstUIUpdate))
         }
@@ -346,11 +648,46 @@ final class MeetingProduct: ObservableObject {
             notesStatus = "Partial transcript. Check the gaps before using this record."
             record?.notesState = notesStatus
         }
-        guard persistChanges() else { return }
+        if backgroundReads, storage.localNotes, !hostGenerating, let initial = record {
+            // The source is immutable until publication. No background worker
+            // may write a file or resurrect a cancelled recording.
+            phase = .processing
+            subtitle = isPartial ? "Organizing transcript…" : "Finding decisions and tasks…"
+            let worker = Task.detached(priority: .userInitiated) {
+                var prepared = initial
+                if !prepared.isPartial { prepared.prepareLocalNotes() }
+                return (prepared, MeetingSearchIndex(prepared))
+            }
+            preparation = Task { [weak self] in
+                let (prepared, index) = await worker.value
+                guard let self, !Task.isCancelled, self.meetingID == id, self.phase == .processing,
+                      self.deletingID == nil, !self.deleted.contains(id) else { return }
+                self.preparation = nil
+                self.record = prepared
+                self.publishTranscript(id, hostGenerating: false, index: index)
+            }
+            return
+        }
+        if !isPartial, storage.localNotes { record?.prepareLocalNotes() }
+        publishTranscript(id, hostGenerating: hostGenerating)
+    }
+
+    private func cancelPreparation() {
+        guard let preparation else { return }
+        preparation.cancel()
+        self.preparation = nil
+        #if os(iOS)
+        if let meetingID { VoiceMemory.shared.discardTemp(for: meetingID) }
+        #endif
+    }
+
+    private func publishTranscript(_ id: UUID, hostGenerating: Bool, index: MeetingSearchIndex? = nil) {
+        earlyReading = []
+        guard persistChanges(prepared: index) else { return }
         redraw()
         phase = .done
         if isPartial {
-            Self.keepAwake(false)
+            keepAwake(false)
         } else if hostGenerating {
             pendingHostRevision = 0
             notesBusy = true
@@ -368,19 +705,30 @@ final class MeetingProduct: ObservableObject {
         pendingHostRevision = nil
         finishNotes(summary, initial:true, started:nil)
     }
-    private func redraw() {
+    private func redraw(waitingForNotes: Bool = false) {
         guard let record else { return }
-        let view = record.view
+        let snapshot = record.snapshot
+        let view = snapshot.view
         lines = view.lines
-        reviewItems = record.pendingReviews
+        reviewItems = snapshot.pendingReviews
         aliases = view.names
         editedRows = view.edited
         canUndo = !record.changes.isEmpty
-        speakerIDs = record.speakerIDs
+        speakerIDs = snapshot.speakerIDs
         gaps = record.gaps
         visibleElapsed = record.visibleElapsed
-        voices = Set(lines.compactMap { ReviewLine.identity($0.person) }).count
-        notesPanel = record.validated
+        voices = Set(lines.lazy.filter { !$0.voiceUnclear }.map(\.person)).count
+        notesPanel = snapshot.validated
+        // Index creation already scored the whole transcript. Reuse it only
+        // for the same saved file, never after an unsaved review edit.
+        if waitingForNotes || record.isPartial || (notesPanel?.citedRows?.isEmpty == false && notesPanel?.isTopicLead != true) {
+            overviewPassages = []
+        } else if !unsaved, let version = record.storageVersion, let saved = catalog[record.id],
+                  saved.storageVersion == version, let passages = saved.overviewPassages {
+            overviewPassages = passages
+        } else {
+            overviewPassages = snapshot.displayPassages ?? (notesPanel == nil ? snapshot.overviewPassages : [])
+        }
         details = [record.configuration] + record.gaps + record.measurements
         if let engine = record.notesEngine { details.append("Notes · "+engine) }
         if record.revision > 0 { details.append("Review revision \(record.revision) · \(editedRows.count) edited lines") }
@@ -388,14 +736,48 @@ final class MeetingProduct: ObservableObject {
     }
     /// Publish only if this controller still owns the current snapshot.
     /// Ordinary write failures preserve the unsaved transcript for retry.
-    private func persistChanges() -> Bool {
+    private var currentIndex: MeetingSearchIndex? {
+        guard !unsaved, let record, let version = record.storageVersion, let index = catalog[record.id],
+              index.storageVersion == version else { return nil }
+        return index
+    }
+
+    var hasPendingSave: Bool { phase == .done && unsaved }
+
+    /// An old screen can outlive a replacement in another window. A task is
+    /// actionable only on the exact saved revision shared by screen and index.
+    var currentMeetingActions: [MeetingSearchHit] {
+        guard phase == .done, deletingID == nil, let record, meetingID == record.id,
+              let group = currentIndex?.group, group.id == record.id else { return [] }
+        let source = record.sourceRevision
+        return group.actions.filter { $0.source == source }
+    }
+
+    var currentMeetingSuggestions: [MeetingSearchHit] {
+        guard phase == .done, deletingID == nil, let record, meetingID == record.id,
+              let index = currentIndex else { return [] }
+        let source = record.sourceRevision
+        return index.suggestions.filter { $0.source == source }
+    }
+
+    /// Complete file protection can defer the first save until unlock.
+    /// Preserve the existing conflict checks and keep the meeting open.
+    func retryPendingSave() {
+        guard unsaved, phase == .done, deletingID == nil else { return }
+        _ = persistChanges()
+    }
+
+    private func persistChanges(prepared: MeetingSearchIndex? = nil) -> Bool {
         guard deletingID == nil, var snapshot = record, !deleted.contains(snapshot.id), snapshot.id == meetingID else { return false }
+        let index = prepared.flatMap { item in
+            item.meeting.id == snapshot.id && item.storageVersion == snapshot.storageVersion ? item : nil
+        }
         do {
             try storage.save(&snapshot)
             record = snapshot
             if unsaved { alertText = "" }
             unsaved = false
-            updateCatalog(snapshot.id,record:snapshot)
+            updateCatalog(snapshot.id,record:snapshot,prepared:index)
         } catch let conflict as MeetingHistory.Conflict {
             let id = snapshot.id
             clearDisplay()
@@ -436,34 +818,73 @@ final class MeetingProduct: ObservableObject {
         return aliases[owner] == nil && label == owner ? "Speaker \(owner)" : label
     }
 
-    func rename(_ speaker: String, to name: String) {
-        let spelling = String(name.trimmingCharacters(in:.whitespacesAndNewlines).prefix(48))
-        guard phase == .done, speakerIDs.contains(speaker), !spelling.isEmpty,
-              spelling.rangeOfCharacter(from:.controlCharacters) == nil,
-              displayName(speaker) != spelling, lines.contains(where: { $0.person == speaker }) else { return }
-        let reserved = spelling.lowercased().split(whereSeparator:\.isWhitespace).joined(separator:" ")
-        guard !["?", "unidentified", "speaker unconfirmed"].contains(reserved) else {
-            alertText = "Choose a name that isn’t used for an uncertain speaker."
-            return
+    func setMeetingTitle(_ value: String, meeting id: UUID) {
+        guard phase == .done, let record, record.id == id, meetingID == id, deletingID == nil else { return }
+        let title = value.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard title.count <= 100, title.unicodeScalars.count <= 256, title.rangeOfCharacter(from:.controlCharacters) == nil,
+              (record.customTitle ?? "") != title else { return }
+        change(.title(title))
+    }
+    /// All three naming entry points show the same issue before submitting.
+    /// Never silently truncate a name or confuse two visually identical labels.
+    func speakerNameIssue(_ speaker: String, _ name: String) -> String? {
+        let spelling = name.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard !spelling.isEmpty else { return nil }
+        guard spelling.count <= 48 else { return "Use up to 48 characters for the name." }
+        guard spelling.rangeOfCharacter(from:.controlCharacters.union(.newlines)) == nil else {
+            return "Use a single line for the name."
         }
-        guard !speakerIDs.contains(where: { key in
-            guard key != speaker else { return false }
+        func normalized(_ label: String) -> String {
+            label.lowercased().split(whereSeparator:\.isWhitespace).joined(separator:" ")
+        }
+        let candidate = normalized(spelling)
+        if ["?", "unidentified", "speaker unconfirmed"].contains(candidate) {
+            return "Choose a name that isn’t used for an uncertain speaker."
+        }
+        for (index,key) in speakerIDs.enumerated() {
             let label = displayName(key)
-            if aliases[key] == nil, let n = speakerIDs.firstIndex(of:key),
-               "Speaker \(n+1)".caseInsensitiveCompare(spelling) == .orderedSame { return true }
-            return label.caseInsensitiveCompare(spelling) == .orderedSame ||
-                (label == key && "Speaker \(key)".caseInsensitiveCompare(spelling) == .orderedSame)
-        }) else {
-            alertText = "This name is already used by another speaker in this meeting."
+            if aliases[key] == nil && candidate == "speaker \(index+1)" {
+                return "Choose a name that’s different from a speaker label."
+            }
+            if key != speaker && (normalized(label) == candidate ||
+                (label == key && normalized("Speaker \(key)") == candidate)) {
+                return "This name is already used by another speaker in this meeting."
+            }
+        }
+        return nil
+    }
+
+    func rename(_ speaker: String, to name: String) {
+        let spelling = name.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard phase == .done, speakerIDs.contains(speaker), !spelling.isEmpty,
+              aliases[speaker] != spelling, lines.contains(where: { $0.person == speaker }) else { return }
+        if let issue = speakerNameIssue(speaker, spelling) {
+            alertText = issue
             return
         }
         change(.alias(speaker,spelling))
+    }
+    func clearSpeakerName(_ speaker: String) {
+        guard phase == .done, aliases[speaker] != nil, speakerIDs.contains(speaker) else { return }
+        change(.alias(speaker,""))
     }
     func relabel(_ index: Int, as speaker: String) {
         guard phase == .done, lines.indices.contains(index),
               speaker == "?" || speakerIDs.contains(speaker),
               lines[index].person != speaker || lines[index].voiceUnclear else { return }
         change(.turnVoice(lines[index].id,speaker))
+    }
+    /// Guard the confirmation dialog against changed meetings and newer edits.
+    /// The selected destination keeps its name, even when a suggestion exists
+    /// for the source. No voice samples or profiles are changed.
+    @discardableResult
+    func combineVoice(_ from: String, into target: String, at revision: ReviewRecord.SourceRevision) -> Bool {
+        guard phase == .done, deletingID == nil, record?.sourceRevision == revision,
+              from != target, speakerIDs.contains(from), speakerIDs.contains(target),
+              lines.contains(where: { $0.person == from && !$0.voiceUnclear }),
+              lines.contains(where: { $0.person == target && !$0.voiceUnclear }) else { return false }
+        change(.combineVoice(from:from, into:target))
+        return !unsaved && record?.revision == revision.revision + 1
     }
     func editText(_ index: Int, to value: String) {
         let text = value.trimmingCharacters(in:.whitespacesAndNewlines)
@@ -491,23 +912,99 @@ final class MeetingProduct: ObservableObject {
     private func apply(_ change: ReviewRecord.Change) {
         if !unsaved { alertText = "" }
         record?.revision += 1
-        if case .alias = change, notesPanel != nil, !notesBusy {
-            // Aliases are display-only. Ownership and evidence remain attached to voice IDs.
+        let background = backgroundReads && storage.localNotes && !isPartial
+        if change.displayOnly, notesPanel != nil, !notesBusy || background {
+            // A title or alias changes display and search. Keep the linked notes intact.
+            let restart = notesBusy
+            if restart { cancelNotes() }
             let current = record?.sourceRevision
             record?.summaryRevision = current?.revision
             record?.notesSource = current
-            guard persistChanges() else { return }
+            var index: MeetingSearchIndex?
+            if background, let previous = currentIndex, let record {
+                let alias: Bool
+                if case .alias = change { alias = true } else { alias = false }
+                index = MeetingSearchIndex(displayEdit:record,previous:previous,alias:alias)
+            }
+            guard persistChanges(prepared:index) else { return }
             redraw()
+            if restart { writeNotes(initial:false,debounce:true) }
             return
         }
         cancelNotes()
         record?.discardCurrentNotes()
         notesStatus = isPartial ? "Partial transcript. Check the gaps before using this record." : "Changes pending review"
         record?.notesState = notesStatus
+        if background, let edited = record {
+            // The edit is durable before returning to the UI. Recovery in
+            // MeetingHistory.checked can rebuild notes from this file alone.
+            // Remove the old actions and make the new words searchable now.
+            guard persistChanges(prepared:MeetingSearchIndex(pendingEdit:edited)) else { return }
+            if !unsaved, let saved = record, let version = saved.storageVersion {
+                redraw(waitingForNotes:true)
+                indexEdit(saved,version:version)
+                return
+            }
+            // An ordinary save failure has no committed version to index.
+            // Keep the complete edited copy available for the unlock retry.
+            record?.prepareLocalNotes()
+            redraw()
+            writeNotes(initial:false,debounce:true)
+            return
+        }
+        if storage.localNotes { record?.prepareLocalNotes() }
         guard persistChanges() else { return }
         redraw()
         if !isPartial { writeNotes(initial:false,debounce:true) }
     }
+
+    private func indexEdit(_ saved: ReviewRecord, version: UUID) {
+        let id = saved.id, token = generationID
+        notesBusy = true
+        notesStatus = "Updating notes after your edit…"
+        editIndexing[id]?.cancel()
+        // Retain the controller until this short, local pass can update other
+        // browsers, even if its sheet has gone away. Never write from a worker.
+        editIndexing[id] = Task { [self] in
+            guard !Task.isCancelled else { return }
+            let worker = Task.detached(priority:.userInitiated) { () -> (ReviewRecord, MeetingSearchIndex)? in
+                guard !Task.isCancelled else { return nil }
+                var copy = saved
+                copy.prepareLocalNotes()
+                guard !Task.isCancelled else { return nil }
+                return (copy,MeetingSearchIndex(copy))
+            }
+            let result = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: { worker.cancel() }
+            guard !Task.isCancelled else { return }
+            editIndexing[id] = nil
+            guard let (prepared,index) = result, !deleted.contains(id),
+                  catalog[id]?.storageVersion == version else {
+                if generationID == token, meetingID == id, phase == .done {
+                    cancelNotes()
+                    notesStatus = "This meeting changed. Reopen it to see the latest notes."
+                }
+                return
+            }
+            // The file hasn't changed. A concurrent open of this revision
+            // remains valid, but searches must see the new tasks and excerpts.
+            updateCatalog(id,record:prepared,prepared:index,sameFile:true)
+            guard phase == .done, meetingID == id, !unsaved, record?.storageVersion == version,
+                  record?.sourceRevision == saved.sourceRevision, record?.summary == nil else { return }
+            // A failed deletion can leave this revision on screen with its
+            // generator cancelled. Keep the verified local result in that case.
+            guard generationID == token || !notesBusy else { return }
+            record = prepared
+            redraw()
+            if generationID == token, deletingID == nil {
+                writeNotes(initial:false,debounce:true)
+            } else {
+                notesStatus = prepared.notesState
+            }
+        }
+    }
+
     func regenerateNotes() {
         guard phase == .done, !notesBusy, !isPartial else { return }
         writeNotes(initial:false)
@@ -521,7 +1018,7 @@ final class MeetingProduct: ObservableObject {
         eligibleForVisibleClock = false
         pendingHostRevision = nil
         notesBusy = false
-        Self.keepAwake(false)
+        keepAwake(false)
     }
     private func watchNotes(id: UUID, revision: Int) {
         let token = generationID
@@ -541,34 +1038,74 @@ final class MeetingProduct: ObservableObject {
         cancelNotes()
         let token = generationID
         let input = ReviewLine.turns(lines)
+        let toIndex = backgroundReads ? record : nil
+        let currentLines = lines
         watchNotes(id:id, revision:revision)
         notesBusy = true
         notesStatus = debounce ? "Updating notes after your edit…" : "Writing notes on this iPhone…"
-        Self.keepAwake(true)
+        keepAwake(true)
         let run = generate
         generation = Task { [weak self] in
             if debounce {
                 do { try await Task.sleep(for:.milliseconds(320)) } catch { return }
             }
             let start = Self.clock
-            let summary = try? await run(input)
+            let worker = Task.detached(priority: .userInitiated) { () -> (MeetingSummary?, MeetingSearchIndex?) in
+                guard let answer = try? await run(input), !Task.isCancelled,
+                      let value = LocalBrief.validated(answer, against: input),
+                      !Task.isCancelled else { return (nil,nil) }
+                // Building a generated overview used to rescore and index the
+                // entire recording on the UI thread just as the user opened it.
+                // Only prepare an index for this exact immutable revision.
+                guard var copy = toIndex, let refs = value.citedRows, !refs.isEmpty,
+                      Self.attach(value, citing: refs, lines: currentLines, to: &copy),
+                      !Task.isCancelled else { return (value,nil) }
+                return (value,MeetingSearchIndex(copy))
+            }
+            let (summary, index) = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: { worker.cancel() }
             guard let self, !Task.isCancelled, self.generationID == token,
                   self.meetingID == id, self.record?.revision == revision,
                   self.phase == .done, !self.deleted.contains(id) else { return }
-            self.finishNotes(summary,initial:initial,started:start)
+            self.finishNotes(summary,initial:initial,started:start,validatedLocally:true,prepared:index)
         }
     }
-    private func finishNotes(_ summary: MeetingSummary?, initial: Bool, started: Double?) {
+    /// Keep the prepared index and saved revision tied to the same turn IDs.
+    /// Untrusted host output must still pass the transcript validator first.
+    @discardableResult
+    private nonisolated static func attach(_ value: MeetingSummary, citing ids: [Int],
+                                           lines: [ReviewLine], to copy: inout ReviewRecord) -> Bool {
+        guard ids.allSatisfy({ (1...lines.count).contains($0) }),
+              value.items.allSatisfy({ $0.evidence.allSatisfy { (1...lines.count).contains($0) } })
+        else { return false }
+        var checked = value
+        for i in checked.items.indices {
+            if checked.items[i].evidence.contains(where: { lines[$0-1].uncertainWords || lines[$0-1].voiceUnclear }) {
+                checked.items[i].review = true
+            }
+        }
+        copy.notesSource = copy.sourceRevision
+        copy.overviewSources = ids.map { lines[$0-1].id }
+        copy.summary = checked
+        copy.summarySources = checked.items.map { item in item.evidence.map { lines[$0-1].id } }
+        copy.summaryRevision = copy.revision
+        return true
+    }
+
+    private func finishNotes(_ summary: MeetingSummary?, initial: Bool, started: Double?,
+                             validatedLocally: Bool = false, prepared: MeetingSearchIndex? = nil) {
         guard deletingID == nil, phase == .done, let id = meetingID, id == record?.id, !deleted.contains(id),
               !isPartial, let source = record?.sourceRevision else { return }
         watchdog?.cancel()
         watchdog = nil
         notesBusy = false
         generation = nil
-        Self.keepAwake(false)
+        keepAwake(false)
         // Both host and local generators pass this exact gate. Valid row
         // numbers are necessary but do not prove owner, deadline or decision.
-        guard let summary, var checked = LocalBrief.validated(summary, against:ReviewLine.turns(lines)),
+        let result = validatedLocally ? summary : summary.flatMap { LocalBrief.validated($0, against: ReviewLine.turns(lines)) }
+        guard let checked = result,
               let overviewIDs = checked.citedRows, overviewIDs.allSatisfy({ $0 <= lines.count }),
               checked.items.allSatisfy({ entry in
                   !entry.evidence.isEmpty && Set(entry.evidence).count == entry.evidence.count &&
@@ -577,28 +1114,41 @@ final class MeetingProduct: ObservableObject {
                   (entry.dateNeedsReview != true || entry.due == nil) &&
                   (entry.category != "open" || (entry.owner == nil && entry.namedOwner == nil))
               }) else {
-            record?.discardCurrentNotes()
-            notesStatus = "Notes unavailable. Tap refresh to retry on this device."
+            // A failed refresh cannot erase previously checked output for the
+            // same transcript. Edits have already invalidated the old revision.
+            let existingIndex = storage.localNotes && record?.validated != nil ? currentIndex : nil
+            if storage.localNotes, record?.validated != nil || record?.prepareLocalNotes() == true {
+                notesStatus = "Showing saved notes"
+            } else {
+                record?.discardCurrentNotes()
+                notesStatus = "Notes unavailable. Tap refresh to retry on this device."
+            }
             record?.notesState = notesStatus
-            guard persistChanges() else { return }
+            guard persistChanges(prepared:existingIndex) else { return }
             redraw()
             return
         }
         let end = Self.clock
         let hasOverview = !overviewIDs.isEmpty
-        for i in checked.items.indices {
-            let sources = checked.items[i].evidence.map { lines[$0-1] }
-            if sources.contains(where: { $0.uncertainWords || $0.voiceUnclear }) {
-                checked.items[i].review = true
+        if storage.localNotes && !hasOverview {
+            let existingIndex = record?.validated != nil ? currentIndex : nil
+            if record?.validated == nil { record?.prepareLocalNotes() }
+            if let current = record?.summary {
+                notesStatus = current.plainOverview == nil ? "Key points and actions from the transcript" : "Showing saved notes"
+                record?.notesState = notesStatus
+                if initial && source.revision == 0 {
+                    record?.originalNotes = current
+                    record?.originalStatus = notesStatus
+                }
+                guard persistChanges(prepared: existingIndex) else { return }
+                redraw()
+                return
             }
         }
+        guard var copy = record, Self.attach(checked, citing: overviewIDs, lines: lines, to: &copy) else { return }
         eligibleForVisibleClock = initial && source.revision == 0 && hasOverview
-        record?.notesSource = source
-        record?.overviewSources = overviewIDs.map { lines[$0-1].id }
-        record?.summary = checked
-        record?.summarySources = checked.items.map { note in note.evidence.map { lines[$0-1].id } }
-        let revision = record?.revision
-        record?.summaryRevision = revision
+        record = copy
+        let revision = copy.revision
         record?.notesEngine = hasOverview ? engineName : "Local excerpts only"
         var status = hasOverview ? "Notes ready" : "Summary unavailable. Refresh to retry"
         if initial, let stopped {
@@ -607,28 +1157,215 @@ final class MeetingProduct: ObservableObject {
         } else if let started, hasOverview { status = String(format:"Updated in %.1f s",end-started) }
         if isPartial { status = "Partial recording · "+status }
         if initial, revision == 0 {
-            record?.originalNotes = checked
+            record?.originalNotes = copy.summary
             record?.originalStatus = status
         }
         record?.notesState = status
-        guard persistChanges() else { return }
+        guard persistChanges(prepared: prepared) else { return }
         notesStatus = status
         redraw()
+    }
+
+    // A suggestion is still a note. Preview exactly what confirming the
+    // displayed wording would yield before offering a one-step confirmation.
+    struct ActionReview: Identifiable, Sendable {
+        let id = UUID()
+        let hit: MeetingSearchHit
+        let excerpts: [ReviewLine]
+        let proposed: MeetingSearchHit?
+        fileprivate let version: UUID
+        fileprivate let inMeeting: Bool
+        fileprivate let updated: ReviewRecord?
+        fileprivate let prepared: MeetingSearchIndex?
+    }
+
+    private struct ReviewSource: Sendable {
+        let hit: MeetingSearchHit
+        let version: UUID
+        let index: MeetingSearchIndex
+        let openRecord: ReviewRecord?
+    }
+    private var pendingReview: (id:UUID, worker:Task<ActionReview?,Never>)?
+
+    private func reviewIsCurrent(_ hit:MeetingSearchHit, version:UUID, inMeeting:Bool) -> Bool {
+        let id = hit.meeting.id
+        guard deletingID == nil, openingID == nil, !deleted.contains(id), writingElsewhere != id,
+              catalog[id]?.storageVersion == version else { return false }
+        if !inMeeting { return phase == .idle }
+        return phase == .done && meetingID == id && !unsaved &&
+            record?.sourceRevision == hit.source && record?.storageVersion == version
+    }
+
+    func reviewIsCurrent(_ review: ActionReview) -> Bool {
+        reviewIsCurrent(review.hit,version:review.version,inMeeting:review.inMeeting)
+    }
+
+    private func reviewSource(_ hit: MeetingSearchHit) -> ReviewSource? {
+        guard hit.kind == .notes, hit.entry?.isActionCandidate == true else { return nil }
+        guard let index = catalog[hit.meeting.id], let version = index.storageVersion,
+              reviewIsCurrent(hit,version:version,inMeeting:phase == .done), index.contains(hit) else {
+            alertText = "This task has changed. Reopen the meeting to check it."
+            return nil
+        }
+        return ReviewSource(hit:hit,version:version,index:index,openRecord:phase == .done ? record : nil)
+    }
+
+    /// Synchronous callers and the phone's cancellable preview use the same
+    /// evidence and sibling checks. Previewing never writes the meeting.
+    func reviewAction(_ hit: MeetingSearchHit) -> ActionReview? {
+        guard let source = reviewSource(hit) else { return nil }
+        let result = Self.makeReview(source,storage:storage)
+        if result == nil { alertText = "This task has changed. Reopen the meeting to check it." }
+        return result
+    }
+
+    func prepareActionReview(_ hit: MeetingSearchHit) async -> ActionReview? {
+        guard !Task.isCancelled, let source = reviewSource(hit) else { return nil }
+        pendingReview?.worker.cancel()
+        let id = UUID()
+        let worker = Task.detached(priority:.userInitiated) { [storage] in
+            Self.makeReview(source,storage:storage)
+        }
+        pendingReview = (id,worker)
+        let result = await withTaskCancellationHandler {
+            await worker.value
+        } onCancel: { worker.cancel() }
+        guard pendingReview?.id == id else { return nil }
+        pendingReview = nil
+        guard !Task.isCancelled,
+              reviewIsCurrent(hit,version:source.version,inMeeting:source.openRecord != nil) else { return nil }
+        guard let result else {
+            alertText = "Couldn’t check this task. Reopen the meeting to verify the wording."
+            return nil
+        }
+        return result
+    }
+
+    private nonisolated static func makeReview(_ source: ReviewSource, storage: MeetingHistory) -> ActionReview? {
+        let hit = source.hit
+        guard !Task.isCancelled, let note = hit.entry,
+              var candidate = source.openRecord ?? (try? storage.load(hit.meeting.id)),
+              !Task.isCancelled, !candidate.isPartial, candidate.gaps.isEmpty,
+              candidate.sourceRevision == hit.source, candidate.storageVersion == source.version else { return nil }
+        let snapshot = candidate.snapshot
+        let lines = snapshot.view.lines
+        guard let notes = snapshot.validated, notes.items.contains(note),
+              !note.evidence.isEmpty, note.evidence.allSatisfy({ $0 > 0 && $0 <= lines.count }) else {
+            return nil
+        }
+        let before = source.index.group?.actions ?? []
+        let excerpts = note.evidence.sorted().map { lines[$0-1] }
+        let changes = excerpts.filter(\.uncertainWords).map(\.id)
+        let inspect = ActionReview(hit:hit,excerpts:excerpts,proposed:nil,version:source.version,
+            inMeeting:source.openRecord != nil,updated:nil,prepared:nil)
+        guard !changes.isEmpty, !excerpts.contains(where:\.voiceUnclear),
+              candidate.revision < Int.max - 1 else { return inspect }
+        candidate.changes.append(.verifyWording(changes))
+        candidate.revision += 1
+        candidate.discardCurrentNotes()
+        guard !Task.isCancelled else { return nil }
+        guard candidate.prepareLocalNotes() else { return inspect }
+        guard !Task.isCancelled else { return nil }
+        let prepared = MeetingSearchIndex(candidate)
+        let after = prepared.group?.actions ?? []
+        let matches = after.filter { Set($0.turnIDs) == Set(hit.turnIDs) }
+        // Multiple commitments in the same turn must never be mixed up.
+        let exact = matches.filter { $0.entry?.text == note.text }
+        let uniqueBefore = notes.items.filter {
+            $0.isActionCandidate && Set($0.evidence) == Set(note.evidence)
+        }.count == 1
+        guard let proposal = exact.count == 1 ? exact.first :
+                (matches.count == 1 && uniqueBefore ? matches.first : nil) else { return inspect }
+        // Confirmation verifies wording at the turn level. Two independent
+        // promises may share that turn, or a corrected date may affect another
+        // task. Only allow the shortcut when this is the sole task change.
+        var unchanged = after.filter { $0.id != proposal.id }
+        guard unchanged.count == before.count else { return inspect }
+        for prior in before {
+            guard let i = unchanged.firstIndex(where: {
+                $0.entry == prior.entry && $0.turnIDs == prior.turnIDs &&
+                $0.ownerName == prior.ownerName && $0.dueDate == prior.dueDate
+            }) else { return inspect }
+            unchanged.remove(at: i)
+        }
+        return ActionReview(hit:hit,excerpts:excerpts,proposed:proposal,version:source.version,
+            inMeeting:source.openRecord != nil,updated:candidate,prepared:prepared)
+    }
+
+    @discardableResult
+    func confirmAction(_ review: ActionReview) -> Bool {
+        guard var updated = review.updated, let prepared = review.prepared,
+              review.proposed != nil, reviewIsCurrent(review)
+        else { return false }
+        do {
+            // save() also checks the file version held at preview time.
+            try storage.save(&updated)
+        } catch {
+            refreshHistory()
+            return false
+        }
+        if phase == .done {
+            cancelNotes()
+            record = updated
+            unsaved = false
+            notesStatus = updated.notesState
+        }
+        // Install the exact verified index before redraw looks up its excerpts.
+        updateCatalog(updated.id,record:updated,prepared:prepared)
+        if phase == .done { redraw() }
+        return true
     }
 
     func open(_ id: UUID) { open(id,turnIDs:[]) }
     func open(_ hit: MeetingSearchHit) { open(hit.meeting.id,turnIDs:hit.turnIDs,result:hit) }
     func open(_ id: UUID, turnIDs: [String]) { open(id,turnIDs:turnIDs,result:nil) }
 
+    private struct Opened: Sendable {
+        let record: ReviewRecord
+        let index: MeetingSearchIndex
+        init(_ storage:MeetingHistory, _ id:UUID) throws {
+            record = try storage.load(id)
+            index = MeetingSearchIndex(record)
+        }
+    }
+
+    private func cancelOpen() {
+        guard openingID != nil else { return }
+        openID = UUID()
+        openingID = nil
+    }
+
     private func open(_ id: UUID, turnIDs: [String], result: MeetingSearchHit?) {
         guard deletingID == nil, phase == .idle, !deleted.contains(id) else { return }
+        let token = UUID()
+        openID = token
+        openingID = id
+        let storage = storage
+        guard backgroundReads else {
+            applyOpen(Result { try Opened(storage,id) },id:id,turnIDs:turnIDs,result:result,token:token)
+            return
+        }
+        let worker = Task.detached(priority:.userInitiated) { Result { try Opened(storage,id) } }
+        Task { [weak self] in
+            let read = await worker.value
+            self?.applyOpen(read,id:id,turnIDs:turnIDs,result:result,token:token)
+        }
+    }
+
+    private func applyOpen(_ read:Result<Opened,Error>, id:UUID, turnIDs:[String],
+                           result:MeetingSearchHit?, token:UUID) {
+        guard openID == token, openingID == id else { return }
+        openingID = nil
+        guard deletingID == nil, phase == .idle, !deleted.contains(id) else { return }
         do {
-            let stored = try storage.load(id)
+            let opened = try read.get()
+            let stored = opened.record
             let wanted = Set(turnIDs)
             let positions = stored.original.indices.filter { wanted.contains(stored.original[$0].id) }
             // A new generator pass can withdraw a card without editing a turn.
             // Verify the result itself, not just the transcript revision.
-            let current = MeetingSearchIndex(stored)
+            let current = opened.index
+            willChangeCatalog(id)
             catalog[id] = current
             rebuildLists()
             guard result.map(current.contains) ?? true,
@@ -660,6 +1397,7 @@ final class MeetingProduct: ObservableObject {
     func delete(_ id: UUID) {
         guard deletingID == nil, !deleted.contains(id), (phase == .idle && history.contains(where: { $0.id == id })) ||
                 (phase == .done && meetingID == id && record?.id == id) else { return }
+        cancelOpen()
         deletingID = id
         if meetingID == id { cancelNotes() }
         if let beforeDelete {
@@ -677,6 +1415,10 @@ final class MeetingProduct: ObservableObject {
         defer { deletingID = nil }
         do {
             try storage.remove(id)
+            #if os(iOS)
+            BetaTaskState.clear(meetingID: id)
+            VoiceMemory.shared.discardTemp(for: id)
+            #endif
             deleted.insert(id)
             updateCatalog(id,record:nil)
             if meetingID == id { clearDisplay(); phase = .idle }
@@ -692,17 +1434,23 @@ final class MeetingProduct: ObservableObject {
         if let id { releaseCapture?(id) }
     }
     private func clearDisplay() {
+        cancelOpen()
+        cancelPreparation()
         cancelNotes()
         record = nil
         meetingID = nil
         stopped = nil
         began = nil
+        lastProgress = -1
         firstUIUpdate = nil
         observedStages = []
         lastSequence = -1
+        captionsVisible = true
+        hadHiddenCaptions = false
         seconds = 0
         meter = 0
         draft = ""
+        earlyReading = []
         lines = []
         reviewItems = []
         focusedRows = []
@@ -716,6 +1464,7 @@ final class MeetingProduct: ObservableObject {
         gaps = []
         visibleElapsed = nil
         notesPanel = nil
+        overviewPassages = []
         notesStatus = ""
         subtitle = ""
         details = []

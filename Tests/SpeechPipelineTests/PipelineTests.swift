@@ -210,6 +210,54 @@ struct PipelineTests {
         }
     }
 
+    @Test(.timeLimit(.minutes(1)))
+    func hiddenRecordingRetainsTheWholeSignalWithoutLiveRecognition() async throws {
+        let fake = Fake()
+        let session = fake.session()
+        try await session.start(request())
+        await session.setPreviewVisible(false, revision: 3)
+        await session.setPreviewVisible(true, revision: 2) // late foreground notification
+        for index in 0..<120 {
+            await fake.send(.samples(startSample: index * frame.count, samples: frame))
+        }
+        await session.requestStop()
+        let result = await events(session)
+        #expect(await fake.previews.isEmpty)
+        #expect(await fake.stops == 1)
+        #expect(await fake.finals == [Array(repeating: Float(0.25), count: 120 * frame.count)])
+        let original = await fake.finals
+        #expect(await fake.speakers == original)
+        #expect(result.contains { if case .terminal(_, .complete) = $0 { true } else { false } })
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func latestVisibilityWinsEvenWhenThePreviousCaptionIgnoresCancellation() async throws {
+        let gate = Gate()
+        let fake = Fake(live: gate)
+        let session = fake.session()
+        try await session.start(request())
+        await fake.send(first)
+        await gate.untilWaiting()
+        await session.setPreviewVisible(false, revision: 1)
+        await session.setPreviewVisible(true, revision: 3)
+        await session.setPreviewVisible(false, revision: 2)
+        let resumed = Array(repeating: Float(0.4), count: 16)
+        await fake.send(.samples(startSample: frame.count, samples: resumed))
+        await gate.release()
+        var iterator = session.events.makeAsyncIterator()
+        guard case .snapshot(let update) = await iterator.next() else {
+            Issue.record("Expected only the new caption")
+            return
+        }
+        #expect(update.elapsedMS == 2 && update.sequence == 2)
+        #expect(await gate.wasCancelled)
+        #expect(await fake.previews == [frame, resumed])
+        #expect(await fake.offsets == [0, 1])
+        await session.requestStop()
+        while await iterator.next() != nil {}
+        #expect(await fake.finals == [frame + resumed])
+    }
+
     @Test func busyDecoderSkipsInterveningStepsWithoutLosingAudio() async throws {
         let live = Gate()
         let consumed = Gate()

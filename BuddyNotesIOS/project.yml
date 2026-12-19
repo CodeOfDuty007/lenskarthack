@@ -1,0 +1,73 @@
+name: VisionProbe
+options:
+  deploymentTarget:
+    iOS: "27.0"
+packages:
+  MeetingSpeechCore:
+    path: ..
+targets:
+  VisionProbe:
+    type: application
+    platform: iOS
+    dependencies:
+      - package: MeetingSpeechCore
+        product: MeetingContract
+      - package: MeetingSpeechCore
+        product: SpeechPipeline
+      - package: MeetingSpeechCore
+        product: SpeechText
+      - package: MeetingSpeechCore
+        product: SpeakerAttribution
+    sources:
+      - path: ../MeetingProduct/src
+      - path: ../Sources/SpeechEnginesIOS
+      - path: Features
+      - path: Buddy.icon
+        type: file
+        buildPhase: resources
+      - path: JoinedApp.swift
+      - path: BetaActions.swift
+      - path: BetaTaskState.swift
+      - path: BetaInboxView.swift
+      - path: BetaSession.swift
+      - path: BetaReviewDigest.swift
+      - path: BetaExternal.swift
+      - path: RecordingGlow.swift
+      - path: BetaSettings.swift
+      - path: HandoffAdapter.swift
+      - path: Inputs/speaker-campplus.onnx
+        buildPhase: resources
+      - path: Inputs/speaker-vector.onnx
+        buildPhase: resources
+      - path: Inputs/ggml-large-v3-turbo-q5_0.bin
+        buildPhase: resources
+      - path: Inputs/ggml-base-q5_1.bin
+        buildPhase: resources
+      - path: Inputs/sherpa-onnx-pyannote-segmentation-3-0/model.onnx
+        buildPhase: resources
+    settings:
+      base:
+
+        PRODUCT_BUNDLE_IDENTIFIER: org.example.BuddyNotes
+        ASSETCATALOG_COMPILER_APPICON_NAME: Buddy
+        PRODUCT_NAME: VisionProbe
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: "Buddy Notes records only when you tap Record. Speech and notes are processed on this iPhone. Ask everyone first."
+        INFOPLIST_KEY_NSRemindersFullAccessUsageDescription: "Add a task to your default Reminders list after you review it."
+        INFOPLIST_FILE: BuddyInfo.plist
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Buddy Notes
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UIUserInterfaceStyle: Dark
+        SWIFT_VERSION: "5.0"
+        SPEECH_DATA: "$(SRCROOT)/Inputs"
+        NATIVE_INCLUDE: "$(SRCROOT)/Native"
+        SWIFT_INCLUDE_PATHS: '$(inherited) "$(NATIVE_INCLUDE)"'
+        HEADER_SEARCH_PATHS: '$(inherited) "$(SPEECH_DATA)/whisper.cpp-1.9.5/include" "$(SPEECH_DATA)/whisper.cpp-1.9.5/ggml/include"'
+        FRAMEWORK_SEARCH_PATHS: '$(inherited) "$(SPEECH_DATA)/sherpa-onnx.xcframework/ios-arm64" "$(SPEECH_DATA)/onnxruntime.xcframework/ios-arm64"'
+        LIBRARY_SEARCH_PATHS: '$(inherited) "$(SPEECH_DATA)/build-ios/src" "$(SPEECH_DATA)/build-ios/ggml/src" "$(SPEECH_DATA)/build-ios/ggml/src/ggml-metal" "$(SPEECH_DATA)/build-ios/ggml/src/ggml-blas"'
+        OTHER_LDFLAGS: "$(inherited) -lwhisper -lggml -lggml-cpu -lggml-metal -lggml-blas -lggml-base -lc++ -framework Accelerate -framework Metal -framework MetalKit -framework SherpaOnnxC -framework onnxruntime -framework CoreML -framework CoreFoundation -lz"
+        TARGETED_DEVICE_FAMILY: "1"
+        CODE_SIGN_STYLE: Automatic
+        CURRENT_PROJECT_VERSION: 27
+        MARKETING_VERSION: "1.0"

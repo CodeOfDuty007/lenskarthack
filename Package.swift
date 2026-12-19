@@ -33,6 +33,7 @@ let package = Package(
         .target(name: "SpeechEnginesIOS", dependencies: ["MeetingContract", "SpeechPipeline",
                                                         "SpeechText", "SpeakerAttribution"]),
         .testTarget(name: "SpeechPipelineTests", dependencies: ["MeetingContract", "SpeechPipeline"]),
+        .testTarget(name: "SpeechEnginesIOSTests", dependencies: ["SpeechEnginesIOS"]),
         .target(name: "MeetingTestSupport", dependencies: ["MeetingContract"],
                 path: "Tests/MeetingTestSupport"),
         .testTarget(name: "MeetingContractTests", dependencies: ["MeetingContract"]),

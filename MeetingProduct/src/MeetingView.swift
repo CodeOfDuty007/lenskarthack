@@ -93,6 +93,51 @@ enum MeetingPresentation {
         }
     }
 
+    /// Preserve source indices when completing a task changes its position.
+    static func followUpOrder(_ tasks: [(index: Int, done: Bool, deadline: Date?)]) -> [Int] {
+        tasks.sorted { a, b in
+            if a.done != b.done { return !a.done }
+            if let x = a.deadline, let y = b.deadline, x != y { return x < y }
+            if (a.deadline == nil) != (b.deadline == nil) { return a.deadline != nil }
+            return a.index < b.index
+        }.map(\.index)
+    }
+
+    /// If the model returned only a topic, put the outcome first. Its own
+    /// transcript links replace the topic links. Never promote a proposal or
+    /// a quotation with contested wording, overlap or disputed timing.
+    static func outcomeIndex(_ summary: MeetingSummary, in lines: [ReviewLine],
+                             speakerIDs: [String], partial: Bool) -> Int? {
+        guard summary.isTopicLead, !partial else { return nil }
+        let disputed = Set(summary.items.filter { $0.review || $0.dateNeedsReview == true }.flatMap(\.evidence))
+        var best: (index:Int, weight:Int)?
+        for index in summary.items.indices {
+            let entry = summary.items[index]
+            guard entry.category.lowercased() == "decision",
+                  (3...36).contains(entry.text.split(whereSeparator:\.isWhitespace).count),
+                  entry.text.count <= 210, !entry.text.contains("?"),
+                  disputed.isDisjoint(with:entry.evidence),
+                  group(entry,in:lines,speakerIDs:speakerIDs,partial:partial) == .decisions,
+                  !entry.evidence.contains(where: { lines[$0-1].overlap }) else { continue }
+            let weight = entry.text.range(of:#"(?i)\b(?:confirmed|agreed|decided|final|approved|scheduled|booked|तय|पक्का|मंज़?ूर|फाइनल)\b"#,
+                                          options:.regularExpression) == nil ? 0 : 1
+            if best == nil || weight > best!.weight { best = (index,weight) }
+        }
+        return best?.index
+    }
+
+    /// A repeated topic takes most of the visible space on a small tile.
+    /// Keep qualifiers, partial phrases and different topics exactly as spoken.
+    static func cardPreview(_ text:String, title:String) -> String {
+        guard !title.isEmpty, let comma = text.firstIndex(of:",") else { return text }
+        let intro = text[..<comma].lowercased()
+        let topic = title.lowercased()
+        guard ["for ","for the ","regarding ","regarding the ","about ","about the "].contains(where: { $0 + topic == intro }) else { return text }
+        let rest = text[text.index(after:comma)...].trimmingCharacters(in:.whitespacesAndNewlines)
+        guard let first = rest.first, first.isLetter, rest.split(whereSeparator:\.isWhitespace).count >= 3 else { return text }
+        return first.uppercased() + rest.dropFirst()
+    }
+
     static func speaker(_ id: String, among orderedIDs: [String], aliases: [String: String]) -> String {
         guard id != "?", !id.isEmpty, let index = orderedIDs.firstIndex(of: id) else { return "Unidentified" }
         if let alias = aliases[id]?.trimmingCharacters(in: .whitespacesAndNewlines), !alias.isEmpty {
@@ -102,9 +147,20 @@ enum MeetingPresentation {
     }
 
     static func taskLike(_ entry: SummaryEntry) -> Bool {
-        ["task", "action", "open"].contains(entry.category.lowercased()) ||
-            (entry.category.lowercased() == "review" &&
-             (entry.dateNeedsReview == true || entry.owner != nil || entry.namedOwner != nil))
+        entry.isActionCandidate
+    }
+
+    /// A long conversation can contain many speculative offers. Keep every
+    /// assignment, conflicting date and multi-turn correction visible. Only
+    /// plain, unassigned excerpts can sit behind the disclosure.
+    static func secondaryReviews(_ indices: [Int], in items: [SummaryEntry]) -> Set<Int> {
+        let excerpts = indices.filter { i in
+            guard items.indices.contains(i) else { return false }
+            let item = items[i]
+            return item.category == "review" && item.review && item.due == nil &&
+                item.evidence.count == 1 && !taskLike(item)
+        }
+        return excerpts.count > 3 ? Set(excerpts.dropFirst(2)) : []
     }
 
     static func taskInfo(_ entry: SummaryEntry, owner: String?) -> String {
@@ -129,7 +185,9 @@ enum MeetingPresentation {
         guard ["task", "action"].contains(entry.category.lowercased()),
               !entry.review, entry.dateNeedsReview != true, !original.contains("?"),
               entry.owner != nil || entry.namedOwner != nil else { return original }
-        let wrapper = #"(?i)^(?:(?:yes|yeah|okay|ok|sure)[\s,.!]+)?i(?:['’]ll|\s+(?:will|shall))\s+"#
+        // Keep the recorded wording and evidence intact. Collapse hesitation
+        // only in the display title of an already confirmed commitment.
+        let wrapper = #"(?i)^(?:(?:yes|yeah|okay|ok|sure|perfect|great|actually|agreed|and|so|then|uh|um|well)[\s,.!]+){0,4}(?:i(?:['’]ll|\s+(?:will|shall))[\s,]+(?:u[hm][\s,]+)?){1,3}(?:also\s+)?"#
         var text = original.replacingOccurrences(of: wrapper, with: "", options: .regularExpression)
         if let named = entry.namedOwner?.trimmingCharacters(in: .whitespacesAndNewlines), !named.isEmpty {
             let name = NSRegularExpression.escapedPattern(for: named)
@@ -139,7 +197,9 @@ enum MeetingPresentation {
                                         options: .regularExpression) == nil else { return original }
         if let due = entry.due?.trimmingCharacters(in: .whitespacesAndNewlines), !due.isEmpty {
             let exact = NSRegularExpression.escapedPattern(for: due)
-            let tail = #"(?i)\s+(?:by|on|at)\s+"# + exact + #"[.!।]?$"#
+            let prefix = ["tomorrow","today","tonight","kal","aaj"].contains(due.lowercased()) ?
+                #"(?i)\s+(?:(?:by|on|at)\s+)?"# : #"(?i)\s+(?:by|on|at)\s+"#
+            let tail = prefix + exact + #"(?:\s+then)?[.!।]?$"#
             let shorter = text.replacingOccurrences(of: tail, with: "", options: .regularExpression)
             if !shorter.isEmpty { text = shorter }
         }
@@ -155,6 +215,47 @@ enum MeetingPresentation {
             rows.formUnion(sources(item.evidence, in: lines).map { $0 - 1 })
         }
         return rows
+    }
+
+    /// Display-only pauses. The recognizer still owns the exact text. No
+    /// paragraph break implies a change of speaker. Reuse settled paragraphs
+    /// unless a replacement actually revises their bytes.
+    struct LiveParagraphs {
+        private(set) var settled: [String] = []
+        private(set) var current = ""
+        private var prefix = ""
+
+        mutating func update(_ text: String) {
+            if !text.utf8.starts(with: prefix.utf8) {
+                settled.removeAll(keepingCapacity:true)
+                prefix = ""
+            }
+            let offset = text.utf8.index(text.utf8.startIndex, offsetBy:prefix.utf8.count)
+            guard let begin = offset.samePosition(in:text) else {
+                // A combining mark extended the previous grapheme.
+                self = Self()
+                update(text)
+                return
+            }
+            let words = text[begin...].split(whereSeparator: { $0.isWhitespace })
+            var start = begin
+            var count = 0
+            var next = false
+            for word in words {
+                if next {
+                    let section = text[start..<word.startIndex]
+                    settled.append(section.trimmingCharacters(in:.whitespacesAndNewlines))
+                    prefix.append(contentsOf:section)
+                    start = word.startIndex
+                    count = 0
+                }
+                count += 1
+                let strongEnd = word.hasSuffix("?") || word.hasSuffix("!") || word.hasSuffix("।")
+                let sentence = strongEnd || word.hasSuffix(".") || word.hasSuffix("。”")
+                next = (strongEnd && count >= 4) || (sentence && count >= 10) || count >= 30
+            }
+            current = text[start...].trimmingCharacters(in:.whitespacesAndNewlines)
+        }
     }
 
     struct Caption: Equatable {
@@ -208,17 +309,79 @@ enum MeetingPresentation {
 }
 
 #if os(iOS)
+import UIKit
+
+struct MeetingLibraryProgress: View {
+    let older: Bool
+    var body: some View {
+        HStack(spacing:8) {
+            ProgressView().controlSize(.small).accessibilityHidden(true)
+            Text(older ? "Loading older meetings…" : "Updating meetings…")
+                .font(.footnote).foregroundStyle(Color(white:0.69))
+                .fixedSize(horizontal:false,vertical:true)
+        }
+        .frame(maxWidth:.infinity,alignment:.leading)
+        .padding(.horizontal,22)
+    }
+}
+
+struct RecordingClock: View {
+    let model: MeetingProduct
+    @State private var anchor = Date()
+    var body: some View {
+        TimelineView(.periodic(from: anchor, by: 1)) { _ in
+            let label = MeetingPresentation.clock(model.recordingClock)
+            Text(label)
+                .monospacedDigit()
+                .accessibilityLabel("Elapsed time")
+                .accessibilityValue(label)
+        }
+    }
+}
 
 /// A single root. The host retains capture and the product retains the saved source of truth.
 struct MeetingScreen: View {
     @ObservedObject var model: MeetingProduct
+    var minimize: (() -> Void)? = nil
+    var restore: (() -> Void)? = nil
+    var finishing = false
+    var finished = false
+    var inputPaused = false
+    @ObservedObject private var taskState = BetaTaskState.shared
+    @State private var settingsShown = false
+    @State private var showPeople = false
+    @State private var showProcessing = false
+    @Environment(\.locale) private var locale
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("meetings.showGrid") private var grid = true
     @State private var browser = Browser.history
     @State private var searchOrigin = Browser.history
+    // Keep the user's filters while the library gives way to a detail screen.
+    @State private var inboxFilter = BetaTaskState.Filter.all
+    @State private var inboxQuery = ""
+    @State private var searchAnchor: String?
+    @State private var searchEpoch = 0
     @State private var query = ""
     @State private var filter = MeetingSearchKind.all
+    private struct SearchRequest: Hashable {
+        let query: String
+        let filter: MeetingSearchKind
+        let revision: Int
+        let generation: UUID
+        let epoch: Int
+        let loading: Bool
+        func canKeep(_ previous: Self) -> Bool {
+            query == previous.query && filter == previous.filter && generation == previous.generation && epoch == previous.epoch
+        }
+    }
+    @State private var libraryResults: (request: SearchRequest, hits: [MeetingSearchHit])?
+    private struct HomeRevision: Equatable {
+        let model: ObjectIdentifier
+        let library: Int
+        let tasks: Int
+    }
+    @State private var homeSelection: (revision:HomeRevision, indices:[Int])?
     @FocusState private var searching: Bool
     @State private var page = Page.transcript
     @State private var reviewOnly = false
@@ -228,8 +391,10 @@ struct MeetingScreen: View {
     @State private var transcriptShown = false
     @State private var followsInitialResults = false
     @State private var returnToNote: Int?
+    @State private var allExcerpts = false
     @State private var pendingDeletion: MeetingListItem?
     @State private var watchingDraft = true
+    @State private var paragraphs = MeetingPresentation.LiveParagraphs()
     @State private var comparingReadings = false
     @State private var seenActionItems = Set<Int>()
     @State private var reportedActions = false
@@ -273,13 +438,24 @@ struct MeetingScreen: View {
     var body: some View {
         VStack(spacing: 0) {
             if hasError {
-                ViewThatFits(in: .vertical) {
-                    message(model.alertText)
-                    ScrollView { message(model.alertText) }
-                }
+                HStack(spacing: 10) {
+                    ViewThatFits(in: .vertical) {
+                        message(model.alertText)
+                        ScrollView { message(model.alertText) }
+                    }
                     .frame(maxHeight: roomy ? 135 : 100)
                     .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 19).padding(.vertical, 6)
+                    if model.hasPendingSave {
+                        Button("Retry") { model.retryPendingSave() }
+                            .accessibilityLabel("Retry saving this meeting")
+                            .frame(minWidth: 44, minHeight: 44)
+                    } else if model.incompleteHistory && !model.loadingHistory {
+                        Button("Retry") { model.retryHistoryIfNeeded() }
+                            .accessibilityLabel("Reload meeting history")
+                            .frame(minWidth: 44, minHeight: 44)
+                    }
+                }
+                .padding(.horizontal, 19).padding(.vertical, 6)
             }
             switch model.phase {
             case .idle: library
@@ -295,6 +471,9 @@ struct MeetingScreen: View {
         .preferredColorScheme(.dark)
         .tint(pearl)
         .disabled(model.deletingID != nil)
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+            model.retryHistoryIfNeeded()
+        }
         .overlay {
             if model.deletingID != nil {
                 HStack(spacing: 9) {
@@ -303,6 +482,26 @@ struct MeetingScreen: View {
                 }
                 .padding().background(.regularMaterial, in: Capsule())
             }
+        }
+        .sheet(isPresented: $settingsShown) {
+            BetaSettingsView(model: model).preferredColorScheme(.dark)
+        }
+        .sheet(isPresented: $showPeople) {
+            VoicePeopleSheet(model: model).preferredColorScheme(.dark).tint(pearl)
+        }
+        .sheet(isPresented: $showProcessing) {
+            NavigationStack {
+                ScrollView { processingDetails.padding(22) }
+                    .navigationTitle("Processing details")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Done") { showProcessing = false }
+                        }
+                    }
+            }
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $comparingReadings) {
             compareReadings
@@ -317,16 +516,20 @@ struct MeetingScreen: View {
             SpeakerPicker(model: model, selection: selection).tint(pearl)
         }
         .sheet(item: $editing) { request in
-            MeetingEditor(request: request) { value in
-                guard model.phase == .done, model.meetingID == request.meeting else { return }
+            MeetingEditor(request: request, model: model) { value in
+                guard model.phase == .done, model.meetingID == request.meeting else { return false }
                 switch request.target {
+                case .title:
+                    model.setMeetingTitle(value,meeting:request.meeting)
                 case .name(let label):
                     model.rename(label, to: value)
+                    return model.aliases[label] == value && model.alertText.isEmpty
                 case .phrase(let id):
-                    guard let index = model.lines.firstIndex(where: { $0.id == id }) else { return }
+                    guard let index = model.lines.firstIndex(where: { $0.id == id }) else { return false }
                     returnToNote = nil
                     model.editText(index, to: value)
                 }
+                return true
             }
             .tint(pearl)
             .presentationDetents([.medium, .large])
@@ -334,10 +537,11 @@ struct MeetingScreen: View {
         .onChange(of: model.phase, initial: true) { _, phase in
             pendingDeletion = nil
             searching = false
+            allExcerpts = false
             if phase == .done {
                 let focus = Display.citedTurnIDs(model.focusedRows, in: model.lines)
                 evidenceIDs = focus
-                page = focus.isEmpty && model.reviewing && model.notesPanel != nil && !model.isPartial
+                page = focus.isEmpty && (!model.notesBusy || model.notesPanel != nil) && !model.isPartial
                     ? .summary : .transcript
                 followsInitialResults = !model.reviewing && !model.isPartial
             } else {
@@ -409,7 +613,12 @@ struct MeetingScreen: View {
             switch browser {
             case .history: history
             case .search: search
-            case .inbox: inbox
+            case .inbox:
+                BetaInboxView(model:model,filter:$inboxFilter,query:$inboxQuery) {
+                    browser = .history
+                    inboxFilter = .all
+                    inboxQuery = ""
+                }
             }
         }
         .frame(maxWidth: 720, maxHeight: .infinity)
@@ -431,19 +640,44 @@ struct MeetingScreen: View {
                         withAnimation(reduceMotion ? nil : .snappy(duration: 0.3)) { grid.toggle() }
                     }
                 }
+                if restore == nil && model.phase == .idle {
+                    CaptureImportButton()
+                }
+                circle("gearshape", "Settings") {
+                    settingsShown = true
+                }.accessibilityIdentifier("meetings.settings")
             }
             .padding(.horizontal, 20)
             .padding(.top, 14)
             .padding(.bottom, 18)
-            if model.history.isEmpty {
-                empty("No meetings yet", "Ask everyone before you record. Your meetings and notes stay on this iPhone.")
+            if model.history.isEmpty && model.loadingHistory {
+                ProgressView("Opening meetings…")
+                    .font(.subheadline).foregroundStyle(muted)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if model.history.isEmpty && model.incompleteHistory {
+                empty("Meetings unavailable", "The saved meetings couldn’t be read.")
+            } else if model.history.isEmpty, restore != nil {
+                empty(finishing ? (finished ? "Meeting ready" : "Preparing your first meeting") : "Recording in progress",
+                      finishing ? (finished ? "Open the meeting to see your notes." : "Your transcript and action items will appear here.") :
+                          "Open the live transcript to follow along.")
+            } else if model.history.isEmpty {
+                empty("No meetings yet", "Record a conversation or import audio from Files. Ask everyone before you record.")
             } else {
+                if model.loadingHistory {
+                    MeetingLibraryProgress(older:model.loadingOlderMeetings).padding(.bottom,12)
+                }
                 ScrollView {
                     upNext
                     if grid && !roomy && model.history.count > 1 {
-                        HistoryColumns {
-                            ForEach(model.history) { item in
-                                historyButton(item, card: true)
+                        // Bound text measurement to visible groups. Preserve
+                        // chronological VoiceOver order and the two-column layout.
+                        LazyVStack(spacing: 12) {
+                            ForEach(0..<((model.history.count + 11) / 12), id: \.self) { batch in
+                                HistoryColumns {
+                                    ForEach(model.history.dropFirst(batch * 12).prefix(12)) { item in
+                                        historyButton(item, card: true)
+                                    }
+                                }
                             }
                         }
                         .padding(.horizontal, 16)
@@ -458,18 +692,42 @@ struct MeetingScreen: View {
                     }
                 }
                 .scrollIndicators(.hidden)
+                .onChange(of:homeRevision,initial:true) { _,_ in selectUpcoming() }
+                .onReceive(NotificationCenter.default.publisher(for:UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+                    selectUpcoming()
+                }
             }
         }
     }
 
+    private var homeRevision: HomeRevision {
+        HomeRevision(model:ObjectIdentifier(model),library:model.libraryChange,tasks:taskState.version)
+    }
+
+    // A long run of completed tasks can require checking every ledger key.
+    // Repeat that scan only on a library/status change or after an unlock.
+    private func selectUpcoming() {
+        var selected = [Int]()
+        for index in model.homeActions.indices where !taskState.isCompleted(model.homeActions[index]) {
+            selected.append(index)
+            if selected.count == 2 { break }
+        }
+        homeSelection = (homeRevision,selected)
+    }
+
     @ViewBuilder
     private var upNext: some View {
-        let next = Array(model.homeActions.prefix(roomy ? 1 : 2))
-        if !next.isEmpty {
+        let current = homeSelection?.revision == homeRevision
+        let indices = current ? (homeSelection?.indices ?? []) : []
+        let next = indices.prefix(roomy ? 1 : 2).compactMap {
+            model.homeActions.indices.contains($0) ? model.homeActions[$0] : nil
+        }
+        let pending = Array(model.suggestedGroups.lazy.flatMap(\.actions).prefix(max(0,(roomy ? 1 : 2) - next.count)))
+        if current && (!next.isEmpty || !pending.isEmpty) {
             VStack(alignment: .leading, spacing: 0) {
                 Button { browser = .inbox } label: {
                     HStack {
-                        Text("Up next").font(.title3.weight(.semibold)).tracking(-0.4)
+                        Text(next.isEmpty ? "Needs review" : "Up next").font(.title3.weight(.semibold)).tracking(-0.4)
                         Spacer()
                         Text("All actions").font(.subheadline.weight(.medium)).foregroundStyle(muted)
                     }
@@ -482,10 +740,14 @@ struct MeetingScreen: View {
                     if let task = hit.entry {
                         if next.first?.id != hit.id { Divider() }
                         taskRow(task, responsible: hit.ownerName, eligible: true,
-                                link: sourceCount(hit.turnIDs.count), compact: true) {
+                                link: sourceCount(hit.turnIDs.count), compact: true, meeting: hit.meeting) {
                             model.open(hit)
                         }
                     }
+                }
+                ForEach(pending) { hit in
+                    if !next.isEmpty || pending.first?.id != hit.id { Divider() }
+                    SuggestedActionRow(model:model,hit:hit,compact:true) { model.open(hit) }
                 }
             }
             .padding(.horizontal, 22)
@@ -495,7 +757,7 @@ struct MeetingScreen: View {
 
     private func title(_ item: MeetingListItem) -> String {
         let value = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        return value.isEmpty ? "Meeting" : value
+        return value.isEmpty ? item.date.formatted(date:.abbreviated,time:.shortened) : value
     }
 
     private func date(_ item: MeetingListItem) -> String {
@@ -515,20 +777,32 @@ struct MeetingScreen: View {
     private func historyButton(_ item: MeetingListItem, card: Bool) -> some View {
         Button { model.open(item.id) } label: {
             VStack(alignment: .leading, spacing: card ? 10 : 6) {
-                Text(card ? shortDate(item.date) : date(item))
-                    .font(.caption.weight(.medium)).monospacedDigit()
-                    .foregroundStyle(muted)
+                HStack(spacing: 6) {
+                    Text(card ? shortDate(item.date) : date(item))
+                        .font(.caption.weight(.medium)).monospacedDigit()
+                        .foregroundStyle(muted)
+                    if model.openingID == item.id {
+                        ProgressView().controlSize(.mini).accessibilityLabel("Opening meeting")
+                    }
+                }
                 Text(title(item))
                     .font(.system(.headline, weight: .semibold)).tracking(-0.25)
                     .lineLimit(roomy ? nil : (card ? 3 : 2))
                     .fixedSize(horizontal: false, vertical: true)
-                if !item.preview.isEmpty && item.preview != title(item) {
-                    Text(item.preview)
+                let (tasks, pending) = model.actionCounts(for: item.id)
+                if !item.preview.isEmpty && item.preview != title(item) && !(pending > 0 && item.preview == "Needs review") {
+                    Text(verbatim: Display.cardPreview(item.preview,title:item.title))
                         .font(.subheadline)
                         .lineSpacing(2)
                         .foregroundStyle(Color(white: 0.79))
                         .lineLimit(roomy ? nil : (card ? 4 : 2))
                         .fixedSize(horizontal: false, vertical: true)
+                }
+                if tasks + pending > 0 {
+                    let caption = tasks == 1 ? "1 task" : "\(tasks) tasks"
+                    let reviews = "\(pending) to review"
+                    Label(pending == 0 ? caption : tasks == 0 ? reviews : caption + " · " + reviews, systemImage:"checklist")
+                        .font(.caption.weight(.medium)).foregroundStyle(muted)
                 }
                 if item.isPartial {
                     Text("Partial meeting").font(.caption.weight(.semibold)).foregroundStyle(warning)
@@ -564,7 +838,7 @@ struct MeetingScreen: View {
                 .pickerStyle(.segmented)
                 .frame(maxWidth: 260)
             }
-            if !model.canRecord || !model.readiness.isEmpty {
+            if restore == nil && (!model.canRecord || !model.readiness.isEmpty) {
                 Text(model.readiness.isEmpty ? "Recording unavailable" : model.readiness)
                     .font(.footnote)
                     .foregroundStyle(model.canRecord ? muted : warning)
@@ -573,21 +847,29 @@ struct MeetingScreen: View {
             }
             GlassEffectContainer(spacing: 10) {
                 HStack(spacing: 12) {
-                    circle("magnifyingglass", "Search meetings", size: 55) {
-                        searchOrigin = browser
-                        browser = .search
+                    if browser != .inbox {
+                        circle("magnifyingglass", "Search meetings", size: 55) {
+                            searchOrigin = browser
+                            browser = .search
+                        }
                     }
-                    primary("Record", symbol: "mic.fill", enabled: model.canRecord) {
-                        guard model.phase == .idle, model.canRecord else { return }
-                        browser = .history
-                        model.start()
+                    if finishing, let restore {
+                        primary(finished ? "Open meeting" : "Processing", symbol:finished ? "doc.text" : "waveform",enabled:finished, action:restore)
+                    } else if let restore {
+                        primary("Live transcript", symbol:"waveform", action: restore)
+                    } else {
+                        primary("Record", symbol: "mic.fill", enabled: model.canRecord) {
+                            guard model.phase == .idle, model.canRecord else { return }
+                            browser = .history
+                            model.start()
+                        }
+                        .accessibilityHint("Start recording with everyone’s permission.")
                     }
-                    .accessibilityHint("Start recording with everyone’s permission.")
-                    circle(browser == .inbox ? "rectangle.stack" : "checklist",
-                           browser == .inbox ? "Show meetings" : "Open action inbox", size: 55) {
-                        browser = browser == .inbox ? .history : .inbox
+                    if browser != .inbox {
+                        circle("checklist", "Open action inbox", size: 55) { browser = .inbox }
                     }
                 }
+                .frame(maxWidth: browser == .inbox ? 228 : .infinity)
             }
         }
         .padding(.horizontal, 20).padding(.top, 9).padding(.bottom, 8)
@@ -662,7 +944,12 @@ struct MeetingScreen: View {
     }
 
     private var search: some View {
-        let hits = model.search(query, filter: filter)
+        let request = SearchRequest(query:query.trimmingCharacters(in:.whitespacesAndNewlines), filter:filter,
+                                    revision:model.libraryChange, generation:model.searchGeneration,epoch:searchEpoch,
+                                    loading:model.loadingHistory && model.history.isEmpty)
+        let hits = libraryResults.flatMap {
+            request.canKeep($0.request) && (!$0.hits.isEmpty || $0.request.revision == request.revision) ? $0.hits : nil
+        }
         return VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 12) {
                 HStack(spacing: 10) {
@@ -686,6 +973,7 @@ struct MeetingScreen: View {
                 circle("xmark", "Close search") {
                     searching = false
                     browser = searchOrigin
+                    searchAnchor = nil
                     query = ""
                     filter = .all
                 }
@@ -713,24 +1001,61 @@ struct MeetingScreen: View {
                 .padding(.horizontal, 18)
             }
             .scrollIndicators(.hidden)
-            if hits.isEmpty {
-                empty(query.isEmpty ? "Nothing here yet" : "No matches",
-                      query.isEmpty ? "Record a meeting to search it here." : "Try a different word or filter.")
-            } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(hits) { hit in
-                            searchRow(hit)
-                            if hit.kind != .actions { Divider() }
+            if model.loadingHistory && hits?.isEmpty != false {
+                ProgressView(request.loading ? "Opening meetings…" : "Searching more meetings…")
+                    .font(.subheadline).foregroundStyle(muted)
+                    .frame(maxWidth:.infinity,maxHeight:.infinity)
+            } else if let hits, hits.isEmpty && model.incompleteHistory {
+                empty("No matches in available meetings", "Some saved meetings couldn’t be searched.")
+            } else if let hits, hits.isEmpty {
+                empty(model.history.isEmpty ? "Nothing here yet" : "No matches",
+                      model.history.isEmpty ? "Record a meeting to search it here." : "Try a different word or filter.")
+            } else if let hits {
+                if model.loadingHistory { MeetingLibraryProgress(older:model.loadingOlderMeetings) }
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            ForEach(hits) { hit in
+                                searchRow(hit).id(hit.id)
+                                if hit.kind != .actions { Divider() }
+                            }
+                        }
+                        .padding(.horizontal, 22)
+                    }
+                    .id(request.filter.rawValue + "/" + request.query)
+                    .scrollDismissesKeyboard(.interactively)
+                    .onAppear {
+                        if let id = searchAnchor {
+                            searchAnchor = nil
+                            if hits.contains(where:{ $0.id == id }) { proxy.scrollTo(id,anchor:.center) }
                         }
                     }
-                    .padding(.horizontal, 22)
                 }
-                .id(filter.rawValue + query)
-                .scrollDismissesKeyboard(.interactively)
+            } else {
+                Spacer(minLength: 0)
             }
         }
-        .onAppear { searching = true }
+        .task(id:request) {
+            let now = Date()
+            guard !request.loading,
+                  let found = await model.searchLibrary(request.query, filter:request.filter,
+                                                        revision:request.revision,referenceDate:now),
+                  !Task.isCancelled else { return }
+            libraryResults = (request,found)
+            guard let date = MeetingDateQuery(request.query),
+                  let midnight = date.nextRefresh(reference:now,timeZones:Set(model.history.map(\.timeZone))) else { return }
+            do { try await Task.sleep(for:.seconds(max(0,midnight.timeIntervalSinceNow))) }
+            catch { return }
+            if !Task.isCancelled { searchEpoch &+= 1 }
+        }
+        .onReceive(NotificationCenter.default.publisher(for:UIApplication.significantTimeChangeNotification)) { _ in
+            searchEpoch &+= 1
+        }
+        .onReceive(NotificationCenter.default.publisher(for:UIApplication.willEnterForegroundNotification)) { _ in
+            if MeetingDateQuery(request.query) != nil { searchEpoch &+= 1 }
+        }
+        .onAppear { searching = query.isEmpty && searchAnchor == nil }
+        .onDisappear { libraryResults = nil }
     }
 
     @ViewBuilder
@@ -743,14 +1068,16 @@ struct MeetingScreen: View {
                 .foregroundStyle(muted)
             if hit.kind == .actions, let task = hit.entry {
                 taskRow(task, responsible: hit.ownerName, eligible: true,
-                        link: sourceCount(hit.turnIDs.count), compact: true) {
+                        link: sourceCount(hit.turnIDs.count), compact: true, meeting: hit.meeting) {
                     searching = false
+                    searchAnchor = hit.id
                     model.open(hit)
                 }
                 Text(title(hit.meeting)).font(.caption).foregroundStyle(muted).lineLimit(1)
             } else {
                 Button {
                     searching = false
+                    searchAnchor = hit.id
                     model.open(hit)
                 } label: {
                     VStack(alignment: .leading, spacing: 6) {
@@ -776,89 +1103,46 @@ struct MeetingScreen: View {
         .padding(.vertical, card ? 6 : 0)
     }
 
-    private var inbox: some View {
-        let groups = model.actionGroups
-        return VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 14) {
-                circle("chevron.left", "Back to meetings") { browser = .history }
-                Text("Actions")
-                    .font(.title.bold())
-                    .tracking(-0.6)
-                    .accessibilityAddTraits(.isHeader)
-            }
-            .padding(.horizontal, 18).padding(.top, 14)
-            if groups.isEmpty {
-                empty("No assigned tasks", "Confirmed tasks from your meetings will appear here, grouped by meeting.")
-            } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 28) {
-                        ForEach(groups) { group in
-                            VStack(alignment: .leading, spacing: 0) {
-                                Button { model.open(group.meeting.id) } label: {
-                                    HStack(alignment: .firstTextBaseline, spacing: 9) {
-                                        Text(title(group.meeting))
-                                            .font(.subheadline.weight(.medium)).lineLimit(roomy ? nil : 1)
-                                        Spacer(minLength: 0)
-                                        Text(shortDate(group.meeting.date))
-                                            .font(.caption.weight(.medium)).layoutPriority(1)
-                                        Image(systemName: "arrow.up.right")
-                                            .font(.caption2.weight(.medium)).accessibilityHidden(true)
-                                    }
-                                    .foregroundStyle(muted)
-                                    .multilineTextAlignment(.leading)
-                                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityAddTraits(.isHeader)
-                                ForEach(group.actions) { action in
-                                    if let task = action.entry {
-                                        Divider()
-                                        taskRow(task, responsible: action.ownerName, eligible: true,
-                                                link: sourceCount(action.turnIDs.count)) {
-                                            model.open(action)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 22).padding(.vertical, 10)
-                }
-            }
-        }
-    }
-
     // MARK: Capture
 
     private var live: some View {
         VStack(spacing: 0) {
             HStack(alignment: .center, spacing: 10) {
+                if let minimize {
+                    circle("chevron.down", "Minimize recording", action: minimize)
+                        .accessibilityHint("Continue recording while browsing meetings. Live captions pause until you return.")
+                        .accessibilityIdentifier("recording.collapse")
+                }
                 Text("Live transcript").font(.headline).accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 4)
-                InkLevel(level: model.meter, still: reduceMotion)
-                Text(Display.clock(model.seconds))
-                    .font(.body.weight(.medium)).monospacedDigit()
+                if !inputPaused {
+                    InkLevel(level: model.meter, still: reduceMotion || RecordingGlow.savingEnergy)
+                }
+                RecordingClock(model: model)
+                    .font(.body.weight(.medium))
                     .foregroundStyle(muted)
-                    .accessibilityLabel("Elapsed time")
-                    .accessibilityValue(Display.clock(model.seconds))
             }
             .padding(.horizontal, 24)
             .padding(.top, 18).padding(.bottom, 22)
             ScrollViewReader { proxy in
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 9) {
-                        StreamingWords(words: model.draft, still: reduceMotion)
-                            .font(.system(.title2, design: .default, weight: .regular))
-                            .lineSpacing(8)
-                            .tracking(-0.22)
+                    LazyVStack(alignment: .leading, spacing: 17) {
+                        ForEach(paragraphs.settled.indices, id: \.self) { index in
+                            Text(verbatim: paragraphs.settled[index])
+                                .foregroundStyle(Color(white: 0.76))
+                                .fixedSize(horizontal:false, vertical:true)
+                        }
+                        StreamingWords(words: paragraphs.current, still: reduceMotion)
                             .foregroundStyle(model.draft.isEmpty ? muted : pearl)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .fixedSize(horizontal: false, vertical: true)
                             .accessibilityLabel("Provisional transcript")
-                            .accessibilityValue(model.draft.isEmpty ? "Listening" : model.draft)
+                            .accessibilityValue(paragraphs.current.isEmpty ? "Listening" : paragraphs.current)
                         Color.clear.frame(height: 1).id("draft-end").accessibilityHidden(true)
                     }
+                    .font(.system(.title3, design: .default, weight: .regular))
+                    .lineSpacing(5)
+                    .tracking(-0.15)
                     .padding(.horizontal, 24)
                     .padding(.vertical, 6)
                 }
@@ -877,6 +1161,7 @@ struct MeetingScreen: View {
                     }
                 }
                 .onChange(of: model.draft, initial: true) { _, words in
+                    paragraphs.update(words)
                     if !words.isEmpty { model.viewUpdated("draft") }
                 }
                 .overlay(alignment: .bottom) {
@@ -896,6 +1181,11 @@ struct MeetingScreen: View {
                 }
             }
             VStack(spacing: 14) {
+                if model.hadHiddenCaptions && !inputPaused {
+                    Text("The full recording is transcribed after you stop.")
+                        .font(.footnote).foregroundStyle(muted)
+                        .multilineTextAlignment(.center).padding(.horizontal, 22)
+                }
                 if model.usesLegacyCount && model.seconds >= 330 {
                     Text("Recording stops at 06:00").font(.footnote.weight(.medium)).foregroundStyle(warning)
                 }
@@ -913,6 +1203,15 @@ struct MeetingScreen: View {
             ProgressView().controlSize(.regular)
             Text(model.subtitle).font(.title3.weight(.medium)).multilineTextAlignment(.center)
             if model.phase == .processing { waitIndicator }
+            if model.phase == .asking, let id = model.meetingID {
+                Button("Cancel") {
+                    // A delayed tap must never discard a take that already began.
+                    guard model.phase == .asking else { return }
+                    model.cancelled(id)
+                }
+                .frame(minWidth: 72, minHeight: 44)
+                .accessibilityLabel("Cancel microphone startup")
+            }
         }
         .padding(.horizontal, 24)
     }
@@ -976,10 +1275,10 @@ struct MeetingScreen: View {
             circle("chevron.left", "Back") { model.ready() }
             VStack(alignment: .leading, spacing: 2) {
                 if let item = currentMeeting {
-                    Text(item.date.formatted(date: .abbreviated, time: .shortened))
+                    Text(page == .summary ? date(item) : title(item)).lineLimit(1)
                         .font(.subheadline.weight(.semibold))
                 } else {
-                    Text("Meeting").font(.headline)
+                    Text(model.hasPendingSave ? "Unsaved meeting" : "Recording").font(.headline)
                 }
                 let voices = model.voices == 1 ? "1 speaker" : "\(model.voices) speakers"
                 Text(model.voices == 0 ? Display.clock(model.seconds) : "\(Display.clock(model.seconds))  ·  \(voices)")
@@ -996,18 +1295,23 @@ struct MeetingScreen: View {
                 }
             }
             Menu {
+                if let item = currentMeeting {
+                    Button("Rename meeting",systemImage:"pencil") {
+                        editing = EditRequest(meeting:item.id,target:.title(custom:model.record?.customTitle != nil),
+                                              initial:title(item))
+                    }
+                }
                 if !model.isPartial {
                     Button("Refresh notes", systemImage: "arrow.clockwise") { regenerate() }
                         .disabled(model.notesBusy)
                 }
+                if hasProcessingDetails {
+                    Button("Processing details", systemImage: "info.circle") { showProcessing = true }
+                }
                 let present = Set(model.lines.map(\.person))
                 let assigned = labels.filter { present.contains($0) }
                 if !assigned.isEmpty {
-                    Menu("Rename this speaker", systemImage: "person.crop.circle") {
-                        ForEach(assigned, id: \.self) { id in
-                            Button(name(id)) { rename(id) }
-                        }
-                    }
+                    Button("Speakers", systemImage: "person.2") { showPeople = true }
                 }
                 if let item = currentMeeting {
                     Button("Delete meeting", systemImage: "trash", role: .destructive) {
@@ -1079,16 +1383,6 @@ struct MeetingScreen: View {
             }
             .foregroundStyle(muted)
             .accessibilityElement(children: .combine)
-        } else if !notesReady && !model.isPartial {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(model.notesStatus.isEmpty ? "Notes unavailable. The transcript is saved." : model.notesStatus)
-                    .font(.subheadline)
-                    .foregroundStyle(muted)
-                Button { regenerate() } label: {
-                    Label("Retry notes", systemImage: "arrow.clockwise")
-                        .font(.subheadline.weight(.semibold)).frame(minHeight: 44)
-                }
-            }
         }
     }
 
@@ -1223,6 +1517,47 @@ struct MeetingScreen: View {
         }
     }
 
+    /// Only offer status changes for the exact revision shown here.
+    private var meetingTasks: [MeetingSearchHit] {
+        model.currentMeetingActions
+    }
+
+    private func tasksHeading(_ tasks: [MeetingSearchHit]) -> some View {
+        let completed = tasks.filter { taskState.isCompleted($0) }.count
+        return HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text(page.rawValue)
+                .font(.title.bold()).tracking(-0.7)
+                .accessibilityAddTraits(.isHeader)
+            if !tasks.isEmpty {
+                Spacer(minLength: 0)
+                Text("\(completed) of \(tasks.count) done")
+                    .font(.subheadline.weight(.medium)).monospacedDigit()
+                    .foregroundStyle(muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func followUpIndices(_ indices: [Int], in summary: MeetingSummary,
+                                 hits: [MeetingSearchHit]) -> [Int] {
+        guard !hits.isEmpty else { return indices }
+        return Display.followUpOrder(indices.map { i in
+            let hit = hits.first { $0.entry == summary.items[i] }
+            return (i, hit.map { taskState.isCompleted($0) } ?? false, hit?.homeDeadline)
+        })
+    }
+
+    @ViewBuilder
+    private func followUpRow(_ note: SummaryEntry, ids: [Int], index: Int, eligible: Bool,
+                             hits: [MeetingSearchHit]) -> some View {
+        if eligible, let hit = hits.first(where: { $0.entry == note }) {
+            BetaTaskRow(hit: hit, note: note, stacked: roomy) { showSources(ids, from: index) }
+        } else {
+            taskRow(note, responsible: owner(note), eligible: false,
+                    link: sourceLabel(ids), meeting: nil) { showSources(ids, from: index) }
+        }
+    }
+
     private var notes: some View {
         ScrollViewReader { proxy in
             ScrollView {
@@ -1233,9 +1568,10 @@ struct MeetingScreen: View {
                             .fixedSize(horizontal: false, vertical: true)
                             .accessibilityAddTraits(.isHeader)
                     } else {
-                        Text(page.rawValue)
-                            .font(.title.bold()).tracking(-0.7)
-                            .accessibilityAddTraits(.isHeader)
+                        tasksHeading(meetingTasks)
+                    }
+                    if page == .summary && !notesReady && !model.isPartial {
+                        BetaReviewDigest(model:model) { ids in showSources(ids,from:nil) }
                     }
                     wordingBanner
                     reviewBanner
@@ -1246,8 +1582,10 @@ struct MeetingScreen: View {
                         Button("Show transcript") { page = .transcript }.frame(minHeight: 44)
                     } else if let summary = model.notesPanel {
                         noteSections(summary)
+                    } else if !model.notesBusy {
+                        Text("No clear speech to summarize. Check the transcript or refresh notes.")
+                            .foregroundStyle(muted)
                     }
-                    if page == .summary { processingDetails }
                 }
                 .padding(.horizontal, 22).padding(.vertical, 16)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1282,7 +1620,7 @@ struct MeetingScreen: View {
         }
     }
 
-    // -1 denotes the overview. A missing or disputed overview never counts.
+    // -1 denotes the generated lead. An outcome uses its own decision index.
     private func observedSummary(_ index: Int, required: Set<Int>) {
         guard model.onScreenUpdate != nil, !reportedSummary, !model.reviewing,
               !model.isPartial, model.record?.revision == 0, notesReady,
@@ -1297,39 +1635,63 @@ struct MeetingScreen: View {
 
     @ViewBuilder
     private func noteSections(_ summary: MeetingSummary) -> some View {
+        let covered = page == .summary && !notesReady ? model.overviewPassages : []
         let groups = Dictionary(grouping: summary.items.indices) { i in
             Display.group(summary.items[i], in: model.lines, speakerIDs: labels, partial: model.isPartial)
         }
-        let expectedSummary = Set(groups[.decisions] ?? []).union([-1])
+        let confirmed = meetingTasks
         let expectedTasks = Set((groups[.actions] ?? []) + (groups[.open] ?? []))
         let overview = Display.sources(summary.citedRows ?? [], in: model.lines)
         let uncertain = Set((groups[.review] ?? []).flatMap { summary.items[$0].evidence })
         let tentative = overview.contains { uncertain.contains($0) || Display.reviewMessage(model.lines[$0 - 1]) != nil }
+        let lead = page == .summary && !tentative && !overview.isEmpty
+            ? Display.outcomeIndex(summary,in:model.lines,speakerIDs:labels,partial:model.isPartial) : nil
+        let expectedSummary = Set(groups[.decisions] ?? []).union(lead == nil ? [-1] : [])
         let order: [Group] = page == .tasks ? [.actions, .open, .review] : Group.allCases
         if page == .summary && !tentative && !overview.isEmpty {
-            summaryText(summary, ids: overview)
+            let leadIDs = lead.map { summary.items[$0].evidence } ?? overview
+            summaryText(summary, ids: leadIDs, decision:lead)
                 .onScrollVisibilityChange(threshold: 0.5) { visible in
-                    if visible { observedSummary(-1, required: expectedSummary) }
-                }
+                    if visible { observedSummary(lead ?? -1, required: expectedSummary) }
+                }.id(lead ?? -1)
+            if summary.isTopicLead { BetaReviewDigest(model:model) { ids in showSources(ids,from:nil) } }
         }
-        if page == .tasks && (groups[.actions] ?? []).isEmpty && (groups[.open] ?? []).isEmpty {
-            Text("No confirmed tasks.").font(.body).foregroundStyle(muted)
+        let pending = model.currentMeetingSuggestions
+        if page == .tasks && (groups[.actions] ?? []).isEmpty && (groups[.open] ?? []).isEmpty && pending.isEmpty {
+            Text("No action items found.").font(.body).foregroundStyle(muted)
                 .onScrollVisibilityChange(threshold: 0.5) { visible in
                     if visible { observedTask(nil, required: expectedTasks) }
                 }
         }
         ForEach(order, id: \.self) { group in
-            let indices = (groups[group] ?? []).filter { i in
-                page != .tasks || group != .review || Display.taskLike(summary.items[i])
+            let sourceIndices = (groups[group] ?? []).filter { i in
+                if i == lead { return false }
+                let item = summary.items[i]
+                if group == .decisions && covered.contains(where: { passage in
+                    passage.ids == item.evidence && passage.text.localizedCaseInsensitiveContains(item.text)
+                }) { return false }
+                if item.review && item.text.split(whereSeparator: { $0.isWhitespace }).count < 2 { return false }
+                if page == .summary && !notesReady && group == .review && !Display.taskLike(item) { return false }
+                return page != .tasks || group != .review || Display.taskLike(item)
             }
+            let optional = page == .summary && group == .review
+                ? Display.secondaryReviews(sourceIndices, in: summary.items) : []
+            let indices = page == .tasks && group == .actions
+                ? followUpIndices(sourceIndices, in: summary, hits: confirmed)
+                : (allExcerpts || optional.isEmpty ? sourceIndices : sourceIndices.filter { !optional.contains($0) })
             let disputedOverview = page == .summary && group == .review && tentative && !overview.isEmpty
             if !indices.isEmpty || disputedOverview {
                 VStack(alignment: .leading, spacing: 0) {
-                    Text(group.rawValue)
-                        .font(.title3.weight(.semibold)).tracking(-0.35)
-                        .foregroundStyle(group == .review ? warning : pearl)
-                        .accessibilityAddTraits(.isHeader)
-                        .padding(.bottom, 3)
+                    if page != .tasks || group != .actions {
+                        let questions = group == .open && indices.allSatisfy {
+                            summary.items[$0].text.trimmingCharacters(in:.whitespacesAndNewlines).hasSuffix("?")
+                        }
+                        Text(questions ? "Open questions" : group.rawValue)
+                            .font(.title3.weight(.semibold)).tracking(-0.35)
+                            .foregroundStyle(group == .review ? warning : pearl)
+                            .accessibilityAddTraits(.isHeader)
+                            .padding(.bottom, 3)
+                    }
                     if disputedOverview { summaryText(summary, ids: overview).padding(.vertical, 10) }
                     ForEach(indices, id: \.self) { index in
                         let note = summary.items[index]
@@ -1337,11 +1699,12 @@ struct MeetingScreen: View {
                         if indices.first != index { Divider() }
                         if ids.isEmpty {
                             message("Supporting turns unavailable. Check the transcript.")
+                        } else if let hit = pending.first(where: { $0.entry == note }) {
+                            SuggestedActionRow(model:model,hit:hit,groupedQuestion:group == .open) {
+                                showSources(ids,from:index)
+                            }.id(index)
                         } else {
-                            taskRow(note, responsible: owner(note), eligible: group == .actions,
-                                    link: sourceLabel(ids)) {
-                                showSources(ids, from: index)
-                            }
+                            followUpRow(note, ids: ids, index: index, eligible: group == .actions, hits: confirmed)
                             .onScrollVisibilityChange(threshold: 0.5) { visible in
                                 if visible {
                                     observedTask(index, required: expectedTasks)
@@ -1351,14 +1714,25 @@ struct MeetingScreen: View {
                             .id(index)
                         }
                     }
+                    if !optional.isEmpty {
+                        Button { allExcerpts.toggle() } label: {
+                            Label(allExcerpts ? "Show fewer excerpts" : "Show \(optional.count) more excerpts",
+                                systemImage: allExcerpts ? "chevron.up" : "chevron.down")
+                                .font(.subheadline.weight(.medium))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .frame(minHeight: 44).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain).foregroundStyle(pearl)
+                        .accessibilityValue(allExcerpts ? "Expanded" : "Collapsed")
+                    }
                 }
             }
         }
     }
 
-    private func summaryText(_ summary: MeetingSummary, ids: [Int]) -> some View {
-        let text = summary.overview.split(whereSeparator: \.isWhitespace).dropLast(ids.count).joined(separator: " ")
-        return Button { showSources(ids, from: nil) } label: {
+    private func summaryText(_ summary: MeetingSummary, ids: [Int], decision: Int? = nil) -> some View {
+        let text = decision.map { summary.items[$0].text } ?? summary.plainOverview ?? ""
+        return Button { showSources(ids, from: decision) } label: {
             VStack(alignment: .leading, spacing: 10) {
                 Text(text).font(.body).lineSpacing(4)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1400,21 +1774,30 @@ struct MeetingScreen: View {
     }
 
     private func taskRow(_ note: SummaryEntry, responsible: String?, eligible: Bool,
-                         link: String, compact: Bool = false,
+                         link: String, compact: Bool = false, meeting: MeetingListItem? = nil,
                          open: @escaping () -> Void) -> some View {
         let isTask = Display.taskLike(note)
         let metadata = Display.taskInfo(note, owner: responsible)
         let owner = responsible ?? (note.category.lowercased() == "open" ? "Unassigned" : "Owner needs review")
-        let due = Display.date(note)
-        let label = eligible ? Display.actionTitle(note) : note.text
+        let deadline = eligible ? meeting.map { BetaTaskDeadline(note:note,meeting:$0,locale:locale) } : nil
+        let done = eligible && (meeting.map { taskState.isCompleted(note:note,meeting:$0) } ?? false)
+        let late = deadline?.late == true && !done
+        let due = (late ? "Overdue · " : "") + (deadline?.label ?? Display.date(note))
+        let attention = note.dateNeedsReview == true || late
+        let label = deadline?.title ?? (eligible ? Display.actionTitle(note) : note.text)
         let arrangement = roomy ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
                                 : AnyLayout(HStackLayout(alignment: .center, spacing: 10))
         return arrangement {
+            if eligible, let meeting {
+                BetaTaskCheck(note: note, meeting: meeting)
+            }
             Button(action: open) {
                 VStack(alignment: .leading, spacing: 5) {
                     Text(label)
                         .font(eligible ? .headline.weight(.semibold) : .body)
                         .tracking(eligible ? -0.23 : 0)
+                        .strikethrough(done)
+                        .foregroundStyle(done ? muted : pearl)
                         .lineSpacing(2)
                         .lineLimit(compact && !roomy ? 2 : nil)
                         .fixedSize(horizontal: false, vertical: true)
@@ -1423,12 +1806,12 @@ struct MeetingScreen: View {
                             HStack(spacing: 7) {
                                 Text(owner).foregroundStyle(muted)
                                 Text("·").foregroundStyle(muted).accessibilityHidden(true)
-                                Text(due).foregroundStyle(note.dateNeedsReview == true ? warning : pearl)
+                                Text(due).foregroundStyle(attention ? warning : pearl)
                             }
                             .fixedSize(horizontal: true, vertical: false)
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(owner).foregroundStyle(muted)
-                                Text(due).foregroundStyle(note.dateNeedsReview == true ? warning : pearl)
+                                Text(due).foregroundStyle(attention ? warning : pearl)
                             }
                         }
                         .font(.subheadline.weight(.medium))
@@ -1446,36 +1829,35 @@ struct MeetingScreen: View {
             .buttonStyle(.plain)
             .accessibilityValue(link)
             .accessibilityHint("Open all supporting turns.")
+            if eligible, let meeting {
+                BetaActionMenu(note: note, meeting: meeting)
+            }
         }
         .padding(.vertical, compact ? 9 : 13)
     }
 
 
-    @ViewBuilder
+    private var hasProcessingDetails: Bool {
+        !model.details.isEmpty || model.visibleElapsed != nil || model.realTime != nil || model.elapsed != nil
+    }
+
     private var processingDetails: some View {
-        if !model.details.isEmpty || model.visibleElapsed != nil || model.realTime != nil || model.elapsed != nil {
-            DisclosureGroup {
-                VStack(alignment: .leading, spacing: 7) {
-                    if let finish = model.visibleElapsed, !model.isPartial {
-                        Text(String(format: "First complete notes · %.2f s after Stop", finish))
-                    }
-                    if let draft = model.realTime {
-                        Text(String(format: "First draft · %.2f s", draft))
-                    }
-                    if let transcript = model.elapsed {
-                        Text(String(format: "Labelled transcript · %.2f s after Stop", transcript))
-                    }
-                    ForEach(Array(model.details.enumerated()), id: \.offset) { _, value in
-                        Text(value)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .font(.footnote.monospacedDigit()).foregroundStyle(muted)
-            } label: {
-                Text("Processing details").font(.subheadline.weight(.medium))
-                    .foregroundStyle(muted).frame(minHeight: 44)
+        VStack(alignment: .leading, spacing: 7) {
+            if let finish = model.visibleElapsed, !model.isPartial {
+                Text(String(format: "First complete notes · %.2f s after Stop", finish))
+            }
+            if let draft = model.realTime {
+                Text(String(format: "First draft · %.2f s", draft))
+            }
+            if let transcript = model.elapsed {
+                Text(String(format: "Labelled transcript · %.2f s after Stop", transcript))
+            }
+            ForEach(Array(model.details.enumerated()), id: \.offset) { _, value in
+                Text(value)
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .font(.footnote.monospacedDigit()).foregroundStyle(muted)
     }
 
     // MARK: Source-linked transcript
@@ -1486,6 +1868,12 @@ struct MeetingScreen: View {
     }
 
     private var timeline: some View {
+        ScrollViewReader { proxy in
+            sourceTimeline(proxy)
+        }
+    }
+
+    private func sourceTimeline(_ proxy: ScrollViewProxy) -> some View {
         let rows = visibleRows
         let important = Display.importantRows(model.lines, entries: model.notesPanel?.items ?? [])
         return ScrollView {
@@ -1504,8 +1892,16 @@ struct MeetingScreen: View {
                             .accessibilityAddTraits(.isHeader)
                         Spacer()
                         Button("Full transcript") {
+                            let focus = evidenceIDs.last
                             evidenceIDs = []
                             reviewOnly = false
+                            if let focus {
+                                Task { @MainActor in
+                                    await Task.yield()
+                                    guard page == .transcript, evidenceIDs.isEmpty else { return }
+                                    proxy.scrollTo(focus, anchor:.center)
+                                }
+                            }
                         }
                         .font(.subheadline).frame(minHeight: 44)
                     }
@@ -1518,6 +1914,10 @@ struct MeetingScreen: View {
                 }
                 ForEach(rows, id: \.self) { index in
                     if model.lines.indices.contains(index) {
+                        if !evidenceIDs.isEmpty, rows.count > 1 {
+                            Text(index == rows.last ? "Latest mention" : "Earlier context")
+                                .font(.caption.weight(.medium)).foregroundStyle(muted)
+                        }
                         transcriptTurn(model.lines[index], at: index, important: important.contains(index))
                             .id(model.lines[index].id)
                             .onAppear {
@@ -1643,7 +2043,7 @@ private struct InkLevel: View {
 
     var body: some View {
         let amount = MeetingPresentation.inkLevel(level)
-        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: still || amount < 0.02)) { tick in
+        TimelineView(.animation(minimumInterval: 1.0 / 24, paused: still || amount < 0.02)) { tick in
             let phase = still ? 0 : tick.date.timeIntervalSinceReferenceDate * 3.7
             InkStroke(amount: still ? 0 : amount, phase: phase)
                 .fill(Color(white: still ? Double(0.68 + amount * 0.25) : 0.88))
@@ -1773,6 +2173,7 @@ private struct SpeakerPicker: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var renaming: String?
     @State private var alias = ""
+    @State private var renameFailure: String?
     @FocusState private var focused: Bool
 
     private var location: Int? {
@@ -1847,6 +2248,7 @@ private struct SpeakerPicker: View {
             if id != "?" && model.lines.contains(where: { $0.person == id }) {
                 Button("Rename") {
                     alias = model.aliases[id] ?? ""
+                    renameFailure = nil
                     renaming = id
                     focused = true
                 }
@@ -1859,7 +2261,9 @@ private struct SpeakerPicker: View {
     }
 
     private func renameForm(_ id: String) -> some View {
-        ScrollView {
+        let draft = VoiceNameDraft(text: alias)
+        let issue = draft.issue ?? model.speakerNameIssue(id, draft.name)
+        return ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 TextField(label(id), text: $alias)
                     .focused($focused)
@@ -1869,14 +2273,16 @@ private struct SpeakerPicker: View {
                     .background(.quaternary, in: RoundedRectangle(cornerRadius: 15))
                     .submitLabel(.done)
                     .onSubmit { saveAlias(id) }
-                Text("This name applies to every turn by \(label(id)) in this meeting.")
-                    .font(.subheadline).foregroundStyle(.secondary)
+                    .onChange(of: alias) { _, _ in renameFailure = nil }
+                    .accessibilityLabel("Speaker name")
+                Text(issue ?? renameFailure ?? "This name applies to every turn by \(label(id)) in this meeting.")
+                    .font(.subheadline).foregroundStyle(.secondary).fixedSize(horizontal:false, vertical:true)
                 HStack {
                     Button("Back") { renaming = nil }.frame(minHeight: 44)
                     Spacer()
                     Button("Save") { saveAlias(id) }
                         .font(.headline)
-                        .disabled(alias.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(!draft.canSave || issue != nil || model.deletingID != nil)
                         .frame(minHeight: 44)
                 }
             }
@@ -1885,15 +2291,23 @@ private struct SpeakerPicker: View {
     }
 
     private func saveAlias(_ id: String) {
-        guard location != nil, !alias.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        model.rename(id, to: alias)
+        let draft = VoiceNameDraft(text: alias)
+        guard location != nil, draft.canSave, model.deletingID == nil,
+              model.speakerNameIssue(id, draft.name) == nil else { return }
+        if model.aliases[id] != draft.name {
+            model.rename(id, to: draft.name)
+            guard model.aliases[id] == draft.name, model.alertText.isEmpty else {
+                renameFailure = model.alertText.isEmpty ? "Reopen the meeting and try again." : model.alertText
+                return
+            }
+        }
         dismiss()
     }
 }
 
 private struct EditRequest: Identifiable {
     enum Target {
-        case name(String), phrase(String)
+        case name(String), phrase(String), title(custom:Bool)
     }
     let id = UUID()
     let meeting: UUID
@@ -1904,20 +2318,28 @@ private struct EditRequest: Identifiable {
 
 private struct MeetingEditor: View {
     let request: EditRequest
-    let save: (String) -> Void
+    @ObservedObject var model: MeetingProduct
+    let save: (String) -> Bool
+    @State private var saveFailure: String?
     @Environment(\.dismiss) private var dismiss
     @State private var draft: String
     @FocusState private var focused: Bool
 
-    init(request: EditRequest, save: @escaping (String) -> Void) {
+    init(request: EditRequest, model: MeetingProduct, save: @escaping (String) -> Bool) {
         self.request = request
+        self.model = model
         self.save = save
         _draft = State(initialValue: request.initial)
     }
 
     private var clean: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var nameIssue: String? {
+        guard case .name(let id) = request.target else { return nil }
+        return VoiceNameDraft(text: draft).issue ?? model.speakerNameIssue(id, clean)
+    }
     private var title: String {
         switch request.target {
+        case .title: return "Rename meeting"
         case .name: return "Rename this speaker"
         case .phrase: return "Edit transcript"
         }
@@ -1927,6 +2349,20 @@ private struct MeetingEditor: View {
         NavigationStack {
             Form {
                 switch request.target {
+                case .title(let custom):
+                    Section {
+                        TextField("Meeting title", text:$draft)
+                            .textInputAutocapitalization(.sentences)
+                            .focused($focused)
+                            .submitLabel(.done)
+                            .onSubmit { commit() }
+                            .accessibilityIdentifier("meeting.title")
+                    } footer: {
+                        Text(titleTooLong ? "Use a shorter title, up to 100 characters." : "Only the title changes. Notes and tasks stay the same.")
+                    }
+                    if custom {
+                        Button("Use automatic title") { if save("") { dismiss() } }
+                    }
                 case .name:
                     Section {
                         TextField("Name", text: $draft)
@@ -1937,7 +2373,7 @@ private struct MeetingEditor: View {
                             .submitLabel(.done)
                             .onSubmit { commit() }
                     } footer: {
-                        Text("This changes only this speaker’s name throughout the current meeting.")
+                        Text(nameIssue ?? saveFailure ?? "This name applies to every turn by this speaker in the meeting.")
                     }
                 case .phrase:
                     Section {
@@ -1960,16 +2396,25 @@ private struct MeetingEditor: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button(request.confirmsWording && clean == request.initial ? "Confirm" : "Save") {
                         commit()
-                    }.disabled(clean.isEmpty)
+                    }.disabled(clean.isEmpty || titleTooLong || nameIssue != nil || model.deletingID != nil)
                 }
             }
             .onAppear { focused = true }
+            .onChange(of: draft) { _, _ in saveFailure = nil }
         }
     }
 
+    private var titleTooLong: Bool {
+        guard case .title = request.target else { return false }
+        return clean.count > 100 || clean.unicodeScalars.count > 256
+    }
+
     private func commit() {
-        guard !clean.isEmpty else { return }
-        if request.confirmsWording || clean != request.initial { save(clean) }
+        guard !clean.isEmpty && !titleTooLong && nameIssue == nil && model.deletingID == nil else { return }
+        if (request.confirmsWording || clean != request.initial) && !save(clean) {
+            saveFailure = model.alertText.isEmpty ? "Reopen the meeting and try again." : model.alertText
+            return
+        }
         dismiss()
     }
 }

@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Buddy Notes local status changes",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "changes", "nextSince"],
+  "properties": {
+    "schemaVersion": {"const": 1},
+    "changes": {
+      "type": "array",
+      "maxItems": 500,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["sequence", "meetingId", "actionId", "status", "expectedVersion", "version", "changedAt"],
+        "properties": {
+          "sequence": {"type": "integer", "minimum": 1},
+          "meetingId": {"type": "string", "minLength": 1, "maxLength": 256},
+          "actionId": {"type": "string", "minLength": 1, "maxLength": 256},
+          "status": {"enum": ["open", "in_progress", "done"]},
+          "expectedVersion": {"type": "integer", "minimum": 1, "maximum": 9007199254740990},
+          "version": {"type": "integer", "minimum": 2, "maximum": 9007199254740991},
+          "changedAt": {"type": "string", "format": "date-time"}
+        }
+      }
+    },
+    "nextSince": {"type": "integer", "minimum": 0, "maximum": 9007199254740991}
+  }
+}

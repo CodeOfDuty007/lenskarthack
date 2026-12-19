@@ -2,12 +2,13 @@
 # Run from a clean copy of the B handoff or the local prototype. No downloads.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-mkdir -p data/local
-out="$PWD/data/local"
-sources=(src/NotesTypes.swift src/MeetingHistory.swift src/MeetingProduct.swift src/MeetingView.swift src/LocalBrief.swift src/GemmaNotes.swift)
-xcrun --sdk iphoneos swiftc -swift-version 5 -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" \
-  -target arm64-apple-ios27.0 -typecheck "${sources[@]}"
-echo 'PASS · six product files type-check for iOS without microphone or speech dependencies'
+out="$(mktemp -d -t buddy-product-check)"
+trap 'rm -rf "$out"' EXIT
+# The joined SwiftUI views depend on the real capture, speaker and account
+# services. The signed app build covers those iOS-only paths. This isolated
+# suite compiles the portable presentation logic without downloading models.
+xcrun swiftc -swift-version 5 -typecheck src/{NotesTypes,MeetingHistory,MeetingProduct,MeetingView,LocalBrief,GemmaNotes}.swift
+echo 'PASS · portable product and presentation code'
 ./tests/product.sh
 printf '%s\n' 'import Foundation' '@main enum Runner { static func main() async throws { try await BriefTests.run() } }' > "$out/BriefRunner.swift"
 xcrun swiftc -swift-version 5 -DLOCAL_BRIEF_TESTS src/LocalBrief.swift tests/LocalBriefTests.swift "$out/BriefRunner.swift" -o "$out/brief-check"

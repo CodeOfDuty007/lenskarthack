@@ -12,27 +12,32 @@ public actor LocalSpeechSession: SpeechSession {
     private let capture: any AudioCaptureSource
     private let live: any LiveRecognizer
     private let captions: any CaptionStage
-    private let windowSamples: Int
-    private let stepSamples: Int
+    private var stepSamples: Int
+    private let windowMS: Int
+    private let liveStepMS: (@Sendable () -> Int)?
     private var id: MeetingID?
     private var startup: Task<Void, Error>?
     private var reader: Task<Void, Never>?
     private var drain: Task<Void, Never>?
     private var cancelled = false
 
-    private var rolling: [Float] = []
+    private var rolling: PreviewAudioWindow
     private var endSample = 0
     private var nextStep = 0
     private var sequence = 0
     private var preview: Task<Void, Never>?
     private var pending = false
+    private var previewVisible = true
+    private var visibilityRevision: UInt64 = 0
     private var previewFailed = false
+    private var cadence = PreviewCadence()
 
     public init(capture: any AudioCaptureSource, assets: any ModelAssetCatalog,
                 live: any LiveRecognizer, final: any FinalRecognizer,
                 diarizer: any SpeakerDiarizer, captions: any CaptionStage,
                 transcript: any TranscriptStage, trace: RunTrace? = nil, mode: SpeakerCountMode = .automatic,
                 windowMS: Int = 8_000, stepMS: Int = 1_000,
+                liveStepMS: (@Sendable () -> Int)? = nil,
                 nowMS: @escaping @Sendable () -> Int = { Int(ProcessInfo.processInfo.systemUptime * 1_000) }) {
         precondition(stepMS > 0 && stepMS <= windowMS && windowMS <= Int.max / 16)
         self.trace = trace
@@ -43,14 +48,16 @@ public actor LocalSpeechSession: SpeechSession {
         self.assets = assets
         self.live = live
         self.captions = captions
-        windowSamples = windowMS * 16
+        rolling = PreviewAudioWindow(capacity: windowMS * 16)
         stepSamples = stepMS * 16
+        self.windowMS = windowMS
+        self.liveStepMS = liveStepMS
         nextStep = stepSamples
         let processing = FinalPass(recognizer: final, diarizer: diarizer, captions: captions,
                                    transcript: transcript,
                                    mode: mode, nowMS: clock, trace: trace)
         // Dynamic readiness is checked at start, before acquiring the microphone.
-        engine = SessionEngine(readiness: .ready, nowMS: clock) { await processing.run($0) }
+        engine = SessionEngine(readiness: .ready, nowMS: clock, continuousPCM: true) { await processing.run($0) }
         events = engine.events
     }
 
@@ -108,6 +115,25 @@ public actor LocalSpeechSession: SpeechSession {
         beginStop(meetingID)
     }
 
+    /// Only the UI needs the live decoder. Keep admitting every capture
+    /// buffer on the original clock while hidden. UI lifecycle events can
+    /// reach this actor out of order, so the most recent revision wins.
+    public func setPreviewVisible(_ visible: Bool, revision: UInt64) async {
+        guard revision > visibilityRevision, drain == nil, !cancelled else { return }
+        visibilityRevision = revision
+        guard previewVisible != visible else { return }
+        previewVisible = visible
+        pending = false
+        rolling.reset()
+        cadence = PreviewCadence()
+        if visible {
+            nextStep = endSample + stepSamples
+        } else {
+            preview?.cancel()
+            await (live as? any PreviewReleasing)?.releasePreview()
+        }
+    }
+
     public func requestStop() async {
         guard let id else { return }
         trace?.stamp("stopRequest")
@@ -145,7 +171,8 @@ public actor LocalSpeechSession: SpeechSession {
         guard drain == nil else { return }
         preview?.cancel()
         pending = false
-        rolling = []
+        rolling.reset()
+        cadence = PreviewCadence()
         drain = Task {
             await engine.beginDrain(meetingID)
             await captions.freeze()
@@ -161,7 +188,8 @@ public actor LocalSpeechSession: SpeechSession {
         switch event {
         case .gap(let gap):
             await engine.recordGap(gap, meetingID: meetingID)
-            rolling = []
+            rolling.reset()
+            cadence = PreviewCadence()
             pending = false
         case .samples(let start, let samples):
             let buffer = CaptureBuffer(startSample: start, samples: samples)
@@ -170,51 +198,86 @@ public actor LocalSpeechSession: SpeechSession {
                 return
             }
             trace?.input(samples, at: start)
-            if start != endSample { rolling = [] }
+            if start != endSample {
+                rolling.reset()
+                cadence = PreviewCadence()
+            }
             endSample = start + samples.count
-            guard drain == nil, !cancelled else { return }
-            rolling.append(contentsOf: samples.suffix(windowSamples))
-            if rolling.count > windowSamples { rolling.removeFirst(rolling.count - windowSamples) }
+            guard drain == nil, !cancelled, previewVisible else { return }
+            rolling.append(samples)
             guard endSample >= nextStep else { return }
-            nextStep = (endSample / stepSamples + 1) * stepSamples
+            // Recheck power and heat at most once per preview interval. A
+            // transition must never cause a burst of catch-up calls. Always
+            // retain the uninterrupted capture for the final pass.
+            if let liveStepMS {
+                let requested = liveStepMS()
+                if requested > 0 && requested <= windowMS { stepSamples = requested * 16 }
+            }
+            nextStep += ((endSample - nextStep) / stepSamples + 1) * stepSamples
             pending = true
             schedulePreview(meetingID)
         }
     }
 
+    private enum PreviewUpdate {
+        case meter
+        case reading(LiveSnapshot?, empty: Bool)
+        case failed
+    }
+
     /// One decoder job in flight. Coalesce all intervening steps into the
     /// newest window instead of queuing stale work or starving slow decoders.
     private func schedulePreview(_ meetingID: MeetingID) {
-        guard preview == nil, pending, drain == nil, !cancelled else { return }
+        guard previewVisible, preview == nil, pending, drain == nil, !cancelled else { return }
         pending = false
         sequence += 1
         let window = ((endSample - rolling.count) / 16)..<(endSample / 16)
-        let level = Double(rolling.suffix(stepSamples).reduce(Float.zero) { max($0, abs($1)) })
-        preview = Task { [weak self, live, captions, sequence, samples = rolling] in
-            guard !Task.isCancelled else { return }
-            let tokens = try? await live.recognize(samples: samples, windowStartMS: window.lowerBound)
-            guard !Task.isCancelled else { return }
-            let snapshot: LiveSnapshot?
-            if let tokens {
-                snapshot = await captions.snapshot(meetingID: meetingID, sequence: sequence,
-                                                   window: window, micLevel: min(1, level), tokens: tokens)
+        let samples = rolling.snapshot()
+        let level = min(1, Double(samples.suffix(stepSamples).reduce(Float.zero) { max($0, abs($1)) }))
+        let decode = cadence.needsRecognition(samples, endSample: endSample)
+        preview = Task { [weak self, live, captions, sequence, samples] in
+            // Always rejoin the actor, including on a visibility cancellation.
+            // Otherwise a suspended request can occupy the only preview slot.
+            let update: PreviewUpdate
+            if !decode || Task.isCancelled {
+                update = .meter
+            } else if let tokens = try? await live.recognize(samples: samples, windowStartMS: window.lowerBound),
+                      !Task.isCancelled {
+                let snapshot = await captions.snapshot(meetingID: meetingID, sequence: sequence,
+                                                       window: window, micLevel: level, tokens: tokens)
+                update = .reading(snapshot, empty: tokens.isEmpty)
             } else {
-                snapshot = nil
+                update = .failed
             }
-            await self?.previewFinished(snapshot, failed: tokens == nil, meetingID: meetingID,
-                                        elapsedMS: window.upperBound, micLevel: min(1, level))
+            await self?.previewFinished(update, meetingID: meetingID, elapsedMS: window.upperBound, micLevel: level)
         }
     }
 
-    private func previewFinished(_ snapshot: LiveSnapshot?, failed: Bool, meetingID: MeetingID,
+    private func previewFinished(_ update: PreviewUpdate, meetingID: MeetingID,
                                  elapsedMS: Int, micLevel: Double) async {
         guard drain == nil, !cancelled else { return }
-        if failed {
+        guard previewVisible, !Task.isCancelled else {
+            preview = nil
+            schedulePreview(meetingID)
+            return
+        }
+        switch update {
+        case .meter:
+            // Reuse the engine's last published text without a failure notice
+            // or a fabricated caption vote. The clock and meter still advance.
+            await engine.previewUnavailable(meetingID, sequence: sequence, elapsedMS: elapsedMS,
+                                            micLevel: micLevel, notify: false)
+        case .failed:
+            cadence.observed(nil, empty: false)
             await engine.previewUnavailable(meetingID, sequence: sequence, elapsedMS: elapsedMS,
                                             micLevel: micLevel, notify: !previewFailed)
+            previewFailed = true
+        case .reading(let snapshot, let empty):
+            previewFailed = false
+            let current = snapshot?.sequence == sequence ? snapshot : nil
+            cadence.observed(current, empty: empty)
+            if let current { await engine.publish(current) }
         }
-        previewFailed = failed
-        if let snapshot, snapshot.sequence == sequence { await engine.publish(snapshot) }
         preview = nil
         schedulePreview(meetingID)
     }

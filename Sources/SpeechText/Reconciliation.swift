@@ -85,6 +85,12 @@ enum RecognitionReview {
     /// Align comparison keys only. Group adjacent edits so a multi-token
     /// amount or a split word is reviewed with both complete readings.
     static func disputes(draft: [RecognizedToken], final: [RecognizedToken]) -> [RecognitionChange] {
+        disputes(draft: draft, final: final, checkCancellation: {})
+    }
+
+    static func disputes(draft: [RecognizedToken], final: [RecognizedToken],
+                         checkCancellation: () throws -> Void) rethrows -> [RecognitionChange] {
+        try checkCancellation()
         // Align a numeric expression as one unit. Boundaries translate each
         // edit back to the original tokens, including separately emitted signs.
         func keys(_ tokens: [RecognizedToken]) -> ([String], [Int]) {
@@ -113,7 +119,7 @@ enum RecognitionReview {
         let (before, source) = keys(draft)
         let (after, target) = keys(final)
         var groups: [WordEdit] = []
-        let edits = wordEdits(before, after) { i, j in
+        let edits = try wordEdits(before, after, checkCancellation: checkCancellation) { i, j in
             guard let a = draft[source[i]].interval, let b = final[target[j]].interval else { return false }
             return a.overlaps(b)
         }
@@ -126,7 +132,8 @@ enum RecognitionReview {
                 groups.append(edit)
             }
         }
-        return groups.compactMap { edit in
+        return try groups.compactMap { edit in
+            try checkCancellation()
             let kinds = classify(before, in: edit.source).union(classify(after, in: edit.target))
             guard !kinds.isEmpty else { return nil }
             let a = source[edit.source.lowerBound]..<source[edit.source.upperBound]

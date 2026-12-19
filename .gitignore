@@ -16,3 +16,21 @@ xcuserdata/
 .env*
 redteam/
 evidence-private/
+
+# Local build products and per-device configuration
+BuddyNotesIOS/Inputs
+BuddyNotesIOS/data/
+BuddyNotesIOS/*.xcodeproj/
+BuddyNotesIOS/ChatInfo.plist
+*.xcconfig
+.venv/
+__pycache__/
+*.pyc
+*.sqlite*
+*.db
+*.app/
+*.mov
+*.MOV
+*.mp3
+*.mp4
+.DS_Store

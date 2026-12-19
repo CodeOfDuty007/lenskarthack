@@ -1,0 +1,8 @@
+module whisper [system] {
+  header "WhisperBridge.h"
+  export *
+}
+module SherpaOnnx [system] {
+  header "SherpaBridge.h"
+  export *
+}

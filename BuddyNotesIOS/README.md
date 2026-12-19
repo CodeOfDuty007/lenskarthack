@@ -1,0 +1,54 @@
+# Buddy Notes for iPhone
+
+The installed app is called **Buddy Notes**. The Xcode target and scheme retain the original name `VisionProbe` for existing installations.
+
+## Build on a Mac
+
+The device target requires iOS 27.0 or later. The build was checked with Xcode 27.3, the iPhoneOS 27.3 SDK and XcodeGen 2.46.0. Use a Mac with Xcode selected, XcodeGen, CMake or uv, curl, shasum, tar and unzip. First-time setup needs internet access and several gigabytes of free space for the native libraries, source, models and build products.
+
+1. From the repository root, run `bash BuddyNotesIOS/setup-voice.sh`. This obtains the files listed in [voice-checksums.txt](voice-checksums.txt), verifies their SHA-256 digests, builds arm64 whisper.cpp and generates the local Xcode project. An existing file with the wrong digest stops setup.
+2. Open `BuddyNotesIOS/VisionProbe.xcodeproj`. Set the development team and a unique bundle identifier in Signing & Capabilities. Keep both values consistent for in-place updates. Regenerate with `(cd BuddyNotesIOS && xcodegen generate)` after changes to [project.yml](project.yml). Signing overrides made in the generated project may need reapplying.
+3. Choose the VisionProbe scheme, a paired physical iPhone and Release configuration. Install in place. Uninstalling the old app can remove locally stored meetings.
+4. For command-line builds set `TEAM_ID` and `BUNDLE_ID` in your shell to the same signing values and run the following from the repository root.
+
+```sh
+xcodebuild -project BuddyNotesIOS/VisionProbe.xcodeproj \
+  -scheme VisionProbe -configuration Release -destination 'generic/platform=iOS' \
+  DEVELOPMENT_TEAM="$TEAM_ID" PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID" build
+```
+
+The generated project, signing settings and local `Inputs` are excluded from source control. The package includes five local models. Read the individual upstream licenses before distributing binaries. The native sources and release URLs are listed in [setup-voice.sh](setup-voice.sh).
+
+## What happens on the phone
+
+- Start recording explicitly. The input card follows the actual iOS audio route. A Bluetooth device name alone cannot establish which microphone is active. Minimize to return to the library and use the top card to reopen or stop.
+- While the recording strip is visible, the app keeps the audio and pauses live captions. Return to the recording for live words. The final transcript includes the hidden interval. After Stop you can read the decoded words while speaker labels are being prepared.
+- **Settings → Record in background** is optional and defaults to off. When enabled before recording, the display may lock normally during capture. Buddy keeps capturing on lock or app switch, pauses hidden caption work and resumes previews on return. Interruptions and input loss can still stop a recording. The foreground app handles final notes and retries pending writes when protected storage becomes accessible.
+- Use Import to choose playable audio or a movie in Files. Opening a file in Buddy also offers import. The reader checks the decoded sample count and accepts up to two hours. This is an input limit. For device validation see [Evaluation](Evaluation.md).
+- Automatic language detection is the default. Use Hindi for mostly Hindi speech or Hinglish for Hindi mixed with English. Multiple speakers talking over each other, noise, names and spoken times need review. If the number of participants is known, a fixed count is available, but forcing a count can still merge different voices.
+- **Speakers** shows example turns. Name a label, or choose **Same speaker as…** when two labels correspond to one person. This edit updates the meeting and its notes, while uncertain turns remain flagged. Undo restores the earlier labels. Voice memory is an independent choice on this phone. Only a clear recent sample can be explicitly remembered. You can remove a remembered voice in Settings.
+- Correct words or an individual speaker from the transcript. Tapping a source opens the supporting turns, including earlier wording if the deadline changed. **Rename meeting** in the meeting menu overrides the automatic subject and can be undone.
+- The action inbox keeps your filter and search when returning from a meeting. Date searches refresh at the next relevant midnight, based on the original meeting time zones.
+- Confirmed tasks appear on the meeting and in Actions. Review suggestions separately. Calendar and Reminders open an editor for the chosen action. A local receipt records completed saves. It does not track later edits or deletions made in the other app.
+- Ask Buddy lives in Settings. It needs a supported cloud account and a network connection. The optional [MCP host](../BuddyConnector/README.md) is a separate integration. Keep it disabled for offline tests. A configured client may receive meeting text and task state. Voice profiles and raw audio are outside the connector payload.
+
+## Speech and notes
+
+Live captions use an eight-second rolling view of the recording. The app uses multilingual Whisper Base Q5_1 for ordinary live captions and Large v3 Turbo Q5_0 for selected Indic languages and final recognition. The preview interval adapts to low power and thermal state. The final pass reads the original in-memory sample timeline. Once a clean recognition pass finishes, **Read transcript** opens the words while speaker labels are prepared. Nothing in this temporary reading can create a task or enter the library. If saving fails, keep the app open and tap **Retry**. Audio is released after processing. A force quit before saving can still lose a live recording. Separate speaker models use pyannote segmentation and 3D-Speaker embeddings through sherpa-onnx. Speaker labels are local to a meeting.
+
+For recordings longer than 30 minutes, the general recognizer makes balanced calls of at most 15 minutes, looking for quiet boundaries. Whisper carries context within a call. No previous transcript is injected into the next call. Hindi and Hinglish retain a separate, shorter silence-aware schedule. Speaker inference uses one timeline across the full recording. If a span fails, the app keeps usable words and marks the incomplete result for review.
+
+The notes pipeline offers source-linked excerpts and reconciles explicit actions locally. When available, Apple Foundation Models selects topic phrases from the transcript. The evidence validator checks the result again before displaying it. Ambiguous wording, conflicting dates and partial recordings stay visible for review. Local notes, search and task changes work without signing into an assistant.
+
+## Checks
+
+The following commands run on macOS. They use fictional, temporary records and require no cloud account, microphone, pairing or phone.
+
+```sh
+swift test --jobs 2
+bash MeetingProduct/tests/check-b.sh
+bash MeetingProduct/tests/actions.sh
+bash MeetingProduct/tests/voices.sh
+```
+
+Use `bash MeetingProduct/tests/check-b.sh --model` on a Mac with Foundation Models available for the additional local model worksheet. The portable checks exercise Swift logic. Use a signed iPhone build for audio routing, background execution, permissions, system editors and performance. Test an existing library in place and verify that its saved meetings still open after the update.

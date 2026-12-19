@@ -111,8 +111,9 @@ struct ReviewLine: Codable, Sendable, Equatable, Identifiable {
         rows.enumerated().map { i, row in
             // Wording disputes block first-person commitment attribution
             // without changing the transcript's original voice assignment.
-            LocalBrief.Turn(id:i+1, speaker:(row.voiceUnclear || row.uncertainWords) ? nil : row.person,
-                            text:row.text, uncertainSpeaker:row.voiceUnclear, uncertainWords:row.uncertainWords)
+            let unclear = row.voiceUnclear
+            return LocalBrief.Turn(id:i+1, speaker:(unclear || row.uncertainWords) ? nil : row.person,
+                                   text:row.text, uncertainSpeaker:unclear, uncertainWords:row.uncertainWords)
         }
     }
 }
@@ -126,6 +127,25 @@ struct MeetingListItem: Identifiable, Equatable, Sendable {
     var preview = ""
     var timeZone = ""
     var speakerCount = 0
+
+    // A user-confirmed alias of the same voice keeps task completion and
+    // destination receipts. Reassigning a turn to a different person must
+    // still create an independent state. This only lives in the projection.
+    struct CombinedOwner: Equatable, Sendable {
+        var source: String
+        var target: String
+    }
+    var combinedOwners: [Int:CombinedOwner] = [:]
+    func receiptOwner(_ note: SummaryEntry) -> String? {
+        guard let owner = note.owner, !combinedOwners.isEmpty else { return note.owner }
+        var prior: String?
+        for row in note.evidence {
+            guard let link = combinedOwners[row], link.target == owner else { continue }
+            if let prior, prior != link.source { return owner }
+            prior = link.source
+        }
+        return prior ?? owner
+    }
 }
 
 /// A revision identifies the exact accepted source and its aliases. Undo removes
@@ -133,12 +153,26 @@ struct MeetingListItem: Identifiable, Equatable, Sendable {
 struct ReviewRecord: Codable, Sendable {
     enum Change: Codable, Sendable {
         case alias(String, String)
+        case title(String)  // An empty string restores the automatic title.
         case turnVoice(String, String)
+        // A single reversible meeting edit. Only turns confidently assigned
+        // at this point in the revision history move to the selected voice.
+        case combineVoice(from: String, into: String)
         case turnText(String, String)
+        // User checked the final wording of these exact turns together.
+        // This never assigns a voice or resolves a separate missing-speech dispute.
+        case verifyWording([String])
         case confirmReview(String)
         // Older records used immutable row positions. Continue reading those overlays.
         case speaker(Int, String)
         case wording(Int, String)
+
+        var displayOnly: Bool {
+            switch self {
+            case .alias, .title: true
+            default: false
+            }
+        }
     }
 
     struct SourceRevision: Codable, Sendable, Equatable {
@@ -167,6 +201,8 @@ struct ReviewRecord: Codable, Sendable {
     var notesEngine: String?
     var summarySources: [[String]] = []
     var overviewSources: [String] = []
+    var localNotesVersion: Int?
+    static let extractionVersion = 5
     var originalNotes: MeetingSummary?
     var originalStatus: String?
     var knownSpeakerIDs: [String]?
@@ -177,13 +213,29 @@ struct ReviewRecord: Codable, Sendable {
     var storageVersion: UUID?
     /// Optional for JSON written before v1.2. Preserve original readings for undo.
     var reviewItems: [SpeechReview]?
+    /// Display-only, scoped to this record. Raw speaker IDs remain the evidence.
+    var suggestedNames: [String:String]?
+    var nameOrigins: [String:String]?
+
+    var customTitle: String? {
+        for change in changes.reversed() {
+            guard case let .title(value) = change else { continue }
+            let text = value.trimmingCharacters(in:.whitespacesAndNewlines)
+            guard !text.isEmpty, text.count <= 100, text.unicodeScalars.count <= 256,
+                  text.rangeOfCharacter(from:.controlCharacters) == nil else { return nil }
+            return text
+        }
+        return nil
+    }
 
     var pendingReviews: [SpeechReview] {
+        guard let reviewItems, !reviewItems.isEmpty else { return [] }
+        guard !changes.isEmpty else { return reviewItems }
         let confirmed = Set(changes.compactMap { change -> String? in
             if case .confirmReview(let id) = change { return id }
             return nil
         })
-        return (reviewItems ?? []).filter { !confirmed.contains($0.id) }
+        return reviewItems.filter { !confirmed.contains($0.id) }
     }
 
     var sourceRevision: SourceRevision {
@@ -195,8 +247,13 @@ struct ReviewRecord: Codable, Sendable {
         // Pre-handoff diagnostic records carried only a fixed expected count.
         // New hosts always save an explicit array, including an empty one.
         let legacy = expected == 3 ? ["A","B","C"] : (expected == 2 ? ["A","B"] : [])
-        let candidates = original.map(\.person) + (knownSpeakerIDs ?? legacy)
-        return candidates.compactMap(ReviewLine.identity).filter { seen.insert($0).inserted }
+        var identifiers = [String]()
+        func include(_ key:String) {
+            if seen.insert(key).inserted, let identity = ReviewLine.identity(key) { identifiers.append(identity) }
+        }
+        for row in original { include(row.person) }
+        for key in knownSpeakerIDs ?? legacy { include(key) }
+        return identifiers
     }
 
     mutating func discardCurrentNotes() {
@@ -208,56 +265,168 @@ struct ReviewRecord: Codable, Sendable {
         notesEngine = nil
     }
 
-    var item: MeetingListItem {
-        let rows = view.lines
-        // The opening turns can contain a rejected proposal or a superseded due
-        // date. Keep them searchable only as words people actually said.
-        let notes = validated
-        func isClear(_ refs: [Int]) -> Bool {
-            !refs.isEmpty && refs.allSatisfy { index in
-                guard rows.indices.contains(index - 1) else { return false }
-                let line = rows[index-1]
-                return !line.uncertainWords && !line.voiceUnclear &&
+    typealias ResolvedView = (lines:[ReviewLine], names:[String:String], edited:Set<Int>, merged:[Int:String])
+
+    /// A single read of the current overlays and evidence for one display or
+    /// index pass. Never cached between revisions or serialized with a record.
+    struct Snapshot: Sendable {
+        private let record: ReviewRecord
+        let pendingReviews: [SpeechReview]
+        let view: ResolvedView
+        let validated: MeetingSummary?
+        private let blocked: Set<Int>
+        var speakerIDs: [String] { record.speakerIDs }
+
+        fileprivate init(_ record:ReviewRecord) {
+            self.record = record
+            let pending = record.pendingReviews
+            self.pendingReviews = pending
+            let resolved = record.makeView(pending:pending)
+            self.view = resolved
+            let notes = record.linkedSummary.map { record.redacted($0,lines:resolved.lines) }
+            self.validated = notes
+            self.blocked = Set((notes?.items ?? []).filter { $0.review || $0.dateNeedsReview == true }
+                .flatMap(\.evidence))
+        }
+
+        /// Keep the library, search, Ask Buddy and paired agents grounded in the same
+        /// reviewed transcript as the meeting page. Never synthesize across gaps.
+        var overviewPassages: [LocalBrief.DigestPassage] {
+            guard !record.isPartial, record.gaps.isEmpty else { return [] }
+            let lines = view.lines
+            return LocalBrief.sourceDigest(ReviewLine.turns(lines),items:validated?.items ?? []).filter { passage in
+                !passage.ids.isEmpty && passage.ids.allSatisfy { n in
+                    n > 0 && n <= lines.count && n <= record.original.count && lines[n-1].id == record.original[n-1].id
+                }
+            }
+        }
+        /// A short subject line should never displace a useful conclusion.
+        /// Keep up to two clear, independently cited details. Let the other
+        /// sections present decisions, actions and questions just once.
+        var displayPassages: [LocalBrief.DigestPassage]? {
+            guard let notes = validated else { return nil }
+            if notes.citedRows == [] { return overviewPassages }
+            guard notes.isTopicLead, let text = notes.plainOverview else { return nil }
+            let lead = MeetingSearchIndex.normalize(text)
+            let others = notes.items.filter { !$0.review }.map { (Set($0.evidence), MeetingSearchIndex.normalize($0.text)) }
+            let count = notes.items.contains { $0.category == "decision" && !$0.review } ? 1 : 2
+            var result = [LocalBrief.DigestPassage]()
+            for point in overviewPassages where clearEvidence(point.ids) {
+                let key = MeetingSearchIndex.normalize(point.text)
+                guard !key.isEmpty, key.count >= 12, !lead.contains(key),
+                      !others.contains(where: { sources, line in
+                          !sources.isDisjoint(with:point.ids) && !line.isEmpty &&
+                              (line.contains(key) || key.contains(line))
+                      }) else { continue }
+                result.append(point)
+                if result.count == count { break }
+            }
+            return result
+        }
+
+        func clearEvidence(_ ids:[Int]) -> Bool {
+            let rows = view.lines
+            return !ids.isEmpty && blocked.isDisjoint(with:ids) && ids.allSatisfy { n in
+                guard n > 0, n <= rows.count else { return false }
+                let line = rows[n-1]
+                return !line.uncertainWords && !line.voiceUnclear && !line.overlap &&
                     (line.reviewReason?.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty ?? true)
             }
         }
-        let accepted = (notes?.items ?? []).filter {
-            !isPartial && !$0.review && $0.dateNeedsReview != true && isClear($0.evidence)
+
+        fileprivate func item(passages:[LocalBrief.DigestPassage]? = nil, titleHint:String? = nil,
+                              updating:Bool = false) -> MeetingListItem {
+            let isPartial = record.isPartial, date = record.date, timeZone = record.timeZone
+            let rows = view.lines
+            // The opening turns can contain a rejected proposal or a superseded due
+            // date. Keep them searchable only as words people actually said.
+            let notes = validated
+            func isClear(_ refs: [Int]) -> Bool {
+                !refs.isEmpty && refs.allSatisfy { index in
+                    guard rows.indices.contains(index - 1) else { return false }
+                    let line = rows[index-1]
+                    return !line.uncertainWords && !line.voiceUnclear &&
+                        (line.reviewReason?.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty ?? true)
+                }
+            }
+            let accepted = (notes?.items ?? []).filter {
+                !isPartial && !$0.review && $0.dateNeedsReview != true && isClear($0.evidence)
+            }
+            let decision = accepted.first { $0.category.lowercased() == "decision" }
+            let tasks = accepted.filter { $0.category.lowercased() == "task" }
+            let citations = notes?.citedRows ?? []
+            let usable = !isPartial && isClear(citations) && blocked.isDisjoint(with:citations)
+            let overview = usable ? notes?.plainOverview : nil
+            // A disputed attribution can still have a recognizable subject.
+            // Only the topic is extracted. The preview keeps its stricter gate.
+            let title = record.customTitle ?? titleHint ?? MeetingTopic.title(overview:notes?.plainOverview, decision:decision?.text, task:tasks.first?.text,
+                rows:rows, blocked:blocked, date:date, timeZone:timeZone)
+            let preview: String
+            if notes?.isTopicLead == true, let outcome = decision?.text, !outcome.isEmpty && outcome != title {
+                preview = outcome
+            } else if let overview, !overview.isEmpty && overview != title {
+                preview = overview
+            } else if let outcome = decision?.text, !outcome.isEmpty && outcome != title {
+                preview = outcome
+            } else if let next = tasks.first(where: { $0.text != title }) {
+                preview = next.text
+            } else if citations.isEmpty, notes != nil,
+                      let excerpt = (passages ?? overviewPassages).first(where: { clearEvidence($0.ids) && $0.text != title }) {
+                preview = excerpt.text
+            } else if !blocked.isEmpty {
+                preview = "Needs review"
+            } else if notes == nil {
+                preview = updating ? "Updating notes…" : "Open transcript"
+            } else {
+                preview = ""
+            }
+            var identities = [Int:MeetingListItem.CombinedOwner]()
+            if !view.merged.isEmpty {
+                for task in tasks {
+                    guard let owner = task.owner else { continue }
+                    for id in task.evidence where rows[id-1].person == owner {
+                        identities[id] = .init(source:view.merged[id] ?? owner, target:owner)
+                    }
+                }
+            }
+            return MeetingListItem(id:record.id, date:date, duration:record.duration,
+                title:String(title.prefix(100)), isPartial:isPartial,
+                preview:String(preview.prefix(220)), timeZone:timeZone,
+                speakerCount:Set(rows.filter { !$0.voiceUnclear }.map(\.person)).count, combinedOwners:identities)
         }
-        let decision = accepted.first { $0.category.lowercased() == "decision" }
-        let tasks = accepted.filter { $0.category.lowercased() == "task" }
-        let title = decision?.text ?? tasks.first?.text ??
-            LocalBrief.cardQuestion(ReviewLine.turns(Array(rows.prefix(12)))) ?? "Meeting"
-        let citations = notes?.citedRows ?? []
-        let blocked = Set((notes?.items ?? []).filter { $0.review || $0.dateNeedsReview == true }
-                           .flatMap(\.evidence))
-        let usable = !isPartial && isClear(citations) && blocked.isDisjoint(with:citations)
-        let overview = usable ? notes?.plainOverview : nil
-        let preview: String
-        if let overview, !overview.isEmpty && overview != title {
-            preview = overview
-        } else if let next = tasks.first(where: { $0.text != title }) {
-            preview = next.text
-        } else if !blocked.isEmpty {
-            preview = "Needs review"
-        } else if notes == nil {
-            preview = "Open transcript"
-        } else {
-            preview = ""
-        }
-        return MeetingListItem(id:id, date:date, duration:duration,
-            title:String(title.prefix(100)), isPartial:isPartial,
-            preview:String(preview.prefix(220)), timeZone:timeZone,
-            speakerCount:Set(rows.filter { !$0.voiceUnclear }.map(\.person)).count)
     }
 
-    var view: (lines:[ReviewLine], names:[String:String], edited:Set<Int>) {
+    var snapshot: Snapshot { Snapshot(self) }
+    var item: MeetingListItem { snapshot.item() }
+    var overviewPassages: [LocalBrief.DigestPassage] {
+        guard !isPartial, gaps.isEmpty else { return [] }
+        return snapshot.overviewPassages
+    }
+    func clearEvidence(_ ids:[Int]) -> Bool { snapshot.clearEvidence(ids) }
+
+    var view: ResolvedView { makeView(pending:pendingReviews) }
+
+    private func makeView(pending:[SpeechReview]) -> ResolvedView {
+        var names = suggestedNames ?? [:]
+        guard !changes.isEmpty else {
+            return (SpeechReview.flagged(original,pending:pending),names,[],[:])
+        }
         var rows = original
-        let locations = Dictionary(rows.enumerated().map { ($0.element.id, $0.offset) },
-                                   uniquingKeysWith: { first, _ in first })
-        var names = [String:String]()
+        var touched = Set<Int>()
+        var merged = [Int:String]()
+        let needsLocations = changes.contains {
+            switch $0 {
+            case .turnVoice, .turnText, .verifyWording: true
+            default: false
+            }
+        }
+        let locations = needsLocations
+            ? Dictionary(rows.enumerated().lazy.map { ($0.element.id,$0.offset) },uniquingKeysWith:{ first,_ in first })
+            : [:]
         func assign(_ i: Int?, _ value: String) {
             guard let i, rows.indices.contains(i) else { return }
+            touched.insert(i)
+            merged[i+1] = nil
             rows[i].person = value
             rows[i].firstPass = nil
             rows[i].speakerConfirmed = value != "?"
@@ -267,22 +436,44 @@ struct ReviewRecord: Codable, Sendable {
         }
         func wording(_ i: Int?, _ text: String) {
             guard let i, rows.indices.contains(i) else { return }
+            touched.insert(i)
             rows[i].text = text
             rows[i].uncertainWords = false
             rows[i].reviewReason = rows[i].voiceUnclear ? "Speaker unconfirmed" : nil
         }
         for change in changes {
             switch change {
-            case let .alias(id,value): names[id] = value
+            case .title: break
+            case let .alias(id,value): names[id] = value.isEmpty ? nil : value
             case let .turnVoice(id,value): assign(locations[id],value)
+            case let .combineVoice(from,into):
+                guard from != into, ReviewLine.identity(from) != nil, ReviewLine.identity(into) != nil,
+                      rows.contains(where: { $0.person == into && !$0.voiceUnclear }) else { continue }
+                for i in rows.indices where rows[i].person == from && !rows[i].voiceUnclear {
+                    // Keep original speaker ID, uncertainty, words, timing
+                    // and profile eligibility independent of the new label.
+                    touched.insert(i)
+                    if merged[i+1] == nil { merged[i+1] = from }
+                    rows[i].person = into
+                    rows[i].speakerConfirmed = true
+                }
             case let .turnText(id,text): wording(locations[id],text)
+            case let .verifyWording(ids):
+                for id in ids {
+                    if let index = locations[id] {
+                        let current = rows[index].text
+                        wording(index,current)
+                    }
+                }
             case .confirmReview: break
             case let .speaker(i,value): assign(i,value)
             case let .wording(i,text): wording(i,text)
             }
         }
-        let edited = Set(rows.indices.filter { rows[$0] != original[$0] }.map { $0+1 })
-        return (SpeechReview.flagged(rows,pending:pendingReviews),names,edited)
+        // Restoring the original text or voice clears the edit marker.
+        // Speech disputes are applied afterwards, as before.
+        let edited = Set(touched.compactMap { rows[$0] == original[$0] ? nil : $0+1 })
+        return (SpeechReview.flagged(rows,pending:pending),names,edited,merged)
     }
 
     /// A displayed card resolves to this meeting, transcript version and exact
@@ -305,10 +496,15 @@ struct ReviewRecord: Codable, Sendable {
     /// Keep the verified reconciliation for local replay. On every outward
     /// surface, withhold the attribution and date of the entire affected card.
     var validated: MeetingSummary? {
-        guard var result = linkedSummary else { return nil }
-        let disputed = Set(view.lines.enumerated().compactMap { $0.element.uncertainWords ? $0.offset + 1 : nil })
-        guard !disputed.isEmpty else { return result }
-        for i in result.items.indices where !disputed.isDisjoint(with:result.items[i].evidence) {
+        guard let linkedSummary else { return nil }
+        return redacted(linkedSummary,lines:view.lines)
+    }
+
+    private func redacted(_ linked:MeetingSummary, lines:[ReviewLine]) -> MeetingSummary {
+        // linkedSummary already checked every evidence index and stable turn
+        // ID. The overlay never changes row order or length.
+        var result = linked
+        for i in result.items.indices where result.items[i].evidence.contains(where:{ lines[$0-1].uncertainWords }) {
             result.items[i].review = true
             result.items[i].owner = nil
             result.items[i].namedOwner = nil
@@ -317,6 +513,29 @@ struct ReviewRecord: Codable, Sendable {
             if result.items[i].category == "decision" { result.items[i].category = "review" }
         }
         return result
+    }
+
+    /// Rebuild only from this revision's final transcript. Never reuse a previous
+    /// revision's task, owner or date, or infer commitments across a gap.
+    @discardableResult
+    mutating func prepareLocalNotes() -> Bool {
+        guard !isPartial, gaps.isEmpty, !original.isEmpty,
+              let result = LocalBrief.quickSummary(ReviewLine.turns(view.lines)),
+              result.citedRows == [],
+              result.items.allSatisfy({ !$0.evidence.isEmpty &&
+                  Set($0.evidence).count == $0.evidence.count &&
+                  $0.evidence.allSatisfy { original.indices.contains($0-1) } })
+        else { return false }
+        summary = result
+        summaryRevision = revision
+        notesSource = sourceRevision
+        overviewSources = []
+        let stableIDs = original.map(\.id)
+        summarySources = result.items.map { entry in entry.evidence.map { stableIDs[$0-1] } }
+        notesState = "Key points and actions from the transcript"
+        notesEngine = "On-device transcript"
+        localNotesVersion = Self.extractionVersion
+        return true
     }
 
     /// Fail closed on corrupted evidence but preserve the original transcript.
@@ -331,10 +550,11 @@ struct ReviewRecord: Codable, Sendable {
             }
         }
         guard summary != nil else { return }
-        // Most reopened meetings still hold their initial machine output.
-        // Its semantic check above also covers the unchanged current text.
-        if changes.isEmpty, let originalNotes, linkedSummary == originalNotes { return }
-        guard let linked = linkedSummary,
+        // The baseline was just checked against the exact same turns. A
+        // display alias cannot change words, voice IDs or outstanding flags.
+        let current = linkedSummary
+        if let originalNotes, current == originalNotes, changes.allSatisfy(\.displayOnly) { return }
+        guard let linked = current,
               let reviewed = LocalBrief.validated(linked, against:ReviewLine.turns(view.lines)) else {
             discardCurrentNotes()
             notesState = "Notes unavailable. Retry on this device."
@@ -354,8 +574,16 @@ struct MeetingHistory {
     // controllers in this app. Nothing is stored alongside the meeting file.
     private static let writer = NSLock()
     let directory: URL
-    init(directory: URL = URL.applicationSupportDirectory.appending(path:"BuddyMeetings", directoryHint:.isDirectory)) {
+    // Custom stores may use a different notes provider. The phone's store
+    // always has transcript-based notes, even while inference is unavailable.
+    let localNotes: Bool
+    init() {
+        self.init(directory:URL.applicationSupportDirectory.appending(path:"BuddyMeetings", directoryHint:.isDirectory),
+                  localNotes:true)
+    }
+    init(directory: URL, localNotes: Bool = false) {
         self.directory = directory
+        self.localNotes = localNotes
     }
     private func file(_ id: UUID) -> URL {
         directory.appendingPathComponent(id.uuidString).appendingPathExtension("json")
@@ -414,8 +642,18 @@ struct MeetingHistory {
         return record
     }
     func load(_ id: UUID) throws -> ReviewRecord {
-        var record = try read(id)
+        checked(try read(id))
+    }
+    private func checked(_ stored: ReviewRecord) -> ReviewRecord {
+        var record = stored
         record.checkStoredNotes()
+        // Recompute old excerpt-only and interrupted sessions in memory. A
+        // read never writes to disk or invalidates another scene's save token.
+        if localNotes, record.summary?.plainOverview == nil,
+           record.notesEngine != "On-device transcript" || record.summary == nil ||
+           record.localNotesVersion != ReviewRecord.extractionVersion {
+            record.prepareLocalNotes()
+        }
         return record
     }
     func recent() throws -> (items:[MeetingListItem], unreadable:Int) {
@@ -423,14 +661,44 @@ struct MeetingHistory {
         return (result.items.map(\.item), result.unreadable)
     }
     func records() throws -> (items:[ReviewRecord], unreadable:Int) {
-        guard FileManager.default.fileExists(atPath:directory.path) else { return ([],0) }
-        let urls = try FileManager.default.contentsOfDirectory(at:directory,includingPropertiesForKeys:nil,options:.skipsHiddenFiles)
-        var errors = 0
-        let items = urls.compactMap { url -> ReviewRecord? in
-            guard url.pathExtension == "json", let id = UUID(uuidString:url.deletingPathExtension().lastPathComponent) else { return nil }
-            do { return try load(id) } catch { errors += 1; return nil }
+        let pending = try readQueue(cancellable:false)
+        return (pending.items.reversed().map(checked),pending.unreadable)
+    }
+
+    /// Read each saved file once. Only the actual meeting date gives the
+    /// right order after imports, edits and renames. Unchecked notes never
+    /// leave this store, even during a progressive library scan.
+    private func readQueue(cancellable:Bool) throws -> (items:[ReviewRecord], unreadable:Int) {
+        let urls: [URL]
+        do {
+            urls = try FileManager.default.contentsOfDirectory(at:directory,includingPropertiesForKeys:nil,options:.skipsHiddenFiles)
+        } catch let e as CocoaError where e.code == .fileReadNoSuchFile || e.code == .fileNoSuchFile {
+            return ([],0)
         }
-        return (items.sorted { $0.date > $1.date },errors)
+        var items = [ReviewRecord]()
+        var errors = 0
+        for url in urls {
+            if cancellable { try Task.checkCancellation() }
+            guard url.pathExtension == "json", let id = UUID(uuidString:url.deletingPathExtension().lastPathComponent) else { continue }
+            do { items.append(try read(id)) }
+            catch let e as CocoaError where e.code == .fileReadNoSuchFile || e.code == .fileNoSuchFile {
+                // A deletion may race the directory listing.
+                continue
+            } catch { errors += 1 }
+        }
+        items.sort { $0.date == $1.date ? $0.id.uuidString > $1.id.uuidString : $0.date < $1.date }
+        return (items,errors)
+    }
+
+    /// Stream validated revisions newest first and release their raw rows
+    /// as each immutable index takes their place. No sidecar data is stored.
+    func scanRecords(_ accept: (ReviewRecord, Bool) async throws -> Void) async throws -> Int {
+        var queue = try readQueue(cancellable:true)
+        while let next = queue.items.popLast() {
+            try Task.checkCancellation()
+            try await accept(checked(next),queue.items.isEmpty)
+        }
+        return queue.unreadable
     }
     func remove(_ id: UUID) throws {
         Self.writer.lock()
@@ -464,9 +732,35 @@ struct MeetingSearchHit: Identifiable, Equatable, Sendable {
     let source: ReviewRecord.SourceRevision
     var dateMatch: MeetingDateMatch? = nil
 
-    var duePrecision: MeetingDue.Precision {
-        guard kind == .actions, let entry else { return .unknown }
-        return MeetingDue.precision(for:entry,anchor:meeting.date,timeZone:meeting.timeZone)
+    // Resolve once during indexing. The inbox can be refreshed many times
+    // as statuses change, and the spoken deadline belongs to this revision.
+    let duePrecision: MeetingDue.Precision
+    let homeDeadline: Date?
+
+    init(id:String, meeting:MeetingListItem, kind:MeetingSearchKind, title:String, detail:String,
+         turnIDs:[String], entry:SummaryEntry?, ownerName:String?, dueDate:Date?,
+         source:ReviewRecord.SourceRevision, dateMatch:MeetingDateMatch? = nil) {
+        self.id = id
+        self.meeting = meeting
+        self.kind = kind
+        self.title = title
+        self.detail = detail
+        self.turnIDs = turnIDs
+        self.entry = entry
+        self.ownerName = ownerName
+        self.source = source
+        self.dateMatch = dateMatch
+        if kind == .actions, let entry {
+            duePrecision = MeetingDue.precision(for:entry,anchor:meeting.date,timeZone:meeting.timeZone)
+        } else { duePrecision = .unknown }
+        self.dueDate = dueDate ?? duePrecision.date
+        // Only Up next uses the end of a floating day. An untimed "today"
+        // must not displace an imminent clock, or change a calendar export.
+        if case .day(let day) = duePrecision, let zone = TimeZone(identifier:meeting.timeZone) {
+            var calendar = Calendar(identifier:.gregorian)
+            calendar.timeZone = zone
+            homeDeadline = calendar.dateInterval(of:.day,for:day)?.end ?? day
+        } else { homeDeadline = self.dueDate }
     }
 
     var dateMatchLabel: String? {
@@ -503,15 +797,7 @@ enum MeetingDue {
         }
     }
 
-    fileprivate static let weekdays: [[String]] = [
-        ["sunday","ravivar","raviwar","ravivaar","raviwaar","रविवार"],
-        ["monday","somvar","somwar","somvaar","somwaar","सोमवार"],
-        ["tuesday","mangalvar","mangalwar","mangalvaar","mangalwaar","मंगलवार"],
-        ["wednesday","budhvar","budhwar","budhvaar","budhwaar","बुधवार"],
-        ["thursday","guruvar","guruwar","guruvaar","guruwaar","गुरुवार"],
-        ["friday","shukravar","shukrawar","shukravaar","shukrawaar","शुक्रवार"],
-        ["saturday","shanivar","shaniwar","shanivaar","shaniwaar","शनिवार"]
-    ]
+    fileprivate static let weekdays = LocalBrief.weekdays
 
     static func date(for entry: SummaryEntry, anchor: Date, timeZone: String) -> Date? {
         precision(for:entry,anchor:anchor,timeZone:timeZone).date
@@ -522,14 +808,20 @@ enum MeetingDue {
               let zone = TimeZone(identifier:timeZone) else { return .unknown }
         var cal = Calendar(identifier:.gregorian)
         cal.timeZone = zone
-        let parts = due.lowercased().split(whereSeparator:\.isWhitespace).map(String.init)
+        var parts = due.lowercased().split(whereSeparator:\.isWhitespace).map(String.init)
+        if parts.starts(with:["day","after","tomorrow"]) {
+            parts.replaceSubrange(0..<3,with:["day after tomorrow"])
+        } else if parts.count > 1 && ["this","इस"].contains(parts[0]) &&
+            weekdays.contains(where: { $0.contains(parts[1]) }) {
+            parts.removeFirst()
+        }
         guard let word = parts.first else { return .unknown }
         let base = cal.startOfDay(for:anchor)
         let day: Date
         if ["today","aaj","आज","tonight"].contains(word) {
             day = base
-        } else if word == "tomorrow" {
-            guard let tomorrow = cal.date(byAdding:.day,value:1,to:base) else { return .unknown }
+        } else if word == "tomorrow" || word == "day after tomorrow" {
+            guard let tomorrow = cal.date(byAdding:.day,value:word == "tomorrow" ? 1 : 2,to:base) else { return .unknown }
             day = tomorrow
         } else if let weekday = weekdays.firstIndex(where:{ $0.contains(word) }) {
             let distance = (weekday + 1 - cal.component(.weekday,from:base) + 7) % 7
@@ -550,6 +842,16 @@ enum MeetingDue {
             clockWords = clockWords.dropFirst()
         }
         guard !clockWords.isEmpty else { return .day(day) }
+        // A stated part of the day or “पाँच बजे” without AM/PM is
+        // useful for sorting, but cannot create a clock appointment.
+        if let spoken = LocalBrief.spokenTime(clockWords) {
+            guard let suffix = spoken.suffix else { return .day(day) }
+            let minutes = spoken.minute.map { String(format:":%02d",$0) } ?? ""
+            clockWords = [String(spoken.hour) + minutes + suffix]
+        } else if let start = clockWords.first, LocalBrief.spokenPeriods.contains(start) {
+            if clockWords.count == 1 { return .day(day) }
+            clockWords = clockWords.dropFirst()
+        }
         // Never turn separate numbers into a single time. Only a meridiem
         // or an explicit o'clock suffix may be joined to an hour.
         let suffixes = ["am","pm","a.m.","p.m.","a.m","p.m","o’clock","o'clock"]
@@ -616,25 +918,58 @@ extension MeetingActionGroup {
 
 /// One in-memory index per current saved meeting. No search text, voice keys,
 /// draft captions or second copy of the history is written to a separate store.
-struct MeetingSearchIndex {
-    struct Document {
+struct MeetingSearchIndex: Sendable {
+    struct Document: Sendable {
         let hit: MeetingSearchHit
         let title: String
         let body: String
+        let ascii: Bool
+
+        init(hit:MeetingSearchHit, title:String, body:String) {
+            self.hit = hit
+            self.title = title
+            self.body = body
+            // The normalized body always includes the normalized title.
+            self.ascii = body.utf8.allSatisfy { $0 < 128 }
+        }
 
         func score(_ phrase: String, terms: [String]) -> Int? {
             guard !phrase.isEmpty else { return 0 }
             if title == phrase { return 6 }
             if title.hasPrefix(phrase) { return 5 }
-            if title.contains(phrase) { return 4 }
-            if terms.allSatisfy({ title.contains($0) }) { return 3 }
-            if body.contains(phrase) { return 2 }
-            return terms.allSatisfy({ body.contains($0) }) ? 1 : nil
+            // Literal matching is sufficient only for normalized ASCII.
+            // Keep Unicode grapheme matching for all other text.
+            let literal = ascii && phrase.utf8.allSatisfy { $0 < 128 }
+            func contains(_ text:String, _ query:String) -> Bool {
+                literal ? text.range(of:query,options:.literal) != nil : text.contains(query)
+            }
+            if contains(title,phrase) { return 4 }
+            let single = terms.count == 1 && terms[0] == phrase
+            if !single && terms.allSatisfy({ contains(title,$0) }) { return 3 }
+            if hit.kind == .people { return nil }
+            if contains(body,phrase) { return 2 }
+            return !single && terms.allSatisfy({ contains(body,$0) }) ? 1 : nil
         }
     }
     let meeting: MeetingListItem
     let documents: [Document]
     let group: MeetingActionGroup?
+    // Reuse only on the matching saved meeting screen. These are the source
+    // excerpts, including ones that may still need review. Only clear evidence
+    // can enter searchable overview documents below.
+    private(set) var storageVersion: UUID?
+
+    /// The initial write and timing-only updates change the file token, but
+    /// never the text, people or notes used by the index.
+    func savedCopy(version: UUID?) -> Self {
+        var copy = self
+        copy.storageVersion = version
+        return copy
+    }
+    let overviewPassages: [LocalBrief.DigestPassage]?
+    // These remain notes in search and exports until verified. The phone can
+    // show them in Actions without promoting a disputed deadline or speaker.
+    let suggestions: [MeetingSearchHit]
 
     func contains(_ previous: MeetingSearchHit) -> Bool {
         documents.contains { doc in
@@ -655,25 +990,63 @@ struct MeetingSearchIndex {
         return folded.split { !$0.isLetter && !$0.isNumber }.joined(separator:" ")
     }
 
+    /// A transcript edit invalidates all derived text until the new version
+    /// has been checked. Never carry the old title, tasks or excerpts forward.
+    init(pendingEdit record: ReviewRecord) {
+        self.init(record, updating:true, reuse:nil, title:nil)
+    }
+
+    /// A display-only overlay does not change the words, voice IDs or evidence.
+    /// Rebuild the searchable labels and source revision, not the same excerpts.
+    init(displayEdit record: ReviewRecord, previous: MeetingSearchIndex, alias:Bool) {
+        let sameFile = previous.meeting.id == record.id && previous.storageVersion != nil &&
+            previous.storageVersion == record.storageVersion
+        self.init(record, updating:false, reuse:sameFile ? previous.overviewPassages : nil,
+                  title:sameFile && alias ? previous.meeting.title : nil)
+    }
+
     init(_ record: ReviewRecord) {
-        let item = record.item
+        self.init(record, updating:false, reuse:nil, title:nil)
+    }
+
+    private init(_ record: ReviewRecord, updating:Bool, reuse:[LocalBrief.DigestPassage]?, title:String?) {
+        let snapshot = record.snapshot
+        let pending = updating && snapshot.validated == nil
+        let passages = pending ? nil : (reuse ?? snapshot.displayPassages)
+        self.overviewPassages = passages
+        self.storageVersion = record.storageVersion
+        let hint = pending ? MeetingTopic.dateTitle(record.date, timeZone:record.timeZone) : title
+        let item = snapshot.item(passages:passages,titleHint:hint,updating:pending)
         self.meeting = item
-        let view = record.view, lines = view.lines
-        var docs = [Document](), tasks = [MeetingSearchHit]()
-        let ids = record.speakerIDs
+        let view = snapshot.view, lines = view.lines
+        var docs = [Document](), tasks = [MeetingSearchHit](), suggestions = [MeetingSearchHit]()
+        let ids = snapshot.speakerIDs
+        docs.reserveCapacity(1 + lines.count + ids.count + (snapshot.validated?.items.count ?? 0))
+        let meetingKey = item.id.uuidString, source = record.sourceRevision
+        var speakerKeys = [String:String]()
         let labels = Dictionary(uniqueKeysWithValues:ids.enumerated().map {
             ($0.element,view.names[$0.element] ?? "Speaker \($0.offset+1)")
         })
         func add(_ kind: MeetingSearchKind, key: String, title: String, detail: String, turnIDs: [String],
-                 entry: SummaryEntry? = nil, owner: String? = nil, date: Date? = nil) {
-            let hit = MeetingSearchHit(id:"\(item.id.uuidString)/\(kind.rawValue)/\(key)",meeting:item,kind:kind,
-                title:title,detail:detail,turnIDs:turnIDs,entry:entry,ownerName:owner,dueDate:date,source:record.sourceRevision)
+                 entry: SummaryEntry? = nil, owner: String? = nil) {
+            let hit = MeetingSearchHit(id:"\(meetingKey)/\(kind.rawValue)/\(key)",meeting:item,kind:kind,
+                title:title,detail:detail,turnIDs:turnIDs,entry:entry,ownerName:owner,dueDate:nil,source:source)
             let titleKey = Self.normalize(title)
             // A name merely spoken in a transcript or its title is never
             // indexed as a participant or linked to a different person's voice.
-            let body = kind == .people ? titleKey : titleKey+" "+Self.normalize(detail)
+            let body: String
+            if kind == .people {
+                body = titleKey
+            } else if kind == .transcript {
+                let detailKey = speakerKeys[detail] ?? Self.normalize(detail)
+                speakerKeys[detail] = detailKey
+                body = titleKey+" "+detailKey
+            } else {
+                body = titleKey+" "+Self.normalize(detail)
+            }
             docs.append(Document(hit:hit,title:titleKey,body:body))
             if kind == .actions { tasks.append(hit) }
+            if kind == .notes, entry?.isActionCandidate == true, !turnIDs.isEmpty { suggestions.append(hit) }
         }
         add(.meetings,key:"meeting",title:item.title,detail:item.preview,turnIDs:[])
         var participating = [String:[String]]()
@@ -684,7 +1057,14 @@ struct MeetingSearchIndex {
             guard let name = labels[id], let sources = participating[id] else { continue }
             add(.people,key:"speaker-\(i)",title:name,detail:item.title,turnIDs:sources)
         }
-        if let summary = record.validated {
+        // With a generated lead these details are already searchable as
+        // transcript rows. Avoid counting the same point as a second summary.
+        let excerptNotes = snapshot.validated?.citedRows == [] ? passages : nil
+        for passage in excerptNotes ?? [] where snapshot.clearEvidence(passage.ids) {
+            add(.notes,key:"passage-\(passage.id)",title:passage.text,detail:"Overview",
+                turnIDs:passage.ids.map { lines[$0-1].id })
+        }
+        if let summary = snapshot.validated {
             if let overview = summary.plainOverview {
                 add(.notes,key:"summary",title:overview,detail:"Summary",turnIDs:record.overviewSources)
             }
@@ -698,9 +1078,8 @@ struct MeetingSearchIndex {
                 let assignee = entry.namedOwner ?? entry.owner.flatMap { participating[$0] == nil ? nil : labels[$0] }
                 if clear, entry.category == "task", let owner = assignee, !owner.isEmpty {
                     let wording = [owner,entry.due ?? "No date"].joined(separator:" · ")
-                    let due = MeetingDue.date(for:entry,anchor:item.date,timeZone:item.timeZone)
                     add(.actions,key:"task-\(i)",title:entry.text,detail:wording,turnIDs:sources,
-                        entry:entry,owner:owner,date:due)
+                        entry:entry,owner:owner)
                     if entry.namedOwner != nil {
                         add(.people,key:"assigned-\(i)",title:owner,detail:"Assigned task · "+entry.text,turnIDs:sources)
                     }
@@ -712,11 +1091,12 @@ struct MeetingSearchIndex {
         }
         for row in lines where !row.text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty {
             let person = row.voiceUnclear ? nil : labels[row.person]
-            let missing = ReviewLine.identity(row.person) == nil ? "Unidentified" : "Speaker unconfirmed"
-            let description = (person ?? missing) + (row.uncertainWords ? " · Check wording" : "")
+            let label = person ?? (ReviewLine.identity(row.person) == nil ? "Unidentified" : "Speaker unconfirmed")
+            let description = label + (row.uncertainWords ? " · Check wording" : "")
             add(.transcript,key:row.id,title:row.text,detail:description,turnIDs:[row.id])
         }
         self.documents = docs
+        self.suggestions = suggestions
         let sorted = tasks.enumerated().sorted {
             let a = $0.element.dueDate, b = $1.element.dueDate
             if a == b { return $0.offset < $1.offset }
@@ -779,6 +1159,20 @@ enum MeetingDateQuery {
         self = .date(year:year,month:m+1,day:day)
     }
 
+    /// A search runs in the original time zone of each meeting. Refresh
+    /// when the first relevant calendar rolls over, including 23/25h days.
+    /// Absolute dates are stable and need no wakeup.
+    func nextRefresh(reference: Date, timeZones: Set<String>) -> Date? {
+        if case .date(.some, _, _) = self { return nil }
+        return timeZones.compactMap { name -> Date? in
+            guard let zone = TimeZone(identifier:name) else { return nil }
+            var cal = Calendar(identifier:.gregorian)
+            cal.timeZone = zone
+            guard let end = cal.dateInterval(of:.day, for:reference)?.end, end > reference else { return nil }
+            return end
+        }.min()
+    }
+
     func interval(reference: Date, timeZone: String) -> DateInterval? {
         guard let zone = TimeZone(identifier:timeZone) else { return nil }
         var cal = Calendar(identifier:.gregorian)
@@ -820,5 +1214,184 @@ extension MeetingSearchHit {
             return .due(dueDate)
         default: return nil
         }
+    }
+}
+
+
+import NaturalLanguage
+
+/// Display-only. Recompute from the current revision, including older saved meetings.
+enum MeetingTopic {
+    // Keep dates, status words, greetings and boilerplate out of the subject.
+    private static let ignored: Set<String> = Set("""
+        monday tuesday wednesday thursday friday saturday sunday today tomorrow yesterday tonight
+        january february march april may june july august september october november december
+        am pm time week month year day morning afternoon evening night noon next last date deadline
+        kal aaj aajkal subah shaam baje tak ko ka ki ke main hai haan nahi और आज कल
+        meeting group discussion conversation participants topic people guys gang everyone
+        recording record audio transcript summary excerpts speaker unidentified review unavailable
+        thanks thank hello hey hi okay ok alright good test testing stop start thing things nothing
+        something stuff work update updates issue issues plans decision decisions steps
+        discuss discussed discussing talk talking somebody someone actually basically literally really
+        yeah yes sure cool great fine exactly probably maybe definitely kind bit lot
+        question questions idea ideas part point reply thread email
+        approved agreed decided final confirmed cancelled canceled tentative pending dropped rejected
+        """.split(whereSeparator: \.isWhitespace).map(String.init))
+        .union(MeetingDue.weekdays.flatMap { $0 })
+
+    private static let regionalFiller = ignored.union("""
+        aajkal kal parso parson pehle maine hum mujhe mera meri ham humara hoon hun kar karke karo hua hui gaya
+        gayi gai ho hai hain is iska us ye yeh woh jo par pe ke liye se ko mein mai aur ki kya kaun abhi
+        liya diya karna karni karne karenge bol bhej le lay de dena karte baat karein baje subah dopahar
+        paanch panch das shaam sham raat ek do teen chaar chhe saat aath nau gyarah barah haan ha nahi nahin
+        nhi toh agar shayad kab phir please thank humein hamein namaste taiyar tay pakka confirm approval approve
+        aap tum badle jagah book call share send submit ready check prepare fix
+        this that yes there team we have our can tomorrow the a an will i need to from for by not if should and or
+        be ordering going asked there would probably maybe shall once said has before who make soon only at was
+        करते है हैं था थे किया करना करनी करने कर करेंगे करें से भी हाँ हां नहीं क्या कौन कोई चाहिए होना वाला वाली
+        एक दो तीन चार पाँच पांच छह सात आठ नौ दस ग्यारह बारह बजे तक को का के की आज कल परसों इस अगले शाम सुबह दोपहर रात
+        मैं में तुम आप लिए पर अब हम हमारी अपनी पहले चलो नमस्ते अभी मुझे मिला मिल गई गया है भेज दे ले हो यह वह हमने
+        पक्का तय बात दी दिया लिया हूँ हूं फिर नहीं शायद अगर नाम मेरा अच्छा धन्यवाद ठीक मंजूरी मंज़ूरी मंजूर मंज़ूर
+        जगह बजाय बदले बैठ कर जमा कुछ जी क्या क्यों कभी करेंगे सकते सकती बुक मिल गया है
+        """.split(whereSeparator: \.isWhitespace).map(String.init))
+    private static let regional = #"(?i)[\p{Devanagari}]|\b(?:ke liye|aaj hum|hai|hain|kaun|nahi|karung[ai]|bhejung[ai]|dung[ai]|shaam|subah|tak|hoon)\b"#
+
+    /// English part-of-speech tagging treats most Hindi words as names.
+    /// Prefer an explicitly introduced subject and otherwise keep a short
+    /// contiguous phrase around the task or decision, in its own script.
+    private static func regionalSubject(_ text: String, introductionOnly: Bool = false) -> String? {
+        guard text.range(of:regional, options:.regularExpression) != nil else { return nil }
+        let cues = [
+            #"(?i)(?:^|[.!?।]\s+)(?:आज हम|हम|aaj hum|aaj ham)\s+([^.!?।,]{2,54}?)(?=\s+(?:पर|के बारे में|pe|par|ke baare mein)\s+(?:बात|चर्चा|baat|discuss))"#,
+            #"(?i)(?:^|[.!?।]\s+)(?:आज |aaj )?([^.!?।,]{2,54}?)(?=\s+(?:के लिए|ke liye|के बारे में|ke baare mein)\b)"#
+        ]
+        for pattern in cues {
+            if let match = try? NSRegularExpression(pattern:pattern).firstMatch(in:text,range:NSRange(text.startIndex...,in:text)),
+               let span = Range(match.range(at:1),in:text) {
+                let subject = text[span]
+                let tokens = subject.lowercased().split(separator:" ").map(String.init)
+                if (1...6).contains(tokens.count), tokens.contains(where: { !regionalFiller.contains($0) }),
+                   tokens.allSatisfy({ !ignored.contains($0) && !$0.contains(where:\.isNumber) }),
+                   !regionalFiller.contains(tokens.first ?? "") {
+                    return subject.prefix(1).uppercased() + subject.dropFirst()
+                }
+            }
+        }
+        guard !introductionOnly else { return nil }
+        let verb = #"(?i)(?:[a-z]+(?:u|oo)ng[ai]|[\p{Devanagari}\p{M}]+(?:ू|ऊ)[ंँ]ग[ाी])$"#
+        var best = [String](), phrase = [String]()
+        func finish() {
+            if phrase.count > best.count, phrase.count <= 5 { best = phrase }
+            phrase.removeAll(keepingCapacity:true)
+        }
+        let clauses = text.split(whereSeparator: { ".?!।".contains($0) })
+        for clause in clauses.prefix(10) {
+            if clause.range(of:#"(?i)^\s*(?:मेरा नाम|mera naam|(?:मैं|main|mein) [^,]{1,32} (?:हूँ|हूं|hoon|hun)$)"#, options:.regularExpression) != nil { continue }
+            for piece in clause.split(whereSeparator: \.isWhitespace) {
+                let token = piece.trimmingCharacters(in:.punctuationCharacters)
+                if token.isEmpty || !token.allSatisfy(\.isLetter) || regionalFiller.contains(token.lowercased()) ||
+                    token.range(of:verb, options:.regularExpression) != nil { finish() }
+                else { phrase.append(token) }
+                if piece.last?.isPunctuation == true { finish() }
+            }
+            finish()
+            if best.count > 1 { break }
+        }
+        let result = best.joined(separator:" ")
+        guard (2...48).contains(result.count) else { return nil }
+        return result.prefix(1).uppercased() + result.dropFirst()
+    }
+
+    /// Extract a subject, never an instruction or a claim about the result.
+    /// A generated phrase must also occur verbatim in the current transcript.
+    private static func subject(_ text: String, supportedBy rows: [ReviewLine]? = nil) -> String? {
+        guard !text.isEmpty else { return nil }
+        if text.range(of:regional, options:.regularExpression) != nil {
+            guard let phrase = regionalSubject(text),
+                  rows?.contains(where: { $0.text.localizedCaseInsensitiveContains(phrase) }) != false else { return nil }
+            return phrase
+        }
+        let tagger = NLTagger(tagSchemes: [.lexicalClass])
+        tagger.string = text
+        let range = text.startIndex..<text.endIndex
+        tagger.setLanguage(.english, range: range)
+        var words = [String]()
+        var seen = Set<String>()
+        var single: String?
+        var best: String?
+        var previous = ""
+        var explicitSubject = false
+        var endsInNoun = false
+        func finish() {
+            defer { words.removeAll(keepingCapacity: true); endsInNoun = false }
+            guard endsInNoun, (1...5).contains(words.count) else { return }
+            let phrase = words.joined(separator: " ")
+            guard (3...48).contains(phrase.count), phrase.lowercased() != "team" else { return }
+            if let rows {
+                let pattern = #"(?i)\b"# + NSRegularExpression.escapedPattern(for: phrase) + #"\b"#
+                guard rows.contains(where: { $0.text.range(of: pattern, options: .regularExpression) != nil }) else { return }
+            }
+            let display = phrase.prefix(1).uppercased() + phrase.dropFirst()
+            if words.count > 1 { best = display }
+            else if single == nil, rows != nil || explicitSubject || !seen.insert(phrase.lowercased()).inserted {
+                single = display
+            }
+        }
+        tagger.enumerateTags(in: range, unit: .word, scheme: .lexicalClass, options: [.omitWhitespace]) { tag, span in
+            let word = text[span].trimmingCharacters(in: .punctuationCharacters)
+            let key = word.lowercased()
+            let followsTopicCue = ["discuss", "discussed", "discussing", "about"].contains(previous)
+            // Some nouns, e.g. "quote" in "supplier quote", are also verbs.
+            let noun = tag == .noun || tag == .otherWord || (!words.isEmpty && key == "quote")
+                || (key.hasSuffix("ing") && (followsTopicCue || previous == "on"))
+            if (noun || tag == .adjective), !ignored.contains(key), word.allSatisfy(\.isLetter), !word.isEmpty {
+                if words.isEmpty { explicitSubject = followsTopicCue }
+                words.append(word)
+                endsInNoun = noun
+            } else {
+                finish()
+            }
+            previous = key
+            return best == nil
+        }
+        if best == nil { finish() }
+        return best ?? single
+    }
+
+    static func title(overview:String?, decision:String?, task:String?, rows:[ReviewLine], blocked:Set<Int>, date:Date, timeZone:String) -> String {
+        // A spoken introduction ("For the …, I'll …") names the meeting.
+        // Confirming the first task should not rename it to that task's object.
+        for row in rows.prefix(3) {
+            let intro = String(row.text.prefix(240))
+            if let topic = regionalSubject(intro, introductionOnly:true) { return topic }
+            if let range = intro.range(of:#"(?i)(?:^|[.!,]\s+)(?:for|about|regarding|let['’]s discuss|today we['’]re discussing)\s+(?:the\s+)?[\p{L} -]{3,55}(?=[,.:])"#,options:.regularExpression),
+               let topic = subject(String(intro[range])) { return topic }
+        }
+        if let overview, let topic = subject(overview, supportedBy: rows) { return topic }
+        if rows.count >= 24 || rows.lazy.map({ $0.text.utf8.count }).reduce(0,+) > 2_800 {
+            // The first sentence in a long recording may be a greeting or a
+            // side issue. Prefer a recurring phrase over an incidental task.
+            let clean = LocalBrief.cleanTurns(ReviewLine.turns(rows))
+            if let repeated = LocalBrief.recurringSubjects(clean).first {
+                return repeated.text.prefix(1).uppercased() + repeated.text.dropFirst()
+            }
+        }
+        if let decision, let topic = subject(decision,supportedBy:rows) { return topic }
+        if let task, let topic = subject(task,supportedBy:rows) { return topic }
+        let safe = rows.prefix(40).enumerated().filter { !blocked.contains($0.offset+1) && !$0.element.uncertainWords }.map(\.element)
+        if let question = LocalBrief.cardQuestion(ReviewLine.turns(Array(safe.prefix(12)))),
+           subject(question) != nil { return question }
+        // Speech revisions can flag every turn, or split one sentence across
+        // speakers. Use only the visible words, never private alternate readings.
+        let excerpt = rows.prefix(48).map { $0.text.prefix(400) }.joined(separator:" ")
+        if let topic = subject(String(excerpt.prefix(1800))) { return topic }
+        return dateTitle(date,timeZone:timeZone)
+    }
+
+    static func dateTitle(_ date:Date, timeZone:String) -> String {
+        let formatter = DateFormatter()
+        formatter.timeZone = TimeZone(identifier:timeZone) ?? .current
+        formatter.setLocalizedDateFormatFromTemplate("dMMMjmm")
+        return formatter.string(from:date)
     }
 }

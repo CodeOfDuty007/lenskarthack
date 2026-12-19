@@ -55,6 +55,13 @@ public struct FinalTextBuilder {
     /// no comparison evidence.
     public static func build(final: [RecognizedToken], drafts: [RecognizedToken],
                              captureDurationMS: Int) -> FinalText {
+        build(final: final, drafts: drafts, captureDurationMS: captureDurationMS, checkCancellation: {})
+    }
+
+    package static func build(final: [RecognizedToken], drafts: [RecognizedToken],
+                              captureDurationMS: Int, previewWindows: [Range<Int>] = [],
+                              checkCancellation: () throws -> Void) rethrows -> FinalText {
+        try checkCancellation()
         let orderedFinal = ordered(final)
         let dropped = final.count - orderedFinal.count
         let words = orderedFinal.enumerated().map { index, token in
@@ -66,28 +73,75 @@ public struct FinalTextBuilder {
             return FinalText(words: words, droppedWhitespaceTokenCount: dropped, disputes: [])
         }
         let capture = 0..<max(0, captureDurationMS)
-        let changes = RecognitionReview.disputes(draft: draft, final: orderedFinal)
-        let disputes = changes.map { change in
-            let affected = change.affectedRange(in: draft)
-            return RecognitionDispute(
-                wordIDs: words[affected].map(\.id),
-                draftReading: reading(change.draft),
-                finalReading: reading(change.final),
-                categories: change.kinds,
-                recheckWindow: ContextRecheck.window(for: change, draft: draft, final: orderedFinal,
-                                                     capture: capture)
-            )
+        // The final decoder also hears speech recorded while captions were
+        // hidden. Never compare across that hole or classify a whole unseen
+        // date, name or negation as an argument with a visible caption.
+        let runs = comparisonRuns(draft: draft, final: orderedFinal, windows: previewWindows)
+        var disputes = [RecognitionDispute]()
+        for (before, after) in runs where !before.isEmpty {
+            try checkCancellation()
+            let left = before == draft.indices ? draft : Array(draft[before])
+            let right = after == orderedFinal.indices ? orderedFinal : Array(orderedFinal[after])
+            let changes = try RecognitionReview.disputes(draft: left, final: right,
+                                                         checkCancellation: checkCancellation)
+            var readings = ContextRecheck.Readings(draft: left, final: right)
+            for change in changes {
+                try checkCancellation()
+                let local = change.affectedRange(in: left)
+                let affected = (after.lowerBound + local.lowerBound)..<(after.lowerBound + local.upperBound)
+                disputes.append(RecognitionDispute(
+                    wordIDs: words[affected].map(\.id),
+                    draftReading: reading(change.draft),
+                    finalReading: reading(change.final),
+                    categories: change.kinds,
+                    recheckWindow: readings.window(for: change, capture: capture)
+                ))
+            }
         }
         return FinalText(words: words, droppedWhitespaceTokenCount: dropped, disputes: disputes)
     }
 
+    /// Match each decoded window to contiguous ranges of the same ordered
+    /// arrays used for the transcript. Only exclude a token if its measured
+    /// bounds put it outside the window. Preserve boundary overlaps, unknown
+    /// timestamps and every draft. No clock evidence means a full comparison.
+    private static func comparisonRuns(draft: [RecognizedToken], final: [RecognizedToken],
+                                       windows: [Range<Int>]) -> [(Range<Int>,Range<Int>)] {
+        let full = [(draft.indices,final.indices)]
+        guard !windows.isEmpty, !final.isEmpty else { return full }
+        if windows.count == 1, let first = windows.first, first.lowerBound == 0,
+           let end = final.last?.interval?.lowerBound, end < first.upperBound { return full }
+        func slices(_ tokens: [RecognizedToken]) -> [Range<Int>] {
+            var cursor = 0
+            return windows.map { window in
+                while cursor < tokens.count, let time = tokens[cursor].interval,
+                      time.upperBound <= window.lowerBound { cursor += 1 }
+                let start = cursor
+                while cursor < tokens.count {
+                    if let time = tokens[cursor].interval, time.lowerBound >= window.upperBound { break }
+                    cursor += 1
+                }
+                return start..<cursor
+            }
+        }
+        let source = slices(draft)
+        guard source.reduce(0, { $0 + $1.count }) == draft.count else { return full }
+        // With no reliable timestamp, assigning a word to a visible run could
+        // change its owner or conceal an actual correction at a boundary.
+        if windows.count > 1 && (!draft.contains { $0.interval != nil } || !final.contains { $0.interval != nil }) {
+            return full
+        }
+        return Array(zip(source,slices(final)))
+    }
+
     /// Match Turn.ordered by sorting known starts stably in their own slots.
     private static func ordered(_ input: [RecognizedToken]) -> [RecognizedToken] {
-        let tokens = input.compactMap { token -> RecognizedToken? in
+        var tokens = input.compactMap { token -> RecognizedToken? in
             var cleaned = token
             cleaned.text = token.text.trimmingCharacters(in: .whitespacesAndNewlines)
             return cleaned.text.isEmpty ? nil : cleaned
         }
+        WhisperTokenMerger.anchorFallbacks(&tokens)
         let slots = tokens.indices.filter { (tokens[$0].startMS ?? -1) >= 0 }
         let sorted = slots.sorted { tokens[$0].startMS! < tokens[$1].startMS! }
         var result = tokens

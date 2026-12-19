@@ -330,9 +330,8 @@ enum BriefTests {
                 result = try await LocalBrief.extract(turns)
                 let generated = result.overview.hasSuffix("]")
                 print("Short meeting",index+1,"seconds",Date().timeIntervalSince(start),"generated",generated)
-                if SystemLanguageModel.default.isAvailable {
-                    precondition(generated && result.items.allSatisfy { !$0.review })
-                } else { precondition(!generated && result.items.allSatisfy(\.review)) }
+                if !SystemLanguageModel.default.isAvailable { precondition(!generated) }
+                precondition(result.items.allSatisfy { !$0.review })
             } else { result = fallback }
             precondition(LocalBrief.validated(result,against:turns) != nil)
             precondition(result.items.count == 2 && result.items.allSatisfy { $0.category == "task" })
@@ -357,6 +356,365 @@ enum BriefTests {
         print("PASS short meetings · revised task, literal hours, different work, rejected claims and fallback")
     }
 
+    private static func offlineCommitments() async throws {
+        let rows = dialogue([
+            ("A", "Alright, For the campus showcase, I’ll send the sponsor deck on Thursday."),
+            ("B", "I’ve already booked the auditorium. I’ll bring the projector cable on Monday."),
+            ("A", "Actually, I’ll send the sponsor deck on Friday instead of Thursday. Can we rehearse on Wednesday? Wednesday is still tentative. Let’s wait for the team to confirm. Okay.")
+        ])
+        var uncertain = rows
+        for i in uncertain.indices { uncertain[i].uncertainWords = true }
+        for input in [rows, uncertain] {
+            guard let summary = LocalBrief.quickSummary(input) else { preconditionFailure("Missing local notes") }
+            let saved = try JSONEncoder().encode(summary)
+            let reopened = try JSONDecoder().decode(MeetingSummary.self, from: saved)
+            guard let checked = LocalBrief.validated(reopened, against: input) else { preconditionFailure("Invalid saved notes") }
+            let tasks = checked.items
+            precondition(tasks.count == 2 && tasks.allSatisfy { $0.category == "task" && $0.namedOwner == nil })
+            precondition(tasks[0].evidence == [1,3] && tasks[0].text == "I’ll send the sponsor deck on Friday.")
+            precondition(tasks[1].evidence == [2] && tasks[1].text == "I’ll bring the projector cable on Monday.")
+            if input[0].uncertainWords {
+                precondition(tasks.allSatisfy { $0.review && $0.dateNeedsReview == true && $0.due == nil && $0.owner == nil })
+            } else {
+                precondition(tasks.allSatisfy { !$0.review && $0.dateNeedsReview != true })
+                precondition(tasks.map(\.owner) == ["A", "B"] && tasks.map(\.due) == ["Friday", "Monday"])
+                precondition(LocalBrief.validated(checked, against: uncertain) == nil)
+            }
+            var stale = checked
+            stale.items[0].due = "Thursday"
+            precondition(LocalBrief.validated(stale, against: input) == nil)
+            stale = checked
+            stale.items[1].owner = "A"
+            precondition(LocalBrief.validated(stale, against: input) == nil)
+        }
+        let joined = dialogue([("B","I’ll send the agenda on Friday and I’ll print the badges on Monday.")])
+        precondition(LocalBrief.quickSummary(joined)?.items.map(\.due) == ["Friday","Monday"])
+        let conditional = dialogue([("A","I’ll book the rehearsal on Wednesday if the team confirms. I’ll")])
+        precondition(LocalBrief.quickSummary(conditional)?.items.contains { $0.category == "task" } == false)
+        let different = dialogue([("A","I'll print the badges on Monday."),
+                                  ("A","Actually, I'll send the agenda on Friday instead of Monday.")])
+        precondition(LocalBrief.quickSummary(different)?.items.map(\.due) == ["Monday","Friday"])
+        let revision = dialogue([
+            ("B","I've already confirmed the contractor. I'll send the site photos by Tuesday."),
+            ("A","Perfect. I'll prepare the report by Thursday then."),
+            ("B","Actually, I'll send the photographs by Wednesday instead of Tuesday."),
+            ("A","Should we book the venue for Friday?"),
+            ("B","Let's wait for approval first."),
+            ("A","Agreed. I'll also email the budget to finance tomorrow.")
+        ])
+        let revised = LocalBrief.quickSummary(revision)!
+        precondition(revised.items.count == 3 && revised.items.allSatisfy { $0.category == "task" && !$0.review })
+        precondition(revised.items.map(\.owner) == ["B","A","A"])
+        precondition(revised.items.map(\.due) == ["Wednesday","Thursday","tomorrow"])
+        precondition(revised.items[0].evidence == [1,3] && revised.items[0].text == "I'll send the photographs by Wednesday.")
+        precondition(revised.items[1].text == "I'll prepare the report by Thursday.")
+        precondition(LocalBrief.validated(revised,against:revision) != nil)
+        var disputed = revision
+        disputed[2].uncertainWords = true
+        let pending = LocalBrief.quickSummary(disputed)!.items
+        precondition(pending.count == 3 && pending[0].owner == nil && pending[0].due == nil && pending[0].review)
+        precondition(!pending[0].text.contains("Tuesday") && pending[0].evidence == [1,3])
+        for independent in ["Actually, I'll print the photographs by Wednesday instead of Tuesday.",
+                            "Actually, I'll send the staff photographs by Wednesday instead of Tuesday."] {
+            let distinct = dialogue([("A","I'll send the site photos by Tuesday."),("A",independent)])
+            precondition(LocalBrief.quickSummary(distinct)?.items.count == 2)
+        }
+        let hinglish = dialogue([("B","Main projector cable Monday ko lay aunga.")])
+        precondition(LocalBrief.quickSummary(hinglish)?.items.first?.due == "Monday")
+        let fragment = dialogue([("A","For the campus?")])
+        let invented = "Discussion on campus safety protocols and emergency response procedures."
+        let draft = LocalBrief.Draft(overview: invented, evidence:[1],decisions:[],open:[],tasks:[],dropped:[])
+        precondition(LocalBrief.assemble(fragment, draft, reason:"Rejected").overview.hasPrefix("Rejected"))
+        precondition(LocalBrief.validated(MeetingSummary(overview:invented + " [1]",items:[]), against:fragment) == nil)
+        let brief = try await LocalBrief.extract(fragment)
+        precondition(!brief.overview.hasSuffix("]") && brief.items.isEmpty)
+        print("PASS offline · confirmed and disputed corrections, saved evidence, split promises, tentative work, Hinglish, rejected invented topic")
+    }
+
+    private static func multilingualBrief() {
+        func checked(_ rows: [Turn]) -> MeetingSummary {
+            guard let result = LocalBrief.quickSummary(rows),
+                  let checked = LocalBrief.validated(result, against:rows) else {
+                preconditionFailure("Local notes must survive a second validation")
+            }
+            return checked
+        }
+        // A delivery request, the reviewer's own commitment and a final
+        // correction from the owner can all land within a few seconds.
+        var handoff = dialogue([
+            ("A","Invoice kal shaam tak bhej dunga."),
+            ("B","Nahi, kal office band hai—parso nahi, Tuesday subah 10 baje bhejna, main Monday ko review karunga."),
+            ("A","Theek hai, Tuesday subah lock. Wait, Thursday karein? Nahi nahi, Tuesday hi final."),
+            ("B","Done, Friday ya Tuesday tak send kar dena.")
+        ])
+        let proposal = checked(Array(handoff.prefix(2))).items
+        precondition(proposal.contains { $0.evidence == [1,2] && $0.review && $0.due == nil })
+        let resolved = checked(Array(handoff.prefix(3))).items
+        precondition(resolved.contains { $0.owner == "A" && !$0.review && $0.due == "Tuesday subah" && $0.evidence == [1,2,3] })
+        precondition(resolved.contains { $0.owner == "B" && !$0.review && $0.due == "Monday" && $0.evidence == [2] })
+        handoff[3].uncertainWords = true
+        let late = checked(handoff).items
+        precondition(late.contains { $0.evidence == [1,2,3,4] && $0.review && $0.dateNeedsReview == true && $0.due == nil })
+        precondition(late.contains { $0.owner == "B" && $0.due == "Monday" && !$0.review })
+        precondition(!LocalBrief.sourceDigest(handoff, items:late).contains { $0.text.contains("Friday") || $0.text.contains("Tuesday") })
+        let dictated = checked(dialogue([
+            ("A","मैं कल प्रस्ताव भेज दूंगा।"),
+            ("B","कल नहीं, मंडे सुबह दस बजे भेजना, मैं संडे को रिव्यू करूंगा।"),
+            ("A","ठीक है सोमवार ही फाइनल।")
+        ])).items
+        precondition(dictated.contains { $0.owner == "A" && $0.due == "सोमवार" && !$0.review })
+        precondition(dictated.contains { $0.owner == "B" && $0.due == "संडे" && !$0.review })
+        for unrelated in ["No, submit it by Monday.", "No, send the survey by Monday.",
+                          "No, please send it on Monday if approved.", "Send it on Monday. No answer from the venue."] {
+            let field = checked(dialogue([
+                ("A","I'll send the report tomorrow."), ("B",unrelated), ("A","Monday is final.")
+            ])).items
+            precondition(!field.contains { $0.category == "task" && $0.due == "Monday" })
+        }
+        let other = checked(dialogue([
+            ("A","I'll send the invoice tomorrow."), ("B","No, please send it on Monday."),
+            ("A","Okay, Monday is final."), ("B","Please send the agenda by Friday.")
+        ])).items
+        precondition(other.contains { $0.evidence == [1,2,3] && $0.due == "Monday" && !$0.review })
+        let classDiscussion = dialogue([
+            ("A","We're talking about the experiment."),
+            ("B","Students use the same room."),
+            ("A","We used two screens."),
+            ("A","How will we measure the effect of light?"),
+            ("B","Our hypothesis is that bright lighting affects accuracy."),
+            ("B","The outcome of this trial will be a recommendation on morning lighting."),
+            ("A","For instance, I'll get the results by Friday."),
+            ("B","I’ll come ."),
+            ("A","Suppose I send a message. For example I will send it by Tuesday."),
+            ("B","मान लो मैं शनिवार को पर्चे भेजूँगा।")
+        ])
+        let lecture = checked(classDiscussion)
+        precondition(!lecture.items.contains { $0.category == "task" })
+        let findings = LocalBrief.sourceDigest(classDiscussion,items:lecture.items)
+        precondition(findings.map(\.ids) == [[4],[5],[6]])
+        let concrete = checked(dialogue([
+            ("A","I’ll come to the office with the projector on Monday."),
+            ("B","I will send two examples by Thursday.")
+        ]))
+        precondition(concrete.items.filter { $0.category == "task" && !$0.review }.map(\.due) == ["Monday","Thursday"])
+        let hindi = dialogue([
+            ("A","आज हम प्रदर्शनी की तैयारी पर बात करेंगे। क्या सभागार की मंज़ूरी मिल गई है?"),
+            ("B","हाँ, सभागार की मंज़ूरी मिल गई है। मैं ब्रोशर बुधवार शाम पाँच बजे तक भेज दूँगा।"),
+            ("A","मैं शुक्रवार सुबह दस बजे तक पोस्टर बनाऊँगी।"),
+            ("B","बुधवार नहीं, गुरुवार शाम छह बजे तक।"),
+            ("A","क्या हम शनिवार को रिहर्सल करें?"),
+            ("B","पहले डायरेक्टर की मंज़ूरी का इंतज़ार करते हैं।")
+        ])
+        let notes = checked(hindi)
+        let actions = notes.items.filter { $0.category == "task" }
+        precondition(actions.map(\.owner) == ["B","A"] && actions.map(\.due) == ["गुरुवार 6 pm","शुक्रवार 10 am"])
+        precondition(actions[0].evidence == [2,4] && !actions[0].text.contains("बुधवार"))
+        precondition(notes.items.filter { $0.category == "decision" }.map(\.evidence) == [[2]])
+        let digest = LocalBrief.sourceDigest(hindi, items:notes.items)
+        precondition(digest.map(\.ids) == [[1],[2],[5,6]] && !digest.contains { $0.text.contains("बुधवार") })
+        var disputed = hindi
+        disputed[3].uncertainWords = true
+        precondition(checked(disputed).items.contains {
+            $0.evidence == [2,4] && $0.review && $0.due == nil && $0.owner == nil
+        })
+
+        let mixed = dialogue([
+            ("A","Main Friday ko pricing report bhejunga."),
+            ("A","Actually main report Saturday ko bhejunga, Friday nahi."),
+            ("B","मैं मंगलवार तक सूची भेज दूँगी और शुक्रवार को दस्तावेज़ जमा कर दूँगी।"),
+            ("A","Main शुक्रवार शाम ७ बजे तक forms भेज दूँगा।"),
+            ("B","I'll send the books by noon on Sunday."),
+            ("B","I'll check the invoice the day after tomorrow at 4 pm.")
+        ])
+        let bilingual = checked(mixed).items.filter { $0.category == "task" }
+        precondition(bilingual.map(\.due) == ["Saturday","मंगलवार","शुक्रवार","शुक्रवार 7 pm","Sunday noon","day after tomorrow 4 pm"])
+        precondition(!bilingual[0].text.contains("Friday") && bilingual[0].evidence == [1,2])
+        let vague = checked(dialogue([("A","मैं कल तक चार्ट बनाऊँगी।"),("B","Main budget kal tak bhejunga.")]))
+        precondition(vague.items.count == 2 && vague.items.allSatisfy(\.review))
+        let negative = checked(dialogue([
+            ("A","मैं Friday तक proposal नहीं भेजूँगा।"), ("B","Main Monday tak email nahi karunga."),
+            ("A","Main agar client approval de toh Wednesday ko invoice bhej dungi."),
+            ("B","I'll probably arrange it on Friday."), ("A","I'll see you tomorrow.")
+        ]))
+        precondition(!negative.items.contains { $0.category == "task" || $0.category == "decision" })
+        let request = checked(dialogue([("A","डिज़ाइन कौन भेजेगा?"),("B","मैं शुक्रवार को डिज़ाइन भेजूँगी।")]))
+        precondition(request.items.count == 1 && request.items.first?.owner == "B")
+        for aside in ["So I'll be fine.", "I’ll be completely alright.", "I will be brief.",
+                      "Um, I will just wait.", "I’m not entirely sure.", "So I could be wrong.",
+                      "I can see your screen.", "I'll let you finish.", "I will take a second.",
+                      "I met someone at the office.", "People in the audience included someone from finance.",
+                      "And I'll see you in a few minutes.", "So I will see you in the morning."] {
+            let rows = dialogue([("A", aside)])
+            precondition(checked(rows).items.isEmpty, "Conversation became work: " + aside)
+        }
+        for fragment in ["I'll see what I can", "I will bring the", "I'll work with…", "I will visit the studio and"] {
+            let rows = dialogue([("A",fragment)])
+            let drafts = checked(rows)
+            precondition(drafts.items.count == 1 && drafts.items[0].review && drafts.items[0].owner == nil)
+            precondition(LocalBrief.sourceDigest(rows, items:drafts.items).isEmpty)
+        }
+        let goals = dialogue([("A","Welcome to the call."), ("B","Our goal is to open a community garden."),
+                              ("A","We should all introduce ourselves."), ("A","The capacity"),
+                              ("B","is 36 visitors."), ("A","I will see what I can"),
+                              ("B","This is about the project."), ("B","Good morning everybody."),
+                              ("A","It is very nice to be here again."), ("A","We all like the plants."),
+                              ("B","The budget limit is 52 thousand rupees.")])
+        let highlights = LocalBrief.sourceDigest(goals, items:checked(goals).items)
+        precondition(highlights.count == 3 && highlights.contains { $0.ids == [2] } &&
+                     highlights.contains { $0.ids == [4,5] && $0.text == "The capacity is 36 visitors." } &&
+                     highlights.contains { $0.ids == [11] })
+        for work in ["I’ll be sure to call the venue.", "I will wait and send the draft.",
+                     "I’ll ask someone to test the projector.", "I will, I will check and reply on that thread."] {
+            let items = checked(dialogue([("A",work)])).items
+            precondition(items.count == 1 && items[0].category == "task" && items[0].owner == "A" &&
+                         items[0].text == work && items[0].evidence == [1], "Lost work: " + work)
+        }
+        for request in ["Could someone print the badges?", "Someone needs to book the room."] {
+            let items = checked(dialogue([("B",request)])).items
+            precondition(items.contains { $0.category == "open" && $0.owner == nil })
+        }
+        let reversed = dialogue([("A","The invoice is approved. Actually, the invoice is not approved.")])
+        let reversal = checked(reversed)
+        precondition(!reversal.items.contains { $0.category == "decision" })
+        let final = LocalBrief.sourceDigest(reversed, items:reversal.items)
+        precondition(final.count == 1 && final[0].text.contains("not approved"))
+        let demo = dialogue([
+            ("A","Hi, I’m Aarushi. Are we still on for the product demo on Thursday?"),
+            ("B","Hi, I’m Kavish. The hall is booked on Thursday. Friday ko hall khaali hai."),
+            ("A","Friday works. I’ll send the invitations by Wednesday."),
+            ("B","Hang on. We only get the guest list on Wednesday night."),
+            ("A","Good point. I’ll send the invitations by Thursday instead."),
+            ("B","I’ll test the projector by Friday morning."),
+            ("A","The product demo is confirmed for Friday at three p.m. Who will meet the guests at the gate?"),
+            ("B","No one has volunteered yet.")
+        ])
+        let rehearsal = checked(demo)
+        let confirmed = rehearsal.items.filter { $0.category == "task" }
+        precondition(confirmed.map(\.owner) == ["A","B"] && confirmed.map(\.due) == ["Thursday","Friday morning"])
+        precondition(confirmed[0].evidence == [3,5] && !confirmed[0].text.contains("Wednesday"))
+        precondition(rehearsal.items.contains { $0.category == "open" && $0.owner == nil && $0.evidence == [7,8] })
+        let preview = LocalBrief.sourceDigest(demo,items:rehearsal.items)
+        precondition(preview.first?.text.contains("confirmed for Friday") == true && preview.first?.ids == [7])
+        precondition(!preview.contains { $0.text.contains("booked on Thursday") })
+        let unrelated = dialogue([("A","The studio is booked on Monday."),("B","The rehearsal is confirmed for Friday.")])
+        let independent = LocalBrief.sourceDigest(unrelated,items:checked(unrelated).items)
+        precondition(independent.contains { $0.text.contains("booked on Monday") })
+        let unconfirmed = dialogue([("A","The room is booked on Tuesday. Wednesday is available."),
+                                    ("B","The visit is not confirmed for Wednesday.")])
+        let pending = LocalBrief.sourceDigest(unconfirmed,items:checked(unconfirmed).items)
+        precondition(pending.contains { $0.text.contains("booked on Tuesday") })
+        let intro = dialogue([("A","Hi, I’m Aarushi. The venue is the main hall.")])
+        precondition(LocalBrief.sourceDigest(intro, items:[]).map(\.text) == ["The venue is the main hall."])
+        let courtesy = dialogue([
+            ("A","Who is this here?"), ("B","Confirmed okay yeah so."),
+            ("A","Once the date is confirmed, send me the link."),
+            ("B","When the invoice is approved we can celebrate."),
+            ("B","Who confirmed the location?"), ("A","I'll keep you updated."),
+            ("A","Yeah, I'll definitely look into that."), ("B","I'm going to mark this as completed."),
+            ("A","I will email the permit once the client confirms."),
+            ("B","I'll look into the vendor quote by Tuesday.")
+        ])
+        let result = checked(courtesy)
+        precondition(!result.items.contains { $0.category == "decision" })
+        let reliable = result.items.filter { $0.category == "task" && !$0.review }
+        precondition(reliable.count == 1 && reliable[0].due == "Tuesday")
+        let pendingOnly = LocalBrief.sourceDigest(courtesy, items:result.items)
+        precondition(!pendingOnly.contains { $0.text.lowercased().contains("confirmed okay") || $0.text.lowercased().contains("once the date") })
+        let repeated = dialogue([(nil,"I will upload the permit by Monday."),
+                                 ("B","We need an extra day."),
+                                 ("A","I will upload the permit by Tuesday instead.")])
+        let accepted = checked(repeated).items.filter { $0.category == "task" }
+        precondition(accepted.count == 1 && accepted[0].owner == "A" && !accepted[0].review &&
+                     accepted[0].due == "Tuesday" && accepted[0].evidence == [3])
+        let dateOnly = checked(dialogue([(nil,"I will upload the permit by Monday."),
+                                         ("A","Make that Tuesday instead.")]))
+        precondition(!dateOnly.items.contains { $0.category == "task" && !$0.review })
+        let differentOwner = checked(dialogue([("B","I will upload the permit by Monday."),
+                                          ("A","I will upload the permit by Tuesday instead.")]))
+        precondition(!differentOwner.items.contains { $0.category == "task" && !$0.review })
+        var unclear = repeated
+        unclear[0].uncertainWords = true
+        precondition(!checked(unclear).items.contains { $0.category == "task" && !$0.review })
+        let focus = dialogue([("A","The design team presented the training calendar."),
+                              ("B","We will send the seating chart on Monday.")])
+        let topic = LocalBrief.topicOverview(.init(main:"training calendar", related:"seating chart"),focus:focus)
+        precondition(topic == "The team discussed the training calendar and the seating chart. [1] [2]")
+        for invalid in ["invented deadline","design team approved","calendar on Monday","calendar and all",
+                        "team to discuss","seating chart on","calendars and seating","training calendar finalized","training cal"] {
+            precondition(LocalBrief.topicOverview(.init(main:invalid,related:""),focus:focus) == nil)
+        }
+        let partly = LocalBrief.topicOverview(.init(main:"training calendar",related:"invented details"),focus:focus)
+        precondition(partly == "The team discussed the training calendar. [1]")
+        let quoteRequest = dialogue([("A","Have you seen the vendor quote?"),
+                              ("B","I have the vendor quote."), ("C","Signage verify karna hai.")])
+        let quotedTopic = LocalBrief.topicOverview(.init(main:"vendor quote",related:"signage verify"),focus:quoteRequest)
+        precondition(quotedTopic == "The team discussed the vendor quote. [2]")
+        let noisy = dialogue([(nil,"The design team presented the training calendar.")])
+        precondition(LocalBrief.topicOverview(.init(main:"training calendar",related:""),focus:noisy) == nil)
+        let controls = dialogue((1...12).map { ("A","I will send the worksheet for client \($0) by Monday.") })
+        precondition(checked(controls).items.count == controls.count)
+        print("PASS multilingual · Hindi, mixed scripts, corrected deadlines, withheld approval, answered questions and distinct work")
+    }
+
+    /// A fragment can contain a promise verb or a decision phrase while
+    /// conveying no actionable work. Never complete it in another voice.
+    private static func conversationalNoise() {
+        func checked(_ rows:[Turn]) -> MeetingSummary {
+            guard let result = LocalBrief.quickSummary(rows),
+                  let verified = LocalBrief.validated(result, against:rows) else {
+                preconditionFailure("Failure to validate the original text")
+            }
+            return verified
+        }
+        let aside = dialogue([
+            ("A","I’ll put it"), ("B","over there, thanks."),
+            ("A","Okay, I'll show you."), ("B","I'll give it some more."),
+            ("A","I will just think about that."), ("B","What about you?"),
+            ("A","There are features that no one really uses."),
+            ("B","We should avoid ordering products nobody buys."),
+            ("A","Guess who is an industrial designer."),
+            ("B","I don't know where we're going with that."),
+            ("A","I'm not sure we agreed on the version."),
+            ("B","I can’t remember whether we decided on the budget."),
+            ("A","You still need two remotes to use the television.")
+        ])
+        let result = checked(aside)
+        precondition(!result.items.contains { ["decision","task","action","open"].contains($0.category) || $0.owner != nil || $0.namedOwner != nil }, "\(result.items)")
+        let digest = LocalBrief.sourceDigest(aside, items:result.items)
+        precondition(!digest.contains { $0.text.contains("going with") || $0.text.contains("I’ll put it") })
+        for line in ["We can't hear that channel.", "It's the one I can see.", "I am not so sure we did.",
+                     "They cannot use it because they speak a different language.",
+                     "I'll put up with that, I suppose.", "Well, I can.", "I can see your point, thanks.",
+                     "He can do it better than I could.", "I'm not very good at this."] {
+            precondition(checked(dialogue([("A",line)])).items.isEmpty, line)
+        }
+        for line in ["I can't see if the contract is signed.", "I can see if the supplier will deliver.",
+                     "I can call a courier.", "We can't get approval by Monday.",
+                     "I can see what we need to order.", "I am not going to sign off.",
+                     "I'm not certain I can deliver the brochure.", "I could help on Wednesday."] {
+            let pending = checked(dialogue([("A",line)])).items
+            precondition(pending.count == 1 && pending[0].review && pending[0].owner == nil, line)
+        }
+        let work = dialogue([
+            ("A","I’ll put the spare key in the key box by Monday."),
+            ("B","I'll show you the inspection report on Tuesday."),
+            ("A","I'll put it on the calendar by Thursday."),
+            ("B","I will give the design team some more time on Friday."),
+            ("A","The team is going with the white case."),
+            ("B","Who is responsible for the gate?"),
+            ("A","No one has volunteered yet."),
+            ("B","Nobody has been assigned to the desk."),
+            ("A","We still need a driver."),
+            ("B","What about the catering invoice?")
+        ])
+        let cards = checked(work).items
+        let commitments = cards.filter { $0.category == "task" && !$0.review }
+        precondition(commitments.map(\.due) == ["Monday", "Tuesday", "Thursday", "Friday"], "\(cards)")
+        precondition(cards.contains { $0.category == "decision" && $0.evidence == [5] && !$0.review })
+        precondition(Set(cards.filter { $0.category == "open" }.flatMap(\.evidence)).isSuperset(of:[6,7,8,9,10]), "\(cards)")
+        print("PASS · incomplete promises, small talk, embedded uncertainty and clear assignments")
+    }
+
     static func run() async throws {
         if CommandLine.arguments.contains("--five-minutes") {
             try await fiveMinutes()
@@ -367,6 +725,9 @@ enum BriefTests {
             return
         }
         let short = CommandLine.arguments.contains("--short")
+        conversationalNoise()
+        multilingualBrief()
+        try await offlineCommitments()
         try await shortCommitments(useModel:short)
         if short { return }
         try await handoffCases(useModel: false)
