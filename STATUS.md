@@ -3,7 +3,7 @@
 **State: NOT RELEASE-READY. Pushed for device integration and testing.**
 This build has unit tests on macOS only. Nothing here has run on an iPhone yet. All ten release checks in the worksheet are **UNVERIFIED**.
 
-Start here: `DeviceKit/README.md`. It covers setup, models, acceptance tests, the report to send back, and `DeviceKit/LOGIC-TO-QUESTION.md`.
+Start here: `DeviceKit/README.md`. To connect the speech session to B's screen, read `Integration/README.md`. It covers `MeetingSpeechBridge.swift`, an app-target file that drives B's `MeetingProduct`. It is compile-unverified. It covers setup, models, acceptance tests, the report to send back, and `DeviceKit/LOGIC-TO-QUESTION.md`.
 
 ## What is in this push
 
@@ -15,6 +15,7 @@ Start here: `DeviceKit/README.md`. It covers setup, models, acceptance tests, th
 | Speaker coverage, turns, stable IDs, per-speaker scoring | `SpeakerAttribution` | Unit-tested, open issues below |
 | Pipeline (`LocalSpeechSession`), default stages, run-trace timing | `SpeechPipeline` | Unit-tested with fake engines |
 | iPhone microphone, whisper.cpp Base/Turbo, sherpa-onnx pyannote/3D-Speaker | `SpeechEnginesIOS` | **COMPILE-UNVERIFIED.** Not built on this Mac (no Xcode) |
+| Bridge to teammate B's `MeetingProduct` (connect, display, present with `ReviewLine`, review items flagged) | `Integration/` (app target) | **COMPILE-UNVERIFIED**, type-checked with stand-ins only |
 | Mac scoring tool for device runs | `meeting-score` | Unit-tested with fictional samples |
 
 Run the tests with `scripts/test.sh` (Command Line Tools or Xcode).
