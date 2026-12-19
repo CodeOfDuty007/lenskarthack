@@ -6,13 +6,18 @@ Teammate B's areas (MeetingUI, Notes, MeetingStore, ProductTests) are out of sco
 | Path | Sole writer | Purpose |
 |---|---|---|
 | Package.swift, scripts/, .gitignore, OWNERSHIP.md | C1 (orchestrator made the base commit) | Package manifest, shared test command |
-| Sources/MeetingContract/, Tests/MeetingContractTests/ | C1 | Shared handoff v1 value types and speech-session protocol (the only contract B consumes) |
+| Sources/MeetingContract/, Tests/MeetingContractTests/ | C1 | Shared handoff v1 and A-internal v1.1 engine value types and speech-session protocol (the only contract B consumes) |
 | Sources/MeetingSession/, Tests/MeetingSessionTests/ | C1 | Session lifecycle, audio clock, snapshot sequencing, Stop/drain, exactly-one terminal outcome, gaps, cleanup |
 | Tests/MeetingTestSupport/ | C1 | Scripted speech provider, linked only by tests |
 | Tests/HandoffTests/ | C1 | Phase 0 boundary checks (Replace, Attribute, Withhold, Order, Recover, Revise) at test-provider level |
 | Sources/SpeechText/, Tests/SpeechTextTests/ | C2 | Draft/final reconciliation, caption snapshots without duplication, draft-vs-final disagreement flags, context-recheck spans, numeral/transliteration equivalence map |
 | Sources/SpeakerAttribution/, Tests/SpeakerAttributionTests/ | C3 | Interval merging, word coverage (60% / 20-point trial), speaker-switch splitting, turn building, uncertainty and review reasons, one-to-one ID reconciliation |
+| Sources/SpeechPipeline/, Tests/SpeechPipelineTests/ | C1 | Engine protocols, session composition, fake integration tests |
+| Sources/SpeechEnginesIOS/Capture/ | C1 | iPhone microphone adapter |
+| Sources/SpeechEnginesIOS/Whisper/ | C2 | Live and final whisper.cpp adapters (placeholder seeded by C1) |
+| Sources/SpeechEnginesIOS/Sherpa/ | C3 | sherpa-onnx adapter (placeholder seeded by C1) |
+| INTEGRATION.md | C1 | Xcode integration and release runbook |
 | docs/ | orchestrator | Evidence and checkpoint reports |
 
-Run tests with `scripts/test.sh` (works with Command Line Tools or Xcode).
-iOS engine adapters (AVAudioEngine capture, whisper.cpp, sherpa-onnx) are pending: they must wrap the existing iPhone app's working stack, not replace it.
+Run tests with `scripts/test.sh --disable-sandbox` (works with Command Line Tools or Xcode).
+Keep iOS engine adapters guarded by `#if os(iOS)`. See INTEGRATION.md for native dependencies and unverified steps.
