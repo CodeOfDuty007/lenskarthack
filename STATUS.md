@@ -21,17 +21,16 @@ Run the tests with `scripts/test.sh` (Command Line Tools or Xcode).
 
 ## Known open issues in this build
 
-A fix round is in progress and will be pushed next. Test against these, and report each one you hit on the device.
+Update: the second fix round has landed for captions (C2) and speaker attribution (C3), so the items marked FIXED below are in this push. Pipeline items (C1) are still being fixed. Report anything you hit on the device.
 
 **Captions (C2, `SpeechText`)**
-- When overlapping caption windows re-decode text with different timing, punctuation splits or a clipped retry, a word can be dropped or shown twice. In the worst case an untimed negation ("nahi", "मत") disappears from the preview, and the final transcript then raises no dispute. Being replaced by sequence-agreement assembly.
-- A currency symbol placed after the digits ("72 €" vs "72 £") and a leading decimal (".7" vs "7") are not flagged as amount changes or counted in the word-error score.
-- Word-error scoring (D2-v2) counts a spoken currency word against the symbol ("pachaas hazaar rupaye" vs "₹50,000" costs 3 edits; it should cost 0).
+- FIXED: caption assembly now commits words only when two consecutive windows agree, and uses edit-distance alignment instead of time heuristics, so re-timed, clipped or punctuation-split copies no longer drop or duplicate words, including untimed negations. Still to check on device: how sequence agreement behaves with real Whisper windows (see LOGIC-TO-QUESTION).
+- FIXED: a trailing currency symbol and leading decimals or signs are now flagged and scored.
+- FIXED: D2-v3 makes "pachaas hazaar rupaye" equal to "₹50,000" (0 edits). A currency the speaker never said costs exactly 1 edit.
 
 **Speaker attribution (C3, `SpeakerAttribution`)**
-- A short isolated reply can move to the wrong established speaker on a rerun.
-- A very short (about 30 ms) leftover of an earlier voice can make a late joiner inherit that voice.
-- Turn text joins bare words without spaces ("sendMonday"). The word list itself is correct.
+- FIXED: an identity now transfers between runs only with at least the voice-check minimum of continuous clean speech; otherwise the speaker is withheld (unresolved). Isolated replies and short slivers no longer move identities. Check on device: the real voice-check minimum (400 ms fallback).
+- FIXED: turn text is joined with single spaces, with no space before punctuation.
 
 **Pipeline and lifecycle (C1, `SpeechPipeline`, `MeetingSession`)**
 - If the final decode drops a whole clause, such as a quiet standalone "nahi" reply, or the diarizer fails, the draft-vs-final warning is lost and the result can still say complete.
