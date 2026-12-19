@@ -1,5 +1,6 @@
 // Standalone, no speech library or physical device is required. Tests only fresh fictional files.
 import Foundation
+import Combine
 
 @main enum ProductTests {
     @MainActor static func settle(_ model: MeetingProduct) async throws {
@@ -8,6 +9,7 @@ import Foundation
     }
     @MainActor static func main() async throws {
         let url = FileManager.default.temporaryDirectory.appending(path:"BuddyProductTests-"+UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at:url) }
         let store = MeetingHistory(directory:url)
         let model = MeetingProduct(storage:store, engine:"Offline validator test",availability:"Test",generator:{ rows in
             let clean = LocalBrief.cleanTurns(rows)
@@ -20,6 +22,7 @@ import Foundation
         ]
         var starts = [UUID](),stops = [UUID](),clears = [UUID]()
         model.connect(start:{ id,_ in starts.append(id) },stop:{ stops.append($0) },clear:{ clears.append($0) })
+        precondition(model.usesLegacyCount)
         model.start()
         model.start()
         precondition(starts.count == 1 && model.phase == .asking)
@@ -44,6 +47,7 @@ import Foundation
         model.viewUpdated("notes")
         precondition(model.details.filter { $0.contains("from Stop to UI update") }.count == 2)
         precondition(model.details.filter { $0.contains("First draft UI update") }.count == 1)
+        precondition(model.visibleElapsed == nil, "Excerpts are not a completed summary")
         precondition(model.lines == rows && model.phase == .done && model.notesPanel != nil && model.history.count == 1)
         func task(_ m: MeetingProduct) -> SummaryEntry? { m.notesPanel?.items.first { $0.category == "task" } }
         precondition(task(model)?.owner == "B" && task(model)?.due == "Monday")
@@ -154,5 +158,402 @@ import Foundation
         print("PASS · start/stop guards, late drafts, two sessions, partial, empty, failure, stale IDs")
         print("PASS · stable evidence, corrections, undo, alias, uncertainty, date edits, no stale regeneration")
         print("PASS · history reopen, no backup, deletion, no late resurrection, invalid citations")
+        try await identities(store)
+        try await lifecycle(store, rows:rows)
+        try await validation(store, rows:rows)
+        try await recovery(store, rows:rows)
+        try await sharedHistory(store, rows:rows)
+        #if WORKSHEET_TESTS
+        try await worksheet(store)
+        #endif
+        let final = try store.recent()
+        precondition(final.items.isEmpty && final.unreadable == 0)
+
+    }
+}
+
+private extension ProductTests {
+    static func excerpts(_ turns: [LocalBrief.Turn]) -> MeetingSummary {
+        LocalBrief.assemble(LocalBrief.cleanTurns(turns),nil,reason:"Test excerpts")
+    }
+
+    @MainActor static func product(_ storage: MeetingHistory, timeout: Duration = .seconds(5),
+                                  generator: @escaping MeetingProduct.Generator = { excerpts($0) }) -> MeetingProduct {
+        let model = MeetingProduct(storage:storage,engine:"Typed test",availability:"Test",notesTimeout:timeout,generator:generator)
+        model.connect(start:{ _ in },stop:{ _ in },clear:{ _ in })
+        precondition(!model.usesLegacyCount)
+        return model
+    }
+
+    @MainActor static func stopped(_ model: MeetingProduct) -> UUID {
+        model.start()
+        let id = model.meetingID!
+        model.recordingBegan(id)
+        model.stop()
+        precondition(model.phase == .processing && model.waitSinceStop != nil)
+        return id
+    }
+
+    @MainActor static func identities(_ storage: MeetingHistory) async throws {
+        let model = product(storage), id = stopped(model)
+        let rows = [
+            ReviewLine(id:"anchor",start:4,end:5,text:"Taylor is assigned to inspect the shipment by Thursday.",
+                       person:"A",sourceSpeakerID:"voice:29",firstPass:"A"),
+            ReviewLine(id:"untimed",start:nil,end:nil,text:"Some words are unclear.",person:nil,
+                       sourceSpeakerID:"candidate-only",uncertainWords:true,reviewReason:"Words uncertain"),
+            ReviewLine(id:"promise",start:1,end:3,text:"I will collect the lens samples on Monday.",
+                       person:"voice:03",wordIDs:["first","second"]),
+            ReviewLine(id:"tie",start:4,end:7,text:"The room is open.",person:"voice:200",firstPass:"voice:29"),
+            ReviewLine(id:"late",start:8,end:9,text:"I just arrived.",person:"voice:550")
+        ]
+        model.present(id,rows:rows,duration:9,configuration:"synthetic",inputRevision:"version-A",
+                      knownSpeakerIDs:["voice:03","unknown","?","voice:700"])
+        try await settle(model)
+        precondition(model.lines.map(\.id) == ["promise","untimed","anchor","tie","late"])
+        precondition(!model.lines[1].timingKnown && model.lines[0].wordIDs == ["first","second"])
+        precondition(model.speakerIDs == ["voice:03","voice:29","voice:200","voice:550","voice:700"])
+        precondition(model.record?.expected == 0 && model.displayName("voice:550") == "Speaker 4")
+        let turns = ReviewLine.turns(model.lines)
+        precondition(turns[1].speaker == nil && turns[1].uncertainWords && turns[1].uncertainSpeaker)
+        precondition(turns[2].speaker == "voice:29" && turns[3].speaker == nil && !turns[3].uncertainWords)
+        func personal() -> SummaryEntry? { model.notesPanel?.items.first { $0.evidence == [1] } }
+        func assigned() -> SummaryEntry? { model.notesPanel?.items.first { $0.evidence == [3] } }
+        precondition(personal()?.owner == "voice:03" && assigned()?.namedOwner == "Taylor" && assigned()?.owner == nil)
+        precondition(model.ownerName(assigned()!) == "Taylor" && model.record?.summarySources.contains(["anchor"]) == true)
+        model.rename("voice:03",to:"Dani")
+        model.rename("voice:29",to:"  dani  ")
+        precondition(model.aliases == ["voice:03":"Dani"] && !model.alertText.isEmpty)
+        precondition(model.ownerName(personal()!) == "Dani" && model.ownerName(assigned()!) == "Taylor")
+        model.relabel(0,as:"unregistered")
+        precondition(model.record?.revision == 1)
+        model.relabel(0,as:"voice:550")
+        precondition(model.notesPanel == nil && model.editedRows == [1] && model.lines[2] == rows[0])
+        try await settle(model)
+        precondition(personal()?.owner == "voice:550" && assigned()?.namedOwner == "Taylor")
+        precondition(model.record?.notesSource == ReviewRecord.SourceRevision(meeting:id,input:"version-A",revision:2))
+        model.relabel(2,as:"voice:550")
+        try await settle(model)
+        precondition(assigned()?.namedOwner == "Taylor" && model.editedRows == [1,3])
+        model.undo()
+        model.undo()
+        try await settle(model)
+        precondition(personal()?.owner == "voice:03" && model.editedRows.isEmpty)
+        model.relabel(1,as:"voice:700")
+        precondition(model.lines[1].uncertainWords && !model.lines[1].voiceUnclear && model.lines[1].reviewReason != nil)
+        model.editText(1,to:"The first box was empty.")
+        try await settle(model)
+        precondition(!model.lines[1].uncertainWords && model.lines[1].person == "voice:700")
+        model.ready()
+        let reopened = product(storage)
+        reopened.open(id)
+        precondition(reopened.editedRows == [2] && reopened.originalLine(1) == rows[1])
+        precondition(reopened.aliases == ["voice:03":"Dani"] && reopened.record?.notesSource?.revision == 7)
+        reopened.undo()
+        reopened.undo()
+        try await settle(reopened)
+        precondition(reopened.editedRows.isEmpty && reopened.lines == ReviewLine.timeline(rows))
+        reopened.delete(id)
+        print("PASS · opaque late voices, ties, untimed slots, word IDs, one-turn edits, third-party owner, offline undo")
+    }
+
+    @MainActor static func lifecycle(_ storage: MeetingHistory, rows: [ReviewLine]) async throws {
+        let model = product(storage,timeout:.milliseconds(150))
+        var released = [UUID]()
+        model.connect(start:{ _ in },stop:{ _ in },clear:{ released.append($0) })
+        model.start()
+        let cancelled = model.meetingID!
+        model.cancelled(cancelled)
+        model.cancelled(cancelled)
+        model.recordingBegan(cancelled)
+        precondition(released == [cancelled] && model.phase == .idle && model.history.isEmpty)
+        let duplicate = stopped(model)
+        model.present(duplicate,rows:rows + [rows[1]],duration:9,configuration:"synthetic",inputRevision:"dup")
+        precondition(model.phase == .failed && model.history.isEmpty)
+        model.ready()
+        let invalidRevision = stopped(model)
+        model.present(invalidRevision,rows:rows,duration:9,configuration:"synthetic",inputRevision:"  ")
+        precondition(model.phase == .failed && model.history.isEmpty)
+        model.ready()
+        let gap = stopped(model)
+        model.present(gap,rows:rows,duration:9,gaps:["Missing interval 1–2 s"],configuration:"synthetic",inputRevision:"gap")
+        model.regenerateNotes()
+        precondition(model.isPartial && !model.notesBusy && model.gaps == ["Missing interval 1–2 s"])
+        model.ready()
+        model.open(gap)
+        precondition(model.isPartial && model.notesPanel == nil && model.lines == rows)
+        model.delete(gap)
+        model.start()
+        let interrupted = model.meetingID!
+        model.recordingBegan(interrupted)
+        model.present(interrupted,rows:rows,duration:9,configuration:"synthetic",inputRevision:"interrupted")
+        precondition(model.isPartial && model.gaps.first?.contains("unknown") == true && model.elapsed == nil)
+        model.delete(interrupted)
+        let stalled = stopped(model)
+        model.present(stalled,rows:rows,duration:9,configuration:"synthetic",inputRevision:"full",hostGenerating:true)
+        let good = excerpts(ReviewLine.turns(rows))
+        model.takeInitialNotes(stalled,good,inputRevision:"prior")
+        precondition(model.notesBusy && model.notesPanel == nil && model.waitSinceStop != nil)
+        try await settle(model)
+        model.takeInitialNotes(stalled,good,inputRevision:"full")
+        precondition(model.notesPanel == nil && model.lines == rows && model.notesStatus.contains("unavailable"))
+        model.regenerateNotes()
+        try await settle(model)
+        precondition(model.notesPanel != nil && model.waitSinceStop == nil && model.visibleElapsed == nil)
+        model.delete(stalled)
+        let slow = product(storage) { input in
+            // A non-cooperative provider returns output even after cancellation.
+            try? await Task.sleep(for:.milliseconds(100))
+            return excerpts(input)
+        }
+        let pending = stopped(slow)
+        slow.present(pending,rows:rows,duration:9,configuration:"synthetic",inputRevision:"slow")
+        try await Task.sleep(for:.milliseconds(10))
+        slow.delete(pending)
+        try await Task.sleep(for:.milliseconds(130))
+        let after = try storage.recent()
+        precondition(after.items.isEmpty && slow.notesPanel == nil && slow.phase == .idle)
+        print("PASS · cancelled, duplicate, interrupted, partial, stalled, explicit retry and cancellation-resistant deletion")
+    }
+
+    @MainActor static func validation(_ storage: MeetingHistory, rows: [ReviewLine]) async throws {
+        let clean = LocalBrief.cleanTurns(ReviewLine.turns(rows))
+        let draft = LocalBrief.Draft(overview:"The team discussed lens samples.",evidence:[2],
+                                     decisions:[],open:[],tasks:[],dropped:[])
+        let good = LocalBrief.assemble(clean,draft,reason:"Test")
+        precondition(good.citedRows == [2] && good.items.contains { $0.owner == "B" })
+        let model = product(storage)
+        let id = stopped(model)
+        model.present(id,rows:rows,duration:9,configuration:"synthetic",inputRevision:"r1",hostGenerating:true)
+        model.takeInitialNotes(id,good)
+        precondition(model.notesPanel == nil && model.notesBusy, "Dynamic hosts must identify the transcript")
+        model.takeInitialNotes(id,good,inputRevision:"stale")
+        precondition(model.notesPanel == nil && model.notesBusy)
+        model.takeInitialNotes(UUID(),good,inputRevision:"r1")
+        precondition(model.notesPanel == nil && model.notesBusy)
+        model.takeInitialNotes(id,good,inputRevision:"r1")
+        model.viewUpdated("notes")
+        precondition(model.visibleElapsed == nil)
+        model.viewUpdated("transcript")
+        guard let elapsed = model.visibleElapsed else { preconditionFailure("Missing Stop-to-UI measurement") }
+        precondition(elapsed >= 0 && model.record?.overviewSources == ["source-17"])
+        model.viewUpdated("notes")
+        precondition(model.visibleElapsed == elapsed)
+        model.ready()
+        let file = storage.directory.appendingPathComponent(id.uuidString+".json")
+        let flags = try file.resourceValues(forKeys:[.isExcludedFromBackupKey])
+        precondition(flags.isExcludedFromBackup == true)
+        let saved = try storage.load(id)
+        precondition(saved.visibleElapsed == elapsed && saved.validated == good)
+        // Simulate disk corruption independently of the normal write guard.
+        var altered = saved
+        altered.notesSource = .init(meeting:UUID(),input:"r1",revision:0)
+        try JSONEncoder().encode(altered).write(to:file)
+        let foreign = try storage.load(id)
+        precondition(foreign.validated == nil && foreign.original == rows)
+        altered = saved
+        let task = good.items.firstIndex { $0.owner == "B" }!
+        altered.summary?.items[task].due = "Friday"
+        try JSONEncoder().encode(altered).write(to:file)
+        let forged = try storage.load(id)
+        precondition(forged.validated == nil && forged.original == rows && forged.notesState.contains("unavailable"))
+        model.delete(id)
+        let legacy = product(storage)
+        legacy.connect(start:{ _,_ in },stop:{ _ in },clear:{ _ in })
+        let diagnostic = stopped(legacy)
+        legacy.present(diagnostic,rows:rows,duration:9,configuration:"legacy",inputRevision:"v5",hostGenerating:true)
+        legacy.takeInitialNotes(diagnostic,good)
+        precondition(legacy.notesPanel == good && !legacy.notesBusy)
+        legacy.delete(diagnostic)
+        print("PASS · dynamic host requires meeting and revision, legacy host still accepts its original callback")
+        // All forged outputs use valid, local evidence IDs.
+        let attacks: [(inout MeetingSummary) -> Void] = [
+            { $0.overview = "The team approved lens samples. [2]" },
+            { $0.overview = "The team discussed 9000 lens samples. [2]" },
+            { $0.items[task].owner = "A" },
+            { $0.items[task].owner = nil; $0.items[task].namedOwner = "Jordan" },
+            { $0.items[task].due = "Wednesday" },
+            { $0.items[task].evidence = [1] }
+        ]
+        for attack in attacks {
+            var altered = good
+            attack(&altered)
+            let invalid = altered
+            for host in [false,true] {
+                let source = product(storage) { _ in invalid }
+                let other = stopped(source)
+                source.present(other,rows:rows,duration:9,configuration:"synthetic",inputRevision:"r",hostGenerating:host)
+                if host { source.takeInitialNotes(other,invalid,inputRevision:"r") }
+                try await settle(source)
+                let disk = try storage.load(other)
+                precondition(source.lines == rows && source.notesPanel == nil && source.notesStatus.contains("unavailable"))
+                precondition(disk.original == rows && disk.summary == nil && disk.originalNotes == nil)
+                source.delete(other)
+            }
+        }
+        print("PASS · 12 unsupported outputs blocked across both generators, disk tampering withheld, Stop-to-UI measured")
+    }
+}
+
+#if WORKSHEET_TESTS
+private extension ProductTests {
+    // Fictional handoff turns only. Nonsequential source IDs and opaque speakers
+    // ensure that no display label can stand in for evidence or an owner.
+    @MainActor static func worksheet(_ storage: MeetingHistory) async throws {
+        let voice = ["A":"voice-c7","B":"voice-b1","C":"voice-f4"]
+        let rows = WorksheetInput.original.enumerated().map { index, pair in
+            ReviewLine(id:"sample-\(104+index*7)",start:Double(index*4),end:Double(index*4+3),
+                       text:pair.1,person:voice[pair.0])
+        }
+        let model = product(storage) { turns in
+            let draft = LocalBrief.Draft(overview:"The team discussed the Jaipur pilot and vendor quote.",
+                                         evidence:[2,4],decisions:[],open:[],tasks:[],dropped:[])
+            return LocalBrief.assemble(LocalBrief.cleanTurns(turns),draft,reason:"Typed input")
+        }
+        let id = stopped(model)
+        model.present(id,rows:rows,duration:36,configuration:"typed",inputRevision:"worksheet")
+        try await settle(model)
+        func quote() -> SummaryEntry? { model.notesPanel?.items.first { $0.category == "task" && $0.evidence.contains(2) } }
+        guard let initial = model.notesPanel, let first = quote(), let refs = model.record?.summarySources else {
+            preconditionFailure("Expected evidence-linked worksheet output")
+        }
+        precondition(initial.citedRows?.isEmpty == false && model.aliases.isEmpty && model.speakerIDs.count == 3)
+        precondition(initial.items.filter { $0.category == "task" }.count == 2)
+        precondition(first.owner == voice["B"] && first.due == "Monday" && !first.review &&
+                     first.evidence == [2,5,6] && !first.text.contains("Friday"))
+        precondition(refs.contains([rows[1].id,rows[4].id,rows[5].id]))
+        precondition(initial.items.contains { $0.category == "task" && $0.owner == voice["C"] &&
+            $0.due == "Thursday 10 am" && $0.evidence == [3,7] && !$0.review })
+        let decisions = initial.items.filter { $0.category == "decision" }
+        precondition(decisions.count == 1 && decisions[0].text.contains("Jaipur") &&
+            decisions[0].text.contains("₹50,000") && decisions[0].evidence.contains(8))
+        precondition(initial.items.contains { $0.category == "dropped" && $0.text.contains("kiosk") })
+        precondition(initial.items.contains { $0.category == "open" && $0.evidence == [9] &&
+            $0.owner == nil && $0.namedOwner == nil && $0.due == nil && $0.dateNeedsReview != true })
+        model.rename(voice["B"]!,to:"Kabir")
+        precondition(model.ownerName(first) == "Kabir" && model.notesPanel == initial)
+        model.relabel(5,as:"?")
+        try await settle(model)
+        precondition(quote()?.dateNeedsReview == true && quote()?.owner == nil && quote()?.due == nil && quote()?.review == true)
+        model.undo()
+        try await settle(model)
+        precondition(model.notesPanel == initial && model.editedRows.isEmpty)
+        model.editText(5,to:"Friday nahi. Tuesday tak bhejunga.")
+        try await settle(model)
+        precondition(quote()?.due == "Tuesday" && quote()?.owner == voice["B"] && model.editedRows == [6])
+        model.ready()
+        model.open(id)
+        precondition(model.record?.originalNotes == initial && quote()?.due == "Tuesday")
+        model.delete(id)
+        var uncertain = rows
+        uncertain[5].uncertainWords = true
+        let other = stopped(model)
+        model.present(other,rows:uncertain,duration:36,configuration:"typed",inputRevision:"unclear")
+        try await settle(model)
+        precondition(model.aliases.isEmpty && model.lines[5].uncertainWords && !model.lines[5].voiceUnclear)
+        precondition(quote()?.dateNeedsReview == true && quote()?.review == true && quote()?.due == nil)
+        precondition(model.notesPanel?.items.contains { $0.owner == voice["C"] && $0.due == "Thursday 10 am" } == true)
+        model.editText(5,to:rows[5].text)
+        try await settle(model)
+        precondition(quote()?.owner == voice["B"] && quote()?.due == "Monday" && !model.lines[5].uncertainWords)
+        precondition(model.originalLine(5)?.uncertainWords == true && model.editedRows == [6])
+        model.undo()
+        try await settle(model)
+        precondition(model.lines[5].uncertainWords && quote()?.dateNeedsReview == true && quote()?.due == nil)
+        model.delete(other)
+        print("PASS · typed worksheet D, changed deadline, uncertain voice and words, stable revised evidence after reopen")
+    }
+}
+#endif
+
+private extension ProductTests {
+    @MainActor static func recovery(_ storage: MeetingHistory, rows: [ReviewLine]) async throws {
+        let failed = product(storage) { _ in throw CocoaError(.featureUnsupported) }
+        let unavailable = stopped(failed)
+        failed.present(unavailable,rows:rows,duration:9,configuration:"typed",inputRevision:"one")
+        try await settle(failed)
+        precondition(failed.notesPanel == nil && failed.notesStatus.contains("unavailable"))
+        failed.ready()
+        let retry = product(storage)
+        retry.open(unavailable)
+        precondition(retry.lines == rows && !retry.notesBusy && retry.notesPanel == nil)
+        retry.regenerateNotes()
+        try await settle(retry)
+        precondition(retry.notesPanel != nil && retry.visibleElapsed == nil)
+        retry.delete(unavailable)
+
+        // A file blocks creation of this disposable test directory. Advancing
+        // to the next meeting must not silently lose the unsaved transcript.
+        let blocked = storage.directory.appendingPathComponent("storage-test-"+UUID().uuidString)
+        try Data().write(to:blocked)
+        let repaired = MeetingHistory(directory:blocked)
+        let unsaved = product(repaired)
+        let id = stopped(unsaved)
+        unsaved.present(id,rows:rows,duration:9,configuration:"typed",inputRevision:"two")
+        try await settle(unsaved)
+        unsaved.ready()
+        precondition(unsaved.phase == .done && unsaved.lines == rows && !unsaved.alertText.isEmpty)
+        try FileManager.default.removeItem(at:blocked)
+        unsaved.ready()
+        precondition(unsaved.phase == .idle && unsaved.history.map(\.id) == [id])
+        let persisted = try repaired.load(id)
+        precondition(persisted.original == rows && persisted.validated != nil)
+        unsaved.delete(id)
+        print("PASS · unavailable generator, explicit retry after reopen, save failure retains transcript and retries")
+    }
+}
+
+private extension ProductTests {
+    @MainActor static func sharedHistory(_ storage: MeetingHistory, rows: [ReviewLine]) async throws {
+        let result = excerpts(ReviewLine.turns(rows))
+        enum ConcurrentAction { case delete, rename, freshNotes }
+        for action in [ConcurrentAction.delete, .rename, .freshNotes] {
+            let original = product(storage)
+            let id = stopped(original)
+            let file = storage.directory.appendingPathComponent(id.uuidString+".json")
+            original.present(id,rows:rows,duration:9,configuration:"typed",inputRevision:"first",hostGenerating:true)
+            precondition(original.notesBusy && original.record?.storageVersion != nil)
+            var published = 0
+            let subscription = original.$notesPanel.sink { if $0 != nil { published += 1 } }
+            let other = product(MeetingHistory(directory:storage.directory))
+            other.open(id)
+            precondition(other.record?.storageVersion == original.record?.storageVersion)
+            switch action {
+            case .delete:
+                other.delete(id)
+                precondition(!FileManager.default.fileExists(atPath:file.path))
+            case .rename:
+                other.rename("B",to:"Ari")
+                precondition(other.record?.revision == 1 && other.aliases["B"] == "Ari")
+            case .freshNotes:
+                other.regenerateNotes()
+                try await settle(other)
+                precondition(other.record?.revision == 0 && other.notesPanel != nil)
+            }
+            let before = try? Data(contentsOf:file)
+            original.takeInitialNotes(id,result,inputRevision:"first")
+            original.viewUpdated("notes")
+            original.regenerateNotes()
+            original.takeInitialNotes(id,result,inputRevision:"first")
+            subscription.cancel()
+            precondition(published == 0 && original.notesPanel == nil && !original.notesBusy)
+            precondition(original.phase == .idle && original.lines.isEmpty && original.record == nil)
+            let after = try? Data(contentsOf:file)
+            precondition(before == after, "Late result changed the other controller's meeting")
+            if action == .delete {
+                precondition(after == nil && original.history.isEmpty)
+                let remaining = try FileManager.default.contentsOfDirectory(atPath:storage.directory.path)
+                precondition(!remaining.contains { $0.contains(id.uuidString) })
+            } else {
+                try await settle(other)
+                original.open(id)
+                precondition(original.record?.storageVersion == other.record?.storageVersion)
+                precondition(original.notesPanel == other.notesPanel && original.notesPanel != nil)
+                if action == .rename {
+                    precondition(original.aliases["B"] == "Ari" && original.record?.revision == 1)
+                }
+                original.delete(id)
+            }
+        }
+        print("PASS · two controllers, deleted file stays absent, newer edits and same-revision saves retained, no stale UI")
     }
 }

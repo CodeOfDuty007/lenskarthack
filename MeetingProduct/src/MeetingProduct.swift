@@ -17,7 +17,16 @@ final class MeetingProduct: ObservableObject {
     @Published private(set) var subtitle = ""
     @Published private(set) var draft = ""
     @Published private(set) var lines: [ReviewLine] = []
+    /// Only the original diagnostic reader accepts a fixed count.
     @Published var count = 2
+    @Published private(set) var usesLegacyCount = false
+    @Published private(set) var speakerIDs: [String] = []
+    @Published private(set) var gaps: [String] = []
+    @Published private(set) var visibleElapsed: Double?
+    var waitSinceStop: Double? {
+        guard let stopped, !reviewing, phase == .processing || (notesBusy && record?.revision == 0) else { return nil }
+        return max(0, Self.clock - stopped)
+    }
     @Published private(set) var voices = 0
     @Published private(set) var reviewing = false
     @Published private(set) var history: [MeetingListItem] = []
@@ -52,6 +61,9 @@ final class MeetingProduct: ObservableObject {
     private var stopped: Double?
     private var generation: Task<Void,Never>?
     private var generationID = UUID()
+    private var watchdog: Task<Void,Never>?
+    private let notesTimeout: Duration
+    private var eligibleForVisibleClock = false
     private var unsaved = false
     private var pendingHostRevision: Int?
     private var firstUIUpdate: Double?
@@ -65,8 +77,10 @@ final class MeetingProduct: ObservableObject {
     }
 
     init(storage: MeetingHistory = MeetingHistory(), engine: String = "Apple Foundation Models",
-         availability: String? = nil, generator: @escaping Generator = { try await LocalBrief.extract($0) }) {
+         availability: String? = nil, notesTimeout: Duration = .seconds(55),
+         generator: @escaping Generator = { try await LocalBrief.extract($0) }) {
         self.storage = storage
+        self.notesTimeout = notesTimeout
         self.generate = generator
         self.engineName = engine
         self.notesAvailability = availability ?? (SystemLanguageModel.default.isAvailable
@@ -77,11 +91,20 @@ final class MeetingProduct: ObservableObject {
     func connect(availability: String? = nil, start: @escaping (UUID,Int) -> Void,
                  stop: @escaping (UUID) -> Void, retry: ((UUID) -> Void)? = nil,
                  clear: @escaping (UUID) -> Void) {
+        usesLegacyCount = true
         startCapture = start
         endCapture = stop
         retryCapture = retry
         releaseCapture = clear
         setAvailability(availability)
+    }
+    /// The fresh host chooses how to identify anonymous voices. The UI never
+    /// supplies a count or creates voice IDs for this path.
+    func connect(availability: String? = nil, start: @escaping (UUID) -> Void,
+                 stop: @escaping (UUID) -> Void, retry: ((UUID) -> Void)? = nil,
+                 clear: @escaping (UUID) -> Void) {
+        connect(availability:availability, start:{ id,_ in start(id) }, stop:stop, retry:retry, clear:clear)
+        usesLegacyCount = false
     }
     func setAvailability(_ problem: String?) {
         canRecord = problem == nil && startCapture != nil && endCapture != nil
@@ -128,7 +151,7 @@ final class MeetingProduct: ObservableObject {
     /// It cannot certify when pixels were drawn or individual phrases were spoken.
     func viewUpdated(_ stage: String) {
         guard !reviewing, let id = meetingID, !observedStages.contains(stage) else { return }
-        if stage == "draft", let began, phase == .recording, !draft.isEmpty {
+        if stage == "draft", let began, phase == .recording, !draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty {
             firstUIUpdate = max(0, Self.clock-began)
             observedStages.insert(stage)
             return
@@ -138,10 +161,16 @@ final class MeetingProduct: ObservableObject {
         observedStages.insert(stage)
         let isSummary = !(notesPanel?.citedRows?.isEmpty ?? true)
         let label = stage == "transcript" ? "Transcript" : (isSummary ? "Summary and cards" : "Excerpts and cards")
-        let item = String(format:"%@ · %.2f s from Stop to UI update",label,Self.clock-stopped)
+        let sinceStop = max(0, Self.clock-stopped)
+        let item = String(format:"%@ · %.2f s from Stop to UI update",label,sinceStop)
+        if observedStages.isSuperset(of:["transcript","notes"]), eligibleForVisibleClock,
+           isSummary, !isPartial, visibleElapsed == nil {
+            record?.visibleElapsed = sinceStop
+        }
         record?.measurements.append(item)
+        guard persistChanges() else { return }
+        visibleElapsed = record?.visibleElapsed
         details.append(item)
-        save()
     }
     func stop() {
         guard phase == .recording, let id = meetingID else { return }
@@ -158,10 +187,19 @@ final class MeetingProduct: ObservableObject {
     func fail(_ id: UUID, reason: String, retryable: Bool = false) {
         guard id == meetingID, [.asking,.recording,.processing].contains(phase) else { return }
         phase = .failed
+        draft = ""
         canRetry = retryable && retryCapture != nil
         subtitle = reason
         meter = 0
         Self.keepAwake(false)
+    }
+    /// A cancelled capture is terminal. Invalidate its ID before asking the
+    /// host to clear transient audio, including synchronously delivered callbacks.
+    func cancelled(_ id: UUID) {
+        guard id == meetingID, [.asking,.recording,.processing].contains(phase) else { return }
+        clearDisplay()
+        phase = .idle
+        releaseCapture?(id)
     }
     func retry() {
         guard phase == .failed, canRetry, let id = meetingID, let retryCapture else { return }
@@ -175,7 +213,8 @@ final class MeetingProduct: ObservableObject {
     /// No transcript, dates or notes are fabricated for empty or interrupted capture.
     func present(_ id: UUID, rows: [ReviewLine], duration: Double, partial: Bool = false,
                  gaps: [String] = [], configuration: String, inputRevision: String,
-                 measurements: [String] = [], firstDraft: Double? = nil, hostGenerating: Bool = false) {
+                 measurements: [String] = [], firstDraft: Double? = nil, hostGenerating: Bool = false,
+                 knownSpeakerIDs: [String] = []) {
         guard id == meetingID, !deleted.contains(id), [.processing,.recording].contains(phase) else { return }
         let time = Self.clock
         guard duration.isFinite, duration >= 0, !rows.isEmpty,
@@ -183,39 +222,55 @@ final class MeetingProduct: ObservableObject {
             fail(id,reason:"No clear speech was found. Move closer and try again.")
             return
         }
-        guard Set(rows.map(\.id)).count == rows.count, !rows.contains(where: { $0.id.isEmpty }) else {
+        guard !inputRevision.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
+              Set(rows.map(\.id)).count == rows.count,
+              !rows.contains(where: { $0.id.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty }) else {
             fail(id,reason:"Transcript references were incomplete. Retry the recording.")
             return
         }
+        let ordered = ReviewLine.timeline(rows)
         isPartial = partial || !gaps.isEmpty || stopped == nil
+        var visibleGaps = gaps.filter { !$0.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty }
+        if isPartial && visibleGaps.isEmpty {
+            visibleGaps.append("Recording interrupted. The missing interval is unknown.")
+        }
         seconds = duration
         elapsed = stopped.map { max(0,time - $0) }
-        realTime = firstDraft ?? realTime
+        if let firstDraft, firstDraft.isFinite, firstDraft >= 0 { realTime = firstDraft }
         meter = 0
         draft = ""
-        record = ReviewRecord(id:id, date:startedAt, timeZone:startedZone, duration:duration, expected:count,
-            original:rows, isPartial:isPartial, gaps:gaps, configuration:configuration,
-            inputRevision:inputRevision, measurements:measurements, firstDraft:realTime, labelled:elapsed)
+        let legacyIDs = usesLegacyCount ? (count == 3 ? ["A","B","C"] : ["A","B"]) : []
+        record = ReviewRecord(id:id, date:startedAt, timeZone:startedZone, duration:duration,
+            expected:usesLegacyCount ? count : 0, original:ordered, isPartial:isPartial, gaps:visibleGaps,
+            configuration:configuration, inputRevision:inputRevision, measurements:measurements,
+            firstDraft:realTime, labelled:elapsed,
+            knownSpeakerIDs:knownSpeakerIDs.compactMap(ReviewLine.identity) + legacyIDs)
         if let firstUIUpdate {
             record?.measurements.append(String(format:"First draft UI update · %.2f s",firstUIUpdate))
         }
+        if isPartial {
+            notesStatus = "Partial transcript. Check the gaps before using this record."
+            record?.notesState = notesStatus
+        }
+        guard persistChanges() else { return }
         redraw()
         phase = .done
-        save()
         if isPartial {
-            notesStatus = "Partial transcript. Check for gaps. Automatic notes paused."
             Self.keepAwake(false)
         } else if hostGenerating {
             pendingHostRevision = 0
             notesBusy = true
             notesStatus = "Writing notes on this iPhone…"
+            watchNotes(id:id,revision:0)
         } else {
             writeNotes(initial:true)
         }
     }
-    /// For a host that already launched its own local generation job for the original rows.
-    func takeInitialNotes(_ id: UUID, _ summary: MeetingSummary?) {
-        guard id == meetingID, phase == .done, record?.revision == 0, pendingHostRevision == 0 else { return }
+    /// A host-generated response must identify the exact original transcript.
+    /// Only the old count-based diagnostic adapter lacks a revision argument.
+    func takeInitialNotes(_ id: UUID, _ summary: MeetingSummary?, inputRevision: String? = nil) {
+        guard id == meetingID, phase == .done, record?.revision == 0, pendingHostRevision == 0,
+              record?.inputRevision == inputRevision || (usesLegacyCount && inputRevision == nil) else { return }
         pendingHostRevision = nil
         finishNotes(summary, initial:true, started:nil)
     }
@@ -226,38 +281,78 @@ final class MeetingProduct: ObservableObject {
         aliases = view.names
         editedRows = view.edited
         canUndo = !record.changes.isEmpty
-        voices = Set(lines.map(\.person).filter { $0 != "?" }).count
+        speakerIDs = record.speakerIDs
+        gaps = record.gaps
+        visibleElapsed = record.visibleElapsed
+        voices = Set(lines.compactMap { ReviewLine.identity($0.person) }).count
         notesPanel = record.validated
         details = [record.configuration] + record.gaps + record.measurements
         if let engine = record.notesEngine { details.append("Notes · "+engine) }
         if record.revision > 0 { details.append("Review revision \(record.revision) · \(editedRows.count) edited lines") }
         if let status = record.originalStatus, record.revision > 0 { details.append("Before edits · "+status) }
     }
-    private func save() {
-        guard let record, !deleted.contains(record.id), record.id == meetingID else { return }
+    /// Publish only if this controller still owns the current snapshot.
+    /// Ordinary write failures preserve the unsaved transcript for retry.
+    private func persistChanges() -> Bool {
+        guard var snapshot = record, !deleted.contains(snapshot.id), snapshot.id == meetingID else { return false }
         do {
-            try storage.save(record)
+            try storage.save(&snapshot)
+            record = snapshot
             if unsaved { alertText = "" }
             unsaved = false
-            history.removeAll { $0.id == record.id }
-            history.append(record.item)
+            history.removeAll { $0.id == snapshot.id }
+            history.append(snapshot.item)
             history.sort { $0.date > $1.date }
+        } catch let conflict as MeetingHistory.Conflict {
+            let id = snapshot.id
+            clearDisplay()
+            phase = .idle
+            history.removeAll { $0.id == id }
+            refreshHistory()
+            switch conflict {
+            case .deleted:
+                deleted.insert(id)
+                alertText = "This meeting was deleted in another window."
+            case .changed:
+                alertText = "This meeting changed in another window. Reopen it to see the latest version."
+            }
+            releaseCapture?(id)
+            return false
         } catch {
+            record = snapshot
             unsaved = true
             alertText = "Couldn’t save this meeting. Unlock your phone and retry before leaving."
         }
+        return true
     }
     func originalLine(_ index: Int) -> ReviewLine? {
         guard let original = record?.original, original.indices.contains(index) else { return nil }
         return original[index]
     }
-    func displayName(_ speaker: String) -> String { aliases[speaker] ?? speaker }
+    func displayName(_ speaker: String) -> String {
+        if let alias = aliases[speaker] { return alias }
+        guard let index = speakerIDs.firstIndex(of:speaker) else { return speaker }
+        if speaker.count == 1, let c = speaker.first, c.isASCII, c.isUppercase { return speaker }
+        return "Speaker \(index+1)"
+    }
+    func ownerName(_ entry: SummaryEntry) -> String? {
+        if let named = entry.namedOwner { return named }
+        guard let owner = entry.owner, speakerIDs.contains(owner) else { return nil }
+        let label = displayName(owner)
+        return aliases[owner] == nil && label == owner ? "Speaker \(owner)" : label
+    }
 
     func rename(_ speaker: String, to name: String) {
         let spelling = String(name.trimmingCharacters(in:.whitespacesAndNewlines).prefix(48))
-        guard phase == .done, speaker != "?", !spelling.isEmpty,
+        guard phase == .done, speakerIDs.contains(speaker), !spelling.isEmpty,
+              spelling.rangeOfCharacter(from:.controlCharacters) == nil,
               displayName(speaker) != spelling, lines.contains(where: { $0.person == speaker }) else { return }
-        guard !aliases.contains(where: { $0.key != speaker && $0.value.caseInsensitiveCompare(spelling) == .orderedSame }) else {
+        guard spelling != "?", !speakerIDs.contains(where: { key in
+            guard key != speaker else { return false }
+            let label = displayName(key)
+            return label.caseInsensitiveCompare(spelling) == .orderedSame ||
+                (label == key && "Speaker \(key)".caseInsensitiveCompare(spelling) == .orderedSame)
+        }) else {
             alertText = "This name is already used by another speaker in this meeting."
             return
         }
@@ -265,14 +360,19 @@ final class MeetingProduct: ObservableObject {
     }
     func relabel(_ index: Int, as speaker: String) {
         guard phase == .done, lines.indices.contains(index),
-              (["A","B","?"].contains(speaker) || (speaker == "C" && count >= 3)),
+              speaker == "?" || speakerIDs.contains(speaker),
               lines[index].person != speaker || lines[index].voiceUnclear else { return }
-        change(.speaker(index,speaker))
+        change(.turnVoice(lines[index].id,speaker))
     }
     func editText(_ index: Int, to value: String) {
         let text = value.trimmingCharacters(in:.whitespacesAndNewlines)
-        guard phase == .done, lines.indices.contains(index), !text.isEmpty, text != lines[index].text else { return }
-        change(.wording(index,text))
+        guard phase == .done, lines.indices.contains(index), !text.isEmpty else { return }
+        let row = lines[index]
+        let same = text == row.text.trimmingCharacters(in:.whitespacesAndNewlines)
+        // Explicit confirmation can resolve a word warning without changing
+        // the original spelling or making any assertion about the speaker.
+        guard !same || row.uncertainWords else { return }
+        change(.turnText(row.id,same ? row.text : text))
     }
     func undo() {
         guard phase == .done, let change = record?.changes.popLast() else { return }
@@ -287,44 +387,55 @@ final class MeetingProduct: ObservableObject {
         record?.revision += 1
         if case .alias = change, notesPanel != nil, !notesBusy {
             // Aliases are display-only. Ownership and evidence remain attached to voice IDs.
-            let current = record?.revision
-            record?.summaryRevision = current
+            let current = record?.sourceRevision
+            record?.summaryRevision = current?.revision
+            record?.notesSource = current
+            guard persistChanges() else { return }
             redraw()
-            save()
             return
         }
         cancelNotes()
-        record?.summary = nil
-        record?.summaryRevision = nil
-        record?.summarySources = []
-        record?.overviewSources = []
-        record?.notesState = "Changes pending review"
-        notesStatus = "Changes pending review"
+        record?.discardCurrentNotes()
+        notesStatus = isPartial ? "Partial transcript. Check the gaps before using this record." : "Changes pending review"
+        record?.notesState = notesStatus
+        guard persistChanges() else { return }
         redraw()
-        save()
         if !isPartial { writeNotes(initial:false,debounce:true) }
-        else { notesStatus = "Partial transcript. Check gaps before retrying notes." }
     }
     func regenerateNotes() {
-        guard phase == .done, !notesBusy else { return }
+        guard phase == .done, !notesBusy, !isPartial else { return }
         writeNotes(initial:false)
     }
     private func cancelNotes() {
         generationID = UUID()
         generation?.cancel()
         generation = nil
+        watchdog?.cancel()
+        watchdog = nil
+        eligibleForVisibleClock = false
         pendingHostRevision = nil
         notesBusy = false
         Self.keepAwake(false)
     }
+    private func watchNotes(id: UUID, revision: Int) {
+        let token = generationID
+        let timeout = notesTimeout
+        watchdog?.cancel()
+        watchdog = Task { [weak self] in
+            do { try await Task.sleep(for:timeout) } catch { return }
+            guard let self, self.meetingID == id, self.record?.revision == revision,
+                  self.notesBusy, self.phase == .done, self.generationID == token else { return }
+            self.cancelNotes()
+            self.finishNotes(nil, initial:false, started:nil)
+        }
+    }
+
     private func writeNotes(initial: Bool, debounce: Bool = false) {
-        guard phase == .done, let id = meetingID, let revision = record?.revision, !lines.isEmpty else { return }
+        guard phase == .done, !isPartial, let id = meetingID, let revision = record?.revision, !lines.isEmpty else { return }
         cancelNotes()
         let token = generationID
-        let input = lines.enumerated().map { i,row in
-            LocalBrief.Turn(id:i+1,speaker:row.voiceUnclear ? nil : row.person,
-                            text:row.text,uncertainSpeaker:row.voiceUnclear)
-        }
+        let input = ReviewLine.turns(lines)
+        watchNotes(id:id, revision:revision)
         notesBusy = true
         notesStatus = debounce ? "Updating notes after your edit…" : "Writing notes on this iPhone…"
         Self.keepAwake(true)
@@ -342,32 +453,41 @@ final class MeetingProduct: ObservableObject {
         }
     }
     private func finishNotes(_ summary: MeetingSummary?, initial: Bool, started: Double?) {
-        let end = Self.clock
+        guard phase == .done, let id = meetingID, id == record?.id, !deleted.contains(id),
+              !isPartial, let source = record?.sourceRevision else { return }
+        watchdog?.cancel()
+        watchdog = nil
         notesBusy = false
         generation = nil
         Self.keepAwake(false)
-        guard let summary, !summary.overview.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
-              let overviewIDs = summary.citedRows,
-              overviewIDs.allSatisfy({ $0 <= lines.count }),
-              summary.items.allSatisfy({ !$0.evidence.isEmpty && $0.evidence.allSatisfy { (1...lines.count).contains($0) } }) else {
+        // Both host and local generators pass this exact gate. Valid row
+        // numbers are necessary but do not prove owner, deadline or decision.
+        guard let summary, var checked = LocalBrief.validated(summary, against:ReviewLine.turns(lines)),
+              let overviewIDs = checked.citedRows, overviewIDs.allSatisfy({ $0 <= lines.count }),
+              checked.items.allSatisfy({ entry in
+                  !entry.evidence.isEmpty && Set(entry.evidence).count == entry.evidence.count &&
+                  entry.evidence.allSatisfy { (1...lines.count).contains($0) } &&
+                  (entry.owner == nil || entry.namedOwner == nil) &&
+                  (entry.dateNeedsReview != true || entry.due == nil) &&
+                  (entry.category != "open" || (entry.owner == nil && entry.namedOwner == nil))
+              }) else {
+            record?.discardCurrentNotes()
             notesStatus = "Notes unavailable. Tap refresh to retry on this device."
             record?.notesState = notesStatus
-            save()
+            guard persistChanges() else { return }
+            redraw()
             return
         }
+        let end = Self.clock
         let hasOverview = !overviewIDs.isEmpty
-        var checked = summary
         for i in checked.items.indices {
             let sources = checked.items[i].evidence.map { lines[$0-1] }
-            if isPartial || sources.contains(where: { $0.uncertainWords || $0.voiceUnclear }) {
-                checked.items[i].review = true
-            }
-            if checked.items[i].category == "task", let owner = checked.items[i].owner,
-               !sources.contains(where: { !$0.voiceUnclear && $0.person == owner }) {
-                checked.items[i].owner = nil
+            if sources.contains(where: { $0.uncertainWords || $0.voiceUnclear }) {
                 checked.items[i].review = true
             }
         }
+        eligibleForVisibleClock = initial && source.revision == 0 && hasOverview
+        record?.notesSource = source
         record?.overviewSources = overviewIDs.map { lines[$0-1].id }
         record?.summary = checked
         record?.summarySources = checked.items.map { note in note.evidence.map { lines[$0-1].id } }
@@ -385,9 +505,9 @@ final class MeetingProduct: ObservableObject {
             record?.originalStatus = status
         }
         record?.notesState = status
+        guard persistChanges() else { return }
         notesStatus = status
         redraw()
-        save()
     }
 
     func open(_ id: UUID) {
@@ -397,7 +517,7 @@ final class MeetingProduct: ObservableObject {
             clearDisplay()
             record = stored
             meetingID = id
-            count = stored.expected
+            if usesLegacyCount && [2,3].contains(stored.expected) { count = stored.expected }
             seconds = stored.duration
             realTime = stored.firstDraft
             elapsed = stored.labelled
@@ -405,27 +525,31 @@ final class MeetingProduct: ObservableObject {
             isPartial = stored.isPartial
             redraw()
             phase = .done
-            notesStatus = notesPanel == nil ? "Transcript saved. Tap refresh to prepare notes." : stored.notesState
+            if isPartial { notesStatus = "Partial transcript. Check the gaps before using this record." }
+            else if notesPanel != nil || stored.notesState.contains("unavailable") { notesStatus = stored.notesState }
+            else { notesStatus = "Transcript saved. Tap refresh to prepare notes." }
         } catch { alertText = "Couldn’t open this meeting. Unlock your phone and try again." }
     }
     /// Called only after the UI's destructive confirmation.
     func delete(_ id: UUID) {
-        guard history.contains(where: { $0.id == id }), phase == .idle || (phase == .done && meetingID == id) else { return }
+        guard !deleted.contains(id), (phase == .idle && history.contains(where: { $0.id == id })) ||
+                (phase == .done && meetingID == id && record?.id == id) else { return }
         if meetingID == id { cancelNotes() }
         do {
             try storage.remove(id)
             deleted.insert(id)
-            releaseCapture?(id)
             history.removeAll { $0.id == id }
             if meetingID == id { clearDisplay(); phase = .idle }
+            releaseCapture?(id)
         } catch { alertText = "This meeting couldn’t be removed. Please try again." }
     }
     func ready() {
         guard phase == .done || phase == .failed else { return }
-        if unsaved { save(); if unsaved { return } }
-        if let id = meetingID { releaseCapture?(id) }
+        if unsaved { guard persistChanges(), !unsaved else { return } }
+        let id = meetingID
         clearDisplay()
         phase = .idle
+        if let id { releaseCapture?(id) }
     }
     private func clearDisplay() {
         cancelNotes()
@@ -446,6 +570,9 @@ final class MeetingProduct: ObservableObject {
         reviewing = false
         isPartial = false
         aliases = [:]
+        speakerIDs = []
+        gaps = []
+        visibleElapsed = nil
         notesPanel = nil
         notesStatus = ""
         subtitle = ""

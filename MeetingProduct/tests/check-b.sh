@@ -15,4 +15,13 @@ xcrun swiftc -swift-version 5 -DLOCAL_BRIEF_TESTS src/LocalBrief.swift tests/Loc
 xcrun swiftc -swift-version 5 -DLOCAL_BRIEF_TESTS -DGEMMA_NOTES_TESTS \
   src/LocalBrief.swift src/GemmaNotes.swift tests/LocalBriefTests.swift tests/GemmaNotesTests.swift -o "$out/gemma-check"
 "$out/gemma-check"
-if [[ "${1:-}" == "--model" ]]; then "$out/brief-check" --handoff; fi
+xcrun swiftc -parse-as-library -swift-version 5 -D SCREEN_TESTS \
+  src/{NotesTypes,LocalBrief,MeetingHistory,MeetingView}.swift tests/ScreenTests.swift -o "$out/screen-check"
+"$out/screen-check"
+xcrun swiftc -parse-as-library -swift-version 5 -D WORKSHEET_TESTS \
+  src/{NotesTypes,LocalBrief,GemmaNotes}.swift tests/{WorksheetInput,WorksheetChecks}.swift -o "$out/worksheet-check"
+if [[ "${1:-}" == "--model" ]]; then
+  "$out/worksheet-check" --model
+else
+  "$out/worksheet-check"
+fi

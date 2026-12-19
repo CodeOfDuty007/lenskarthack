@@ -8,6 +8,10 @@ struct SummaryEntry: Codable, Sendable, Equatable {
     /// One-based, stable references to the transcript. A correction never reorders rows.
     var evidence: [Int]
     var review: Bool
+    /// True only when a stated deadline is disputed. Nil preserves earlier records.
+    var dateNeedsReview: Bool? = nil
+    /// Explicit named third parties are independent of meeting-local voice IDs and aliases.
+    var namedOwner: String? = nil
 }
 
 struct MeetingSummary: Codable, Sendable, Equatable {

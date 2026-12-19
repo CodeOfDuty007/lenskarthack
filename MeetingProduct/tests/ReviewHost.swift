@@ -24,8 +24,7 @@ import SwiftUI
                 guard !installed else { return }
                 installed = true
                 let product = model
-                product.count = 3
-                product.connect(start:{ [weak product] id,_ in
+                product.connect(start:{ [weak product] id in
                     guard let product else { return }
                     product.recordingBegan(id)
                     product.display(id,sequence:1,seconds:36,level:0.14,caption:"Friday nahi, Monday. Approval is still pending.")

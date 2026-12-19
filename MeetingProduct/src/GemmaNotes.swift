@@ -50,7 +50,7 @@ enum GemmaNotes {
 
     static func prepare(_ turns: [LocalBrief.Turn]) throws -> Request {
         let all = LocalBrief.cleanTurns(turns)
-        let eligible = all.filter { $0.text.utf8.count <= 360 }
+        let eligible = all.filter { !$0.uncertainWords && $0.text.utf8.count <= 360 }
         let selected = eligible.count > 9 ? LocalBrief.highlights(eligible) : eligible
         let excerpts = Array(selected.prefix(9))
         guard !excerpts.isEmpty else { throw Failure.noEvidence }
@@ -104,8 +104,9 @@ enum GemmaNotes {
                                      decisions: [], open: [], tasks: [], dropped: [])
         let summary = LocalBrief.assemble(request.all, draft, reason: "Unverified Gemma overview", focus: refs)
         let expected = proposal.overview + " " + evidence.sorted().map { "[\($0)]" }.joined(separator: " ")
-        guard summary.overview == expected else { throw Failure.rejected }
-        return summary
+        guard summary.overview == expected,
+              let checked = LocalBrief.validated(summary, against: request.all) else { throw Failure.rejected }
+        return checked
     }
 
     static func generate(_ turns: [LocalBrief.Turn], modelURL: URL) async throws -> MeetingSummary {

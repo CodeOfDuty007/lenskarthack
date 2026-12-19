@@ -9,6 +9,8 @@ struct SummaryEntry: Codable, Sendable {
     var due: String?
     var evidence: [Int]
     var review: Bool
+    var dateNeedsReview: Bool? = nil
+    var namedOwner: String? = nil
 }
 struct MeetingSummary: Codable, Sendable {
     var overview: String
@@ -96,7 +98,7 @@ enum BriefTests {
             }
             let mode = notes.overview.contains("Review these transcript excerpts") ? "fallback" : "generated"
             print(mock.name, mode, "seconds", seconds, "exact", exact, "/", key.count, "dated", dated, "/", key.filter { $0.due != nil }.count, "dueMatch", dueMatch, "inputLabels", labels, "cards", cards.count)
-            print(String(decoding: try JSONEncoder().encode(notes), as: UTF8.self))
+            print("Cards", notes.items.count)
         }
     }
 
@@ -155,7 +157,7 @@ enum BriefTests {
         }
         let start = Date()
         let notes = try await LocalBrief.extract(rows)
-        print("Five-minute replay", Date().timeIntervalSince(start), "s", notes.overview)
+        print("Five-minute replay", Date().timeIntervalSince(start), "s", "cards", notes.items.count)
         for category in ["task","open","dropped","review"] {
             let cards = notes.items.filter { $0.category == category }
             print(category, cards.count, "references", cards.map(\.evidence))
@@ -227,16 +229,16 @@ enum BriefTests {
         let actions = notes.items.filter { $0.category == "task" }
         precondition(actions.count == 2)
         guard let quote = actions.first(where: { $0.text.contains("quote") }) else { preconditionFailure("Missing quote") }
-        precondition(quote.evidence == [2, 6] && quote.due == "Monday" && !quote.text.contains("Friday"))
-        precondition(quote.owner == (uncertain ? nil : "B") && (!uncertain || quote.review))
+        precondition(quote.evidence == [2, 5, 6] && quote.due == (uncertain ? nil : "Monday") && !quote.text.contains("Friday"))
+        precondition(quote.owner == (uncertain ? nil : "B") && (!uncertain || (quote.review && quote.dateNeedsReview == true)))
         precondition(actions.contains { $0.text.contains("cost sheet") && $0.owner == "C" && $0.due == "Thursday 10 am" && $0.evidence == [3] })
         precondition(notes.items.contains { $0.category == "decision" && $0.evidence == [4] &&
             $0.text.contains("Jaipur-only") && $0.text.contains("₹50,000") })
-        precondition(notes.items.contains { $0.category == "open" && $0.evidence == [7] && $0.owner == nil && $0.due == nil })
+        precondition(notes.items.contains { $0.category == "review" && $0.review && $0.evidence == [7] && $0.owner == nil && $0.due == nil })
         precondition(notes.items.contains { $0.category == "dropped" && $0.evidence == [8] && $0.text.contains("airport kiosk") })
         precondition(notes.items.contains { $0.category == "open" && $0.evidence == [9] && $0.text.contains("signage") && $0.owner == nil && $0.due == nil })
         precondition(!notes.items.contains { $0.category == "decision" && $0.evidence.contains(7) })
-        precondition(!notes.items.contains { ($0.category == "task" || $0.category == "open") && ($0.evidence.contains(1) || $0.evidence.contains(5)) })
+        precondition(!notes.items.contains { ($0.category == "task" || $0.category == "open") && ($0.evidence.contains(1) || $0.evidence == [5]) })
         precondition(!notes.overview.lowercased().contains("approved"))
         precondition(!notes.overview.lowercased().contains("approval was granted"))
     }
@@ -260,8 +262,8 @@ enum BriefTests {
             if useModel {
                 let start = Date()
                 result = try await LocalBrief.extract(rows)
-                print("Reconstruction", name, "seconds", Date().timeIntervalSince(start), result.overview)
-                print(String(decoding: try JSONEncoder().encode(result.items), as: UTF8.self))
+                print("Reconstruction", name, "seconds", Date().timeIntervalSince(start), "generated", result.overview.hasSuffix("]"))
+                print("Cards", result.items.count)
             } else {
                 result = LocalBrief.assemble(LocalBrief.cleanTurns(rows), nil, reason: "Rules")
             }
@@ -328,7 +330,7 @@ enum BriefTests {
                 let start = Date()
                 let summary = try await LocalBrief.extract(rows)
                 checkVariant(summary, i)
-                print("Variation", i + 1, Date().timeIntervalSince(start), "seconds", summary.overview)
+                print("Variation", i + 1, Date().timeIntervalSince(start), "seconds", "generated", summary.overview.hasSuffix("]"))
             }
         }
         let numeric = [Turn(id: 1, speaker: "C", text: "The final shipment contains 12 crates, not 15 crates.", uncertainSpeaker: false)]
@@ -356,7 +358,8 @@ enum BriefTests {
             let sample = actions.first { $0.evidence == [2, 5] }
             precondition(sample != nil && sample?.owner == (i == 1 ? nil : "B"))
             precondition(sample?.text.contains("Wednesday") == false)
-            precondition(sample?.due == (i == 2 ? "next week" : "Thursday"))
+            precondition(sample?.due == (i == 1 ? nil : (i == 2 ? "next week" : "Thursday")))
+            if i == 1 { precondition(sample?.dateNeedsReview == true) }
             if i != 0 { precondition(sample?.review == true) }
             precondition(actions.contains { $0.owner == "A" && $0.due == "Friday" && $0.evidence == [3] })
             precondition(summary.items.contains { $0.category == "decision" && $0.text.contains("Pune") })
@@ -373,10 +376,12 @@ enum BriefTests {
         let invalid = [Turn(id: 0, speaker: "A", text: "I will answer.", uncertainSpeaker: false),
                        Turn(id: 1, speaker: "B", text: "I will answer.", uncertainSpeaker: false),
                        Turn(id: 1, speaker: "A", text: "I will answer.", uncertainSpeaker: false),
-                       Turn(id: 2, speaker: "D", text: "I will prepare the schedule tomorrow.", uncertainSpeaker: false)]
+                       Turn(id: 2, speaker: "?", text: "I will prepare the schedule tomorrow.", uncertainSpeaker: false)]
         let cleaned = LocalBrief.cleanTurns(invalid)
         precondition(cleaned.count == 1 && cleaned.first?.speaker == nil)
         precondition(LocalBrief.assemble(cleaned, nil, reason: "Test").items.first?.owner == nil)
+        let late = [Turn(id: 7, speaker: "D", text: "I will check the doors tomorrow.", uncertainSpeaker: false)]
+        precondition(LocalBrief.assemble(LocalBrief.cleanTurns(late), nil, reason: "Test").items.first?.owner == "D")
         let unsafe = LocalBrief.Draft(overview: "Pune pilot confirmed.", evidence: [1, 999], decisions: [7], open: [], tasks: [], dropped: [])
         let fabricated = LocalBrief.Draft(overview: "Pune pilot unanimously approved.", evidence: [1, 7], decisions: [7], open: [], tasks: [], dropped: [])
         let cleanedExample = LocalBrief.cleanTurns(normal)
@@ -404,8 +409,8 @@ enum BriefTests {
         for (i, rows) in tests.enumerated() {
             let start = Date()
             let result = try await LocalBrief.extract(rows)
-            print("Model case \(i) in \(String(format: "%.2f", Date().timeIntervalSince(start))) s · \(result.overview)")
-            print(String(decoding: try JSONEncoder().encode(result.items), as: UTF8.self))
+            print("Model case \(i) in \(String(format: "%.2f", Date().timeIntervalSince(start))) s · cards \(result.items.count)")
+            print("Cards", result.items.count)
             check(result, i)
         }
 
@@ -427,7 +432,7 @@ enum BriefTests {
         }
         let start = Date()
         let summary = try await LocalBrief.extract(long)
-        print("Length test", long.map { $0.text.split(separator: " ").count }.reduce(0,+), "words", Date().timeIntervalSince(start), "s", summary.overview)
+        print("Length test", long.map { $0.text.split(separator: " ").count }.reduce(0,+), "words", Date().timeIntervalSince(start), "s", "generated", summary.overview.hasSuffix("]"))
         precondition(summary.items.contains { $0.evidence == [2, 45] && $0.owner == "B" && $0.due == "Thursday" })
         precondition(summary.items.allSatisfy { !$0.evidence.contains(48) })
     }

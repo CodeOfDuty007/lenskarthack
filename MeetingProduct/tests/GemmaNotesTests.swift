@@ -31,7 +31,7 @@ import Foundation
         precondition(!summary.items.contains { $0.category == "decision" && $0.evidence.contains(6) })
         let conflict = try GemmaNotes.prepare(BriefTests.example(conflict: true))
         let disputed = try GemmaNotes.validate(good, request: conflict)
-        precondition(disputed.items.contains { $0.evidence == [2,5] && $0.owner == nil && $0.review })
+        precondition(disputed.items.contains { $0.evidence == [2,5] && $0.owner == nil && $0.review && $0.due == nil && $0.dateNeedsReview == true })
 
         let adversarial = [
             good + good,
@@ -71,6 +71,24 @@ import Foundation
         let reversed = #"{"evidence":[31,4], "overview":"The team discussed red cases and stock labels."}"#
         let verified = try GemmaNotes.validate(reversed, request: sparse)
         precondition(verified.overview.hasSuffix("[4] [31]"))
+        // Direct decoder tests. The adapter may list separate supported topics
+        // but cannot combine an object from one turn with another turn's action.
+        let related = try GemmaNotes.prepare([
+            Turn(id: 3, speaker:"A", text:"Badge printing was delayed.", uncertainSpeaker:false),
+            Turn(id: 9, speaker:"B", text:"The lanyard budget is fixed.", uncertainSpeaker:false),
+            Turn(id: 12, speaker:"C", text:"The booth map is ready.", uncertainSpeaker:false),
+            Turn(id: 13, speaker:"B", text:"Main UV kit check karungi.", uncertainSpeaker:false),
+            Turn(id: 14, speaker:"C", text:"The PA rig is ready.", uncertainSpeaker:false)
+        ])
+        try rejects(#"{"overview":"The team discussed lanyard printing.","evidence":[3,9]}"#, related)
+        try rejects(#"{"overview":"The team discussed badge budget and lanyard printing.","evidence":[3,9]}"#, related)
+        let separate = try GemmaNotes.validate(#"{"overview":"The team discussed badge printing and lanyard budget.","evidence":[3,9]}"#, request:related)
+        precondition(separate.overview.hasSuffix("[3] [9]"))
+        let shortNoun = try GemmaNotes.validate(#"{"overview":"The team discussed booth map.","evidence":[12]}"#, request:related)
+        precondition(shortNoun.overview.hasSuffix("[12]"))
+        let acronym = try GemmaNotes.validate(#"{"overview":"The team discussed UV kit.","evidence":[13]}"#, request:related)
+        precondition(acronym.overview.hasSuffix("[13]") && acronym.items.contains { $0.owner == "B" && !$0.review && $0.due == nil })
+        try rejects(#"{"overview":"The team discussed PA kit.","evidence":[13,14]}"#, related)
         let many = (1...50).map { i in
             Turn(id: i, speaker: "A", text: "The team discussed storage containers.", uncertainSpeaker: false)
         }
