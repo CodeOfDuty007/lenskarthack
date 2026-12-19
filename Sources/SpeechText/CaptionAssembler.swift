@@ -1,6 +1,18 @@
 import MeetingContract
 
 extension RecognizedToken {
+    /// Match case and incidental punctuation only. Never render this key.
+    fileprivate var captionKey: String {
+        let words = lexicalWords(text)
+        return words.isEmpty ? text : words.joined(separator: " ")
+    }
+
+    fileprivate func sameOccurrence(as other: Self) -> Bool {
+        guard let a = interval, let b = other.interval, captionKey == other.captionKey else { return false }
+        let overlap = min(a.upperBound, b.upperBound) - max(a.lowerBound, b.lowerBound)
+        return overlap > max(a.count, b.count) / 2
+    }
+
     var interval: Range<Int>? {
         guard timing != .unknown, let startMS, let endMS,
               startMS >= 0, startMS < endMS else { return nil }
@@ -30,7 +42,7 @@ struct CaptionAssembler: Sendable {
               previousWindow.map({ window.lowerBound >= $0.lowerBound }) ?? true
         else { return false }
 
-        let incoming = tokens.filter { $0.interval?.overlaps(window) ?? true }
+        var incoming = tokens.filter { $0.interval?.overlaps(window) ?? true }
         if let previousWindow {
             let left = window.lowerBound
             // Only words entirely before the window can become stable.
@@ -45,8 +57,26 @@ struct CaptionAssembler: Sendable {
                 prefixEnd = index + 1
             }
             stable.append(contentsOf: draft.prefix(prefixEnd))
+            // A small shift of the end offset can bring a stable word back
+            // into the new window. Keep stable text immutable.
+            if let last = stable.last, last.timing == .word,
+               let first = incoming.first, first.timing == .word,
+               last.sameOccurrence(as: first) {
+                incoming.removeFirst()
+            }
             let remainder = draft.dropFirst(prefixEnd)
-            let tail = remainder.drop { ($0.interval?.lowerBound ?? previousWindow.lowerBound) < window.upperBound }
+            restoreUntimedRuns(from: remainder, in: &incoming)
+            // A short retry must cover a majority of a word before its
+            // absence can remove that word from the right edge.
+            let tail = remainder.drop { old in
+                guard let span = old.interval else { return true }
+                guard span.lowerBound < window.upperBound else { return false }
+                if span.upperBound <= window.upperBound { return true }
+                let covered = window.upperBound - max(span.lowerBound, left)
+                return covered > span.count / 2 || incoming.contains {
+                    $0.sameOccurrence(as: old)
+                }
+            }
 
             // A word across the edge may reappear on a retry of this window.
             // Keep it replaceable until the window advances past its end.
@@ -64,7 +94,7 @@ struct CaptionAssembler: Sendable {
                 if count > 0 { retained = boundary.dropLast(count) }
             }
 
-            // With no old clock, require an exact suffix/prefix match.
+            // With no old clock, require a normalized suffix/prefix match.
             if previousWindow.lowerBound < left, previousWindow.overlaps(window),
                remainder.allSatisfy({ $0.interval == nil }) {
                 stable.append(contentsOf: remainder.dropLast(overlapCount(remainder, incoming)))
@@ -78,9 +108,35 @@ struct CaptionAssembler: Sendable {
         return true
     }
 
+    // An untimed run belongs before its next source anchor. A refresh
+    // that repeats the anchor alone cannot establish that the run was
+    // absent. Carry it forward without assigning it the anchor's time.
+    private func restoreUntimedRuns(from remainder: ArraySlice<RecognizedToken>,
+                                    in incoming: inout [RecognizedToken]) {
+        var cursor = incoming.startIndex
+        var pending: [RecognizedToken] = []
+        for token in remainder {
+            guard token.interval != nil else {
+                pending.append(token)
+                continue
+            }
+            defer { pending.removeAll(keepingCapacity: true) }
+            guard !pending.isEmpty,
+                  let index = incoming[cursor...].firstIndex(where: {
+                      $0.sameOccurrence(as: token)
+                  }) else { continue }
+            if index == 0 || incoming[index - 1].interval != nil {
+                incoming.insert(contentsOf: pending, at: index)
+                cursor = index + pending.count + 1
+            } else {
+                cursor = index + 1
+            }
+        }
+    }
+
     private func overlapCount(_ old: ArraySlice<RecognizedToken>, _ new: [RecognizedToken]) -> Int {
         stride(from: min(old.count, new.count), through: 1, by: -1).first { count in
-            old.suffix(count).elementsEqual(new.prefix(count)) { $0.text == $1.text }
+            old.suffix(count).elementsEqual(new.prefix(count)) { $0.captionKey == $1.captionKey }
         } ?? 0
     }
 

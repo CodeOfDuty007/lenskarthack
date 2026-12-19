@@ -1,29 +1,50 @@
 import Foundation
 
+/// Currency symbols and leading signs are meaningful next to a number.
+func isAmountPrefix(_ text: String) -> Bool {
+    if text == "rs" || text == "rs." { return true }
+    guard text.unicodeScalars.count == 1, let scalar = text.unicodeScalars.first else { return false }
+    return scalar.properties.generalCategory == .currencySymbol || "+−-".unicodeScalars.contains(scalar)
+}
+
 /// Comparison keys only. Retain Indic combining marks and distinguish
 /// decimal points and clock separators from incidental punctuation.
 func lexicalWords(_ text: String) -> [String] {
     let characters = Array(text.lowercased())
     var result: [String] = []
     var current = ""
+    var prefix = ""
     for (index, character) in characters.enumerated() {
         if character.isLetter || character.isNumber {
+            if character.isNumber && current.isEmpty { current = prefix }
+            prefix = ""
             current.append(character)
+        } else if current.isEmpty && isAmountPrefix(String(character)) {
+            prefix.append(character)
+        } else if character == "%", current.last?.isNumber == true {
+            current.append(character)
+        } else if character == "%", current.isEmpty, result.last?.last?.isNumber == true {
+            result[result.count - 1].append(character)
         } else if character == "'" || character == "’" {
             continue
         } else if [".", ":", ","].contains(character), current.last?.isNumber == true,
                   index + 1 < characters.count, characters[index + 1].isNumber {
             if character != "," { current.append(character) }
-        } else if !current.isEmpty {
-            result.append(current)
-            current = ""
+        } else {
+            if !current.isEmpty {
+                result.append(current)
+                current = ""
+            }
+            if !character.isWhitespace { prefix = "" }
         }
     }
     if !current.isEmpty { result.append(current) }
     return result
 }
 
-/// D2 scoring only. V1 maps Devanagari digits to ASCII, the listed Hindi
+/// D2-v2 keeps currency symbols, signs and percent markers with digit
+/// strings. Changing a marker changes one scored word. Incidental punctuation
+/// remains ignored. V2 maps Devanagari digits to ASCII, the listed Hindi
 /// cardinals 0...99 in Roman/Devanagari to digits, and sau, hazaar, lakh
 /// and crore to their scales. A single nonzero cardinal followed by one
 /// scale may match one digit string at zero edits. No general transliteration.
@@ -33,7 +54,7 @@ func lexicalWords(_ text: String) -> [String] {
 /// Freeze this version before viewing output. Never render these keys.
 public enum WordErrorScorer {
     /// Frozen worksheet equivalence map identifier.
-    public static let version = "D2-v1"
+    public static let version = "D2-v2"
 
     /// Roman and Devanagari Hindi forms keyed by lowercase spelling.
     public static let cardinals: [String: Int] = {
@@ -106,19 +127,22 @@ public enum WordErrorScorer {
         }
         let source = lexicalWords(reference)
         let target = lexicalWords(hypothesis)
-        func compounds(_ words: [String]) -> [Int: String] {
+        func compounds(_ words: [String], normalized: [String]) -> [Int: String] {
             var values: [Int: String] = [:]
             for i in words.indices.dropFirst() {
                 let first = words[i - 1]
                 guard !protected.contains(first), !protected.contains(words[i]),
-                      let scale = scales[words[i]], let factor = cardinals[first] ?? Int(first),
+                      let scale = scales[words[i]], normalized[i - 1].allSatisfy(\.isNumber),
+                      let factor = Int(normalized[i - 1]),
                       (1...99).contains(factor) else { continue }
                 values[i + 1] = String(factor * scale)
             }
             return values
         }
-        let edits = wordEdits(keys(source), keys(target),
-                              sourcePairs: compounds(source), targetPairs: compounds(target))
+        let sourceKeys = keys(source), targetKeys = keys(target)
+        let edits = wordEdits(sourceKeys, targetKeys,
+                              sourcePairs: compounds(source, normalized: sourceKeys),
+                              targetPairs: compounds(target, normalized: targetKeys))
         return Score(referenceWords: source.count,
                      substitutions: edits.filter { !$0.source.isEmpty && !$0.target.isEmpty }.count,
                      deletions: edits.filter { $0.target.isEmpty }.count,

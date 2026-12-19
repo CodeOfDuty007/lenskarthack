@@ -25,7 +25,7 @@ struct RecognitionChange: Equatable, Sendable {
 enum RecognitionReview {
     private typealias Kind = RecognitionChange.Kind
     private static let negatives: Set<String> = [
-        "na", "nahi", "nahin", "nhi", "मत", "न", "ना", "नहीं", "नही", "no", "not", "dont", "never",
+        "na", "nahi", "nahin", "nhi", "mat", "मत", "न", "ना", "नहीं", "नही", "no", "not", "dont", "never",
         "cant", "wont", "isnt", "didnt", "wouldnt", "couldnt", "shouldnt", "doesnt", "wasnt", "arent"
     ]
     private static let weekdays: Set<String> = [
@@ -85,21 +85,35 @@ enum RecognitionReview {
     /// Align comparison keys only. Group adjacent edits so a multi-token
     /// amount or a split word is reviewed with both complete readings.
     static func disputes(draft: [RecognizedToken], final: [RecognizedToken]) -> [RecognitionChange] {
-        func keys(_ tokens: [RecognizedToken]) -> [String] {
-            tokens.map { token in
-                let key = lexicalWords(token.text).joined(separator: " ")
-                guard key.contains(where: \.isNumber) else { return key }
-                // A changed currency, sign or percentage is review evidence
-                // even when the digits themselves have not changed.
-                let units = token.text.filter { "₹$£€¥%+−-".contains($0) }
-                return units + key
+        // Align a numeric expression as one unit. Boundaries translate each
+        // edit back to the original tokens, including separately emitted signs.
+        func keys(_ tokens: [RecognizedToken]) -> ([String], [Int]) {
+            let parts = tokens.map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            var keys: [String] = []
+            var offsets = [0]
+            var i = 0
+            while i < parts.count {
+                var number = i
+                while number < parts.count && isAmountPrefix(parts[number]) { number += 1 }
+                if number < parts.count && parts[number].contains(where: \.isNumber) {
+                    var end = number + 1
+                    if end < parts.count && parts[end] == "%" { end += 1 }
+                    let text = parts[i..<end].joined()
+                    keys.append(lexicalWords(text).joined(separator: " "))
+                    i = end
+                } else {
+                    keys.append(lexicalWords(parts[i]).joined(separator: " "))
+                    i += 1
+                }
+                offsets.append(i)
             }
+            return (keys, offsets)
         }
-        let before = keys(draft)
-        let after = keys(final)
+        let (before, source) = keys(draft)
+        let (after, target) = keys(final)
         var groups: [WordEdit] = []
         let edits = wordEdits(before, after) { i, j in
-            guard let a = draft[i].interval, let b = final[j].interval else { return false }
+            guard let a = draft[source[i]].interval, let b = final[target[j]].interval else { return false }
             return a.overlaps(b)
         }
         for edit in edits {
@@ -114,8 +128,10 @@ enum RecognitionReview {
         return groups.compactMap { edit in
             let kinds = classify(before, in: edit.source).union(classify(after, in: edit.target))
             guard !kinds.isEmpty else { return nil }
-            return RecognitionChange(kinds: kinds, draftRange: edit.source, finalRange: edit.target,
-                                      draft: Array(draft[edit.source]), final: Array(final[edit.target]))
+            let a = source[edit.source.lowerBound]..<source[edit.source.upperBound]
+            let b = target[edit.target.lowerBound]..<target[edit.target.upperBound]
+            return RecognitionChange(kinds: kinds, draftRange: a, finalRange: b,
+                                     draft: Array(draft[a]), final: Array(final[b]))
         }
     }
 }
