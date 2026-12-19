@@ -20,9 +20,9 @@ struct TimedWord: Equatable {
 public struct CoverageThresholds: Sendable, Equatable {
     public let minCoverage: Double
     public let minLead: Double
-    /// Supply the model's minimum to flag short solo runs. Nil skips this
-    /// eligibility check. Conflicting voices still trigger the short-word
-    /// safeguard. No embedding model is run by the attributor.
+    /// Supply the measured minimum to flag short solo runs and gate transfers.
+    /// Nil skips the solo recheck and uses 400 ms for identity reconciliation
+    /// and short words with conflicting voices. No embedding model runs here.
     public let voiceCheckMinimumMS: Int?
 
     /// Use the measured minimum for the exact embedding model and runtime.

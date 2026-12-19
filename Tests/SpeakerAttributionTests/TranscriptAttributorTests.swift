@@ -152,7 +152,7 @@ extension TranscriptAttributorTests {
 extension TranscriptAttributorTests {
     @Test func renumberedVoicesAndLateJoiner() throws {
         let words = [word("1", "हाँ", 0, 100), word("2", "okay", 100, 500),
-                     word("3", "later", 500, 900), word("4", "और", 900, 1000)]
+                     word("3", "later", 500, 900), word("4", "और", 900, 1400)]
         let original = attributor.attribute(
             words: Array(words.prefix(3)),
             segments: [segment("0", 0, 100), segment("1", 100, 500), segment("0", 500, 900)]
@@ -163,9 +163,9 @@ extension TranscriptAttributorTests {
         // voice's evidence is later in the meeting.
         let rerun = attributor.attribute(
             words: words,
-            segments: [segment("0", 0, 500), segment("1", 500, 900), segment("2", 900, 1000)]
+            segments: [segment("0", 0, 500), segment("1", 500, 900), segment("2", 900, 1400)]
         )
-        let result = attributor.reconcile(rerun, with: original)
+        let result = attributor.reconcile(rerun, with: original, confirmedNewLocalLabels: ["2"])
         let mapped = result.transcript
         #expect(result.ambiguousLocalLabels.isEmpty)
         #expect(mapped.speakerIDByLocalLabel["0"] == second)
@@ -188,7 +188,9 @@ extension TranscriptAttributorTests {
         let rerun = attributor.attribute(words: words, segments: [
             segment("x", 0, 90), segment("x", 0, 90), segment("x", 160, 240), segment("y", 90, 160)
         ])
-        let mapped = attributor.reconcile(rerun, with: original).transcript
+        // The shortest intended shared anchor in this fixture is 70 ms.
+        let resolver = TranscriptAttributor(thresholds: .init(voiceCheckMinimumMS: 70))
+        let mapped = resolver.reconcile(rerun, with: original).transcript
         // 80 + 70 is greater than 90 + 0. The duplicate contributes once.
         let a = try #require(original.speakerIDByLocalLabel["a"])
         let b = try #require(original.speakerIDByLocalLabel["b"])
@@ -196,6 +198,7 @@ extension TranscriptAttributorTests {
     }
 
     @Test func tiedIdentityIsWithheldAndUnrelatedVoiceSurvives() {
+        let attributor = TranscriptAttributor(thresholds: .init(voiceCheckMinimumMS: 100))
         let words = [word("1", "हाँ", 0, 100), word("2", " yes", 100, 200), word("3", "?", 200, 300)]
         let original = attributor.attribute(words: words, segments: [
             segment("a", 0, 100), segment("b", 100, 200), segment("c", 200, 300)
@@ -222,8 +225,8 @@ extension TranscriptAttributorTests {
                                  segments: [segment("0", start, start + 50)])
         }
         let first = single(0)
-        let second = attributor.reconcile(single(50), with: first).transcript
-        let third = attributor.reconcile(single(100), with: second).transcript
+        let second = attributor.reconcile(single(50), with: first, confirmedNewLocalLabels: ["0"]).transcript
+        let third = attributor.reconcile(single(100), with: second, confirmedNewLocalLabels: ["0"]).transcript
         #expect(Set(first.speakerIDs + second.speakerIDs + third.speakerIDs).count == 3)
     }
 }

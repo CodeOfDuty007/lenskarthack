@@ -28,59 +28,84 @@ extension AttributionFragment {
 }
 
 extension SpeakerTimeline {
-    /// Reconcile local labels in this pass against one meeting's activity on
-    /// the same capture clock. Pass all reserved IDs, even for absent voices.
-    /// A window without shared speech cannot distinguish a return from a new
-    /// voice. Supply independently established joiners in that case.
+    /// A label without an anchor may be a returning voice. Only independent
+    /// evidence can confirm a new voice once the meeting has identities.
     enum Pass {
-        case fullTimeline
+        case rerun(confirmedNew: Set<Int>)
         case window(confirmedNew: Set<Int>)
+
+        static let fullTimeline = Pass.rerun(confirmedNew: [])
     }
 
-    // Trial gates on shared solo activity, in milliseconds. A short
-    // boundary shift is only tolerable if the other voice is accounted for.
-    static let minimumCleanSupportMS = 20
     private static let boundaryToleranceMS = 100
+
+    /// Both inputs have already unioned each label's activity and excluded
+    /// simultaneous speech. Intersect before applying the continuous minimum.
+    private func sharedSolo(_ label: Int, with reference: [Range<Int>]) -> [Range<Int>] {
+        clean[label, default: []].flatMap { span in
+            reference.intersections(with: span).map { $0.clamped(to: span) }
+        }
+    }
+
+    /// A small discrepancy must border a supported run and lie in the same
+    /// uninterrupted solo span on at least one pass. A short isolated turn
+    /// is a conflict even if the silences on either side are very short.
+    private static func isBoundary(_ conflict: Range<Int>, near anchors: [Range<Int>],
+                                   in solo: [Range<Int>], minimumMS: Int) -> Bool {
+        guard conflict.count <= boundaryToleranceMS,
+              let run = solo.intersections(with: conflict).first else { return false }
+        return anchors.intersections(with: run).contains { anchor in
+            guard anchor.count >= minimumMS else { return false }
+            let gap = max(anchor.lowerBound, conflict.lowerBound) - min(anchor.upperBound, conflict.upperBound)
+            return gap <= boundaryToleranceMS
+        }
+    }
 
     func reconcile(
         against meeting: SpeakerTimeline,
         reservedIDs: Set<Int> = [],
-        pass: Pass
+        pass: Pass,
+        thresholds: CoverageThresholds = .init()
     ) -> [Int: IdentityMatch] {
         let local = activity.keys.sorted()
         let previous = meeting.activity.keys.sorted()
-        if hasInvalidActivity || meeting.hasInvalidActivity {
+        let minimum = thresholds.effectiveVoiceMinimumMS
+        guard !hasInvalidActivity, !meeting.hasInvalidActivity, minimum > 0 else {
             return Dictionary(uniqueKeysWithValues: local.map { ($0, .review(.invalidActivity)) })
         }
         var reserved = reservedIDs.union(previous)
-        let firstPass = reserved.isEmpty
+        // Only an initial window seeds a meeting. A rerun after a pass with
+        // no activity must still protect identities from earlier revisions.
+        let initialWindow: Bool
         let confirmedNew: Set<Int>
         switch pass {
-        case .fullTimeline: confirmedNew = []
-        case .window(let labels): confirmedNew = labels
+        case .rerun(let labels):
+            initialWindow = false
+            confirmedNew = labels
+        case .window(let labels):
+            initialWindow = reserved.isEmpty
+            confirmedNew = labels
         }
-        let weights = local.map { label in
-            // An independently confirmed joiner cannot compete for an old
-            // identity, even when the new voice interrupts an old one.
-            if confirmedNew.contains(label) { return Array(repeating: 0, count: previous.count) }
-            return previous.map { id in
-                clean[label, default: []].reduce(0) { total, span in
-                    total + meeting.clean[id, default: []].coveredMS(in: span)
-                }
+        // Short intersections can veto a conflicting transfer, but never
+        // contribute weight, even when many of them add up to the minimum.
+        let shared = local.map { label in
+            previous.map { id in
+                confirmedNew.contains(label) ? [] : sharedSolo(label, with: meeting.clean[id, default: []])
             }
         }
-        let matches = OverlapAssignment(weights).uniqueColumns
-        // A transfer needs both an absolute floor and at least one fifth
-        // of the shorter solo history. Tiny accidental intersections on
-        // long recordings must not qualify as established voices.
-        let supported = matches.filter { row, column in
-            let support = weights[row][column]
-            let localMS = clean[local[row], default: []].reduce(0) { $0 + $1.count }
-            let oldMS = meeting.clean[previous[column], default: []].reduce(0) { $0 + $1.count }
-            let shorter = min(localMS, oldMS)
-            return support >= Self.minimumCleanSupportMS && support > (shorter - 1) / 5
+        let weights = shared.map { row in
+            row.map { spans in
+                spans.reduce(0) { $0 + ($1.count >= minimum ? $1.count : 0) }
+            }
         }
-        let matchedColumns = Set(supported.values)
+        // Compare against the best alternative one-to-one assignment.
+        // A transfer must still be compulsory after a 20% discount.
+        let matches = OverlapAssignment(weights).uniqueColumns.filter { row, column in
+            var discounted = weights
+            discounted[row][column] -= weights[row][column] / 5
+            return OverlapAssignment(discounted).uniqueColumns[row] == column
+        }
+        let owner = Dictionary(uniqueKeysWithValues: matches.map { ($1, $0) })
         var result: [Int: IdentityMatch] = [:]
         var nextID = 1
         for (row, label) in local.enumerated() {
@@ -90,38 +115,25 @@ extension SpeakerTimeline {
                 continue
             }
             if let column = matches[row] {
-                let id = previous[column]
-                let support = weights[row][column]
-                guard supported[row] != nil else {
-                    result[label] = .review(.noCleanSupport)
-                    continue
+                let merged = previous.indices.contains { other in
+                    guard other != column, !shared[row][other].isEmpty else { return false }
+                    guard let otherRow = owner[other] else { return true }
+                    let reference = meeting.clean[previous[other], default: []]
+                    return shared[row][other].contains { conflict in
+                        !Self.isBoundary(conflict, near: shared[row][column], in: solo, minimumMS: minimum)
+                            && !Self.isBoundary(conflict, near: shared[otherRow][other],
+                                                in: reference, minimumMS: minimum)
+                    }
                 }
-
-                // A local cluster spanning two established voices cannot
-                // safely inherit either identity across all its fragments.
-                let merged = weights[row].indices.contains { other in
-                    let conflict = weights[row][other]
-                    return other != column && conflict >= Self.minimumCleanSupportMS
-                        && (conflict > Self.boundaryToleranceMS || !matchedColumns.contains(other))
-                }
-                // Demand a global margin. Discount this edge by 20% and
-                // require it to remain compulsory in the optimal assignment.
-                var discounted = weights
-                discounted[row][column] -= support / 5
-                if merged || OverlapAssignment(discounted).uniqueColumns[row] != column {
-                    result[label] = .review(.ambiguousOrSplit)
-                } else {
-                    result[label] = .existing(id)
-                }
-            } else if weights[row].contains(where: { $0 > 0 }) {
-                // A competing split or tied optimum must never inherit edits.
-                result[label] = .review(.ambiguousOrSplit)
-            } else if case .window = pass, !firstPass, !confirmedNew.contains(label) {
-                result[label] = .review(.noSharedEvidence)
-            } else {
+                result[label] = merged ? .review(.ambiguousOrSplit) : .existing(previous[column])
+            } else if confirmedNew.contains(label) || (initialWindow && solo.contains { $0.count >= minimum }) {
                 while reserved.contains(nextID) { nextID += 1 }
                 result[label] = .new(nextID)
                 reserved.insert(nextID)
+            } else if weights[row].contains(where: { $0 > 0 }) {
+                result[label] = .review(.ambiguousOrSplit)
+            } else {
+                result[label] = .review(.noSharedEvidence)
             }
         }
         return result
