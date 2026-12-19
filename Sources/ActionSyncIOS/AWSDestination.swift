@@ -4,29 +4,6 @@ import Foundation
 import Security
 import ActionSync
 
-// TODO(C3): switch to the shared Payloads.swift mapper once available. Keep
-// this wire schema in sync with the Lambda allowlist. Never encode ActionItem.
-private struct Batch: Encodable {
-    struct Mutation: Encodable {
-        let operation: OutboxOperation
-        let meetingId: String
-        let itemId: String
-        let updatedAt: Int64
-        let kind: ActionKind?
-        let text: String?
-        let done: Bool?
-    }
-
-    let items: [Mutation]
-
-    init(_ operation: OutboxOperation, _ item: ActionItem) {
-        let live = operation == .upsert
-        items = [Mutation(operation: operation, meetingId: item.meetingID, itemId: item.id,
-                          updatedAt: item.syncVersion, kind: live ? item.kind : nil,
-                          text: live ? item.text : nil, done: live ? item.done : nil)]
-    }
-}
-
 public enum AWSActionError: Error {
     case configuration, signInRequired, challengeRequired, keychain, invalidResponse
     case temporary(TimeInterval?)
@@ -106,7 +83,8 @@ public struct AWSDestination: ActionDestination {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             request.setValue(item.idempotencyKey, forHTTPHeaderField: "Idempotency-Key")
-            request.httpBody = try JSONEncoder().encode(Batch(operation, item))
+            let payload = AWSBatchPayload(items: [AWSItemPayload(item: item, operation: operation)])
+            request.httpBody = try JSONEncoder().encode(payload)
             let (data, response) = try await Transport.send(request)
             guard (200...299).contains(response.statusCode) else {
                 return .failed(reason: "http\(response.statusCode)")

@@ -69,19 +69,22 @@ print("Authorization: Bearer " + token)' |
     curl -sS -w '\nHTTP %{http_code}\n' -H @- -H 'Content-Type: application/json' \
       --data-binary "$1" "$API_BASE/items/batch"
 }
-postChecklist '{"items":[{"operation":"upsert","meetingId":"demo","itemId":"demo#1#0#x","updatedAt":1000000,"kind":"task","text":"Pack samples","done":false}]}'
-postChecklist '{"items":[{"operation":"delete","meetingId":"demo","itemId":"demo#1#0#x","updatedAt":2000000}]}'
-postChecklist '{"items":[{"operation":"upsert","meetingId":"demo","itemId":"demo#1#0#x","updatedAt":1000000,"kind":"task","text":"Pack samples","done":false}]}'
+upsert='{"items":[{"itemId":"demo#1#0#x","meetingId":"demo","meetingTitle":"Practice","meetingDate":"2026-01-01T00:00:00.000Z","kind":"task","text":"Pack samples","owner":"Mira","dueText":"Tomorrow at nine","dueDate":"2026-01-02T09:00:00.000Z","dueHasTime":true,"done":false,"updatedAt":"2026-01-01T00:00:01.125Z","deleted":false}]}'
+postChecklist "$upsert"
+postChecklist '{"items":[{"itemId":"demo#1#0#x","meetingId":"demo","meetingTitle":"","meetingDate":"2026-01-01T00:00:00.000Z","kind":"task","text":"","dueHasTime":false,"done":false,"updatedAt":"2026-01-01T00:00:02.250Z","deleted":true}]}'
+postChecklist "$upsert"
 ```
 
-Expect 401 without authorization, then HTTP 200 with `versions` arrays containing the strings `1000000`, `2000000`, `2000000` on a fresh key. Inspect the table in the console. The last request must leave a tombstone with no checklist text. Use a new fictional key to repeat the test.
+Expect 401 without authorization, then HTTP 200 with `versions` arrays containing the strings `1767225601125`, `1767225602250`, `1767225602250` on a fresh key. Inspect the table in the console. The last request must leave a tombstone with no checklist text. Use a new fictional key to repeat the test.
 
 ## Wire and privacy contract
 
 - POST `/items/batch` over HTTPS with a Cognito ID token as Bearer authorization. Gateway verifies the JWT. The function checks the trusted gateway claims for the pool issuer, app client audience, ID token use and subject. The subject alone determines `userId`.
-- Send a JSON object with one `items` array of 1–25 mutations. All require `operation`, `meetingId`, `itemId` and `updatedAt` (signed integer UTC microseconds). The sort key is `meetingId#itemId`. Use opaque nonempty IDs, no # in meetingId, printable ASCII without spaces in itemId, maximum 1024 bytes combined including the separator.
-- Upserts also require `kind` (task, open or decision), `text` (approved action wording, at most 8192 UTF-8 bytes) and boolean `done`. Supply only summary-derived actions. Never put transcript excerpts, voice identifiers or private evidence in action wording or IDs. A field whitelist cannot detect inappropriate free text. Deletes contain just the four common fields. The temporary C1 encoder omits owner, due wording, meeting title, dates, evidence and receipts. Coordinate any C3 mapper switch with the Lambda schema and tests.
-- A new edit needs a strictly later updatedAt. The iOS connector sends one mutation per request with `Idempotency-Key` equal to item ID, colon and updatedAt. The table enforces replay safety with a conditional write on the authenticated user's key and version, independent of client headers. A delete wins equal timestamps. A newer upsert can restore a tombstone. A successful response reports the stored version per input in order, including stale replays. All rows are validated before writing. A 503 can follow partial application, so retry the batch.
+- The connector encodes C3's `AWSBatchPayload` with one `items` array of 1–25 mutations. Each item requires `itemId`, `meetingId`, `meetingTitle`, `meetingDate`, `kind` (task, open or decision), `text`, `dueHasTime`, `done`, `updatedAt` and `deleted`. The flags `dueHasTime`, `done` and `deleted` are JSON booleans. Set `deleted` to true for a tombstone. Omit absent optional fields `owner`, `dueText` and `dueDate`. Unknown keys, including the old `operation`, are rejected.
+- The sort key is `meetingId#itemId`. Use opaque nonempty IDs, no # in meetingId, printable ASCII without spaces in itemId, maximum 1024 UTF-8 bytes combined including the separator. Use printable, nonblank strings up to 8192 bytes for action text, 1024 for meeting title or due wording and 512 for owner. Deletes may have empty title and text. Use approved summary fields only. Keep transcript excerpts, speaker IDs and evidence out of every field. A whitelist cannot detect inappropriate free text.
+- Send ISO-8601 dates with an explicit time zone. The mapper emits UTC with fractional seconds. Fractional seconds are required for `updatedAt`. DynamoDB retains meeting and due dates as strings and stores the version as an integer number of epoch milliseconds. Advance the version by at least one millisecond per edit. The local idempotency key retains the item ID and microsecond timestamp for queue compatibility.
+- Conditional writes compare versions within the authenticated user's item key. A delete wins a millisecond tie. A newer upsert can restore a tombstone. The response reports the stored version for each input in order, including stale replays. All rows are validated before writing. A 503 can follow partial application, so retry the batch.
+- For a stack previously using numeric microsecond timestamps, migrate existing stored versions to epoch milliseconds before switching clients, or use a fresh test table. Old microsecond values would otherwise outrank new millisecond writes.
 - Deletes replace content with a minimal persistent tombstone to prevent stale resurrection. There is no automatic expiry. Keep user-scoped queues, receipts and cloud data separate. Sign-out removes the local token pair. Account deletion requires separate removal of retained local and cloud records.
 
 ## iOS integration

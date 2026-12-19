@@ -48,11 +48,9 @@ class Table:
 
 
 def mutation(version, delete=False):
-    item = dict(operation="delete" if delete else "upsert", meetingId="m", itemId="m#1#0#x",
-                updatedAt=version)
-    if not delete:
-        item.update(kind="task", text="Pack samples", done=False)
-    return item
+    return dict(itemId="m#1#0#x", meetingId="m", meetingTitle="" if delete else "Practice",
+                meetingDate="1970-01-01T00:00:00.000Z", kind="task", text="" if delete else "Pack samples",
+                dueHasTime=False, done=False, updatedAt=f"1970-01-01T00:00:00.{version:03d}Z", deleted=delete)
 
 
 class UpsertTests(unittest.TestCase):
@@ -90,6 +88,34 @@ class UpsertTests(unittest.TestCase):
         self.assertEqual(self.post(mutation(10, True), mutation(11), mutation(9, True)), ["10", "11", "11"])
         self.assertFalse(next(iter(self.table.rows.values()))["deleted"]["BOOL"])
 
+    def test_shared_payload_fields_delete_and_stale_replay(self):
+        item = dict(mutation(125), owner="Mira", dueText="कल", dueHasTime=True,
+                    dueDate="1970-01-02T09:00:00.000Z", done=True)
+        self.assertEqual(self.post(item), ["125"])
+        row = self.table.rows["alice", "m#m#1#0#x"]
+        for field in ("meetingTitle", "meetingDate", "kind", "text", "owner", "dueText", "dueDate"):
+            self.assertEqual(row[field], {"S": item[field]})
+        for field in ("deleted", "done", "dueHasTime"):
+            self.assertEqual(row[field], {"BOOL": item[field]})
+        # A delete encoded directly by AWSItemPayload can still have content.
+        deletion = dict(item, updatedAt="1970-01-01T00:00:00.250Z", deleted=True)
+        self.assertEqual(self.post(deletion, item), ["250", "250"])
+        row = self.table.rows["alice", "m#m#1#0#x"]
+        self.assertEqual(set(row), {"userId", "itemKey", "updatedAt", "deleted"})
+        self.assertEqual(row["deleted"], {"BOOL": True})
+
+    def test_epoch_milliseconds_and_time_zone_ties(self):
+        first = dict(mutation(1), updatedAt="2000-01-01T05:30:00.123999+05:30")
+        deletion = dict(mutation(1, True), updatedAt="2000-01-01T00:00:00.123Z")
+        self.assertEqual(self.post(first, deletion, first), ["946684800123"] * 3)
+        self.assertTrue(next(iter(self.table.rows.values()))["deleted"]["BOOL"])
+
+    def test_new_upsert_clears_omitted_optional_fields(self):
+        self.post(dict(mutation(1), owner="Mira", dueText="Friday", dueDate="2000-01-07T00:00:00Z"))
+        self.post(mutation(2))
+        row = next(iter(self.table.rows.values()))
+        self.assertFalse({"owner", "dueText", "dueDate"} & row.keys())
+
     def test_user_partition_and_claim_checks(self):
         self.post(mutation(1))
         self.claims["sub"] = "bob"
@@ -101,12 +127,31 @@ class UpsertTests(unittest.TestCase):
         self.assertEqual(self.handler({}, None)["statusCode"], 401)
 
     def test_reject_entire_invalid_batch(self):
-        for field in ["userId", "evidence", "speakerID", "transcript", "audio", "embedding", "receipts"]:
+        for field in ["operation", "userId", "evidence", "speakerID", "transcript", "audio", "embedding", "receipts"]:
             self.post(mutation(1), dict(mutation(2), **{field: "private"}), status=400)
-        for bad in [mutation(True), dict(mutation(1), meetingId="m#n"),
-                    dict(mutation(2, True), text="unexpected"), dict(mutation(2), done=1)]:
+            self.post(dict(mutation(2, True), **{field: "private"}), status=400)
+        for field in mutation(1):
+            bad = mutation(2)
+            del bad[field]
+            self.post(bad, status=400)
+        for field in ("deleted", "done", "dueHasTime"):
+            for value in (1, None, "false"):
+                self.post(dict(mutation(2), **{field: value}), status=400)
+        for bad in [dict(mutation(1), meetingId="m#n"), dict(mutation(1), text=""),
+                    dict(mutation(1), kind="other"), dict(mutation(1), updatedAt=1000000)]:
             self.post(bad, status=400)
         self.post(status=400)
+        self.assertFalse(self.table.rows)
+
+    def test_reject_invalid_dates_and_unprintable_or_oversized_strings(self):
+        for field in ("meetingDate", "updatedAt", "dueDate"):
+            for value in (None, "2026-02-30T12:00:00.000Z", "2026-01-01T12:00:00.000",
+                          "2026-01-01", "2026-01-01T12:00:00.000Z\n", "x" * 36):
+                self.post(dict(mutation(1), **{field: value}), status=400)
+        self.post(dict(mutation(1), updatedAt="2000-01-01T00:00:00Z"), status=400)
+        for field, size in (("owner", 512), ("dueText", 1024), ("meetingTitle", 1024), ("text", 8192)):
+            for value in (None, 7, "bad\nline", "bad\x00", "x" * (size - 1) + "é"):
+                self.post(dict(mutation(1), **{field: value}), status=400)
         self.assertFalse(self.table.rows)
 
     def test_retry_after_storage_failure(self):
