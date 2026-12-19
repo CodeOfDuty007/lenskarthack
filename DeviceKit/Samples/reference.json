@@ -1,0 +1,249 @@
+{
+  "meetingUUID": "901A360E-8C65-4A7B-A5F4-8712DCA1DDF9",
+  "labelMap": {
+    "v1": "A",
+    "v2": "B",
+    "v3": "C"
+  },
+  "turns": [
+    {
+      "speaker": "A",
+      "text": "Let us plan the library fair",
+      "sample": true,
+      "fragmentIDs": [
+        "t1"
+      ],
+      "consequential": []
+    },
+    {
+      "speaker": "B",
+      "text": "पहले समय और जगह तय करें",
+      "sample": true,
+      "fragmentIDs": [
+        "t2"
+      ],
+      "consequential": []
+    },
+    {
+      "speaker": "C",
+      "text": "The garden is available on Sunday",
+      "sample": true,
+      "fragmentIDs": [
+        "t3"
+      ],
+      "consequential": []
+    },
+    {
+      "speaker": "A",
+      "text": "Can we share a small booth",
+      "sample": true,
+      "fragmentIDs": [
+        "t4"
+      ],
+      "consequential": []
+    },
+    {
+      "speaker": "B",
+      "text": "हाँ हम पोस्टर भी बना सकते हैं",
+      "sample": true,
+      "fragmentIDs": [
+        "t5"
+      ],
+      "consequential": []
+    },
+    {
+      "speaker": "C",
+      "text": "I will bring the display board",
+      "sample": true,
+      "fragmentIDs": [
+        "t6"
+      ],
+      "consequential": []
+    },
+    {
+      "speaker": "A",
+      "text": "Who will arrange chairs and lights",
+      "sample": true,
+      "fragmentIDs": [
+        "t7"
+      ],
+      "consequential": []
+    },
+    {
+      "speaker": "B",
+      "text": "I can bring twenty chairs tomorrow",
+      "sample": true,
+      "fragmentIDs": [
+        "t8"
+      ],
+      "consequential": [
+        {
+          "startMS": 103000,
+          "endMS": 103900
+        }
+      ]
+    },
+    {
+      "speaker": "C",
+      "text": "The lamps need a separate table",
+      "sample": true,
+      "fragmentIDs": [
+        "t9"
+      ],
+      "consequential": []
+    },
+    {
+      "speaker": "A",
+      "text": "क्या शनिवार को तैयारी हो सकती है",
+      "sample": true,
+      "fragmentIDs": [
+        "t10"
+      ],
+      "consequential": []
+    },
+    {
+      "speaker": "B",
+      "text": "I can arrive at nine sharp",
+      "sample": true,
+      "fragmentIDs": [],
+      "consequential": []
+    },
+    {
+      "speaker": "C",
+      "text": "No I meant ten this time",
+      "sample": true,
+      "fragmentIDs": [
+        "t12"
+      ],
+      "consequential": [
+        {
+          "startMS": 159000,
+          "endMS": 159900
+        }
+      ]
+    },
+    {
+      "speaker": "A",
+      "text": "ठीक है दस बजे मिलते हैं",
+      "sample": true,
+      "fragmentIDs": [
+        "t13"
+      ],
+      "consequential": []
+    },
+    {
+      "speaker": "B",
+      "text": "Please keep that side gate clear",
+      "sample": true,
+      "fragmentIDs": [
+        "t14"
+      ],
+      "consequential": []
+    },
+    {
+      "speaker": "C",
+      "text": "Can we add a reading corner",
+      "sample": true,
+      "fragmentIDs": [
+        "t15"
+      ],
+      "consequential": []
+    },
+    {
+      "speaker": "A",
+      "text": "We still need a volunteer there",
+      "sample": true,
+      "fragmentIDs": [
+        "t16"
+      ],
+      "consequential": []
+    },
+    {
+      "speaker": "B",
+      "text": "Let us skip the craft stall",
+      "sample": true,
+      "fragmentIDs": [
+        "t17"
+      ],
+      "consequential": []
+    },
+    {
+      "speaker": "C",
+      "text": "The art team will need space",
+      "sample": true,
+      "fragmentIDs": [
+        "t18"
+      ],
+      "consequential": []
+    },
+    {
+      "speaker": "A",
+      "text": "I will bring the story books",
+      "sample": true,
+      "fragmentIDs": [
+        "t19"
+      ],
+      "consequential": []
+    },
+    {
+      "speaker": "B",
+      "text": "किताबें और कुर्सियाँ अंदर रख देते हैं",
+      "sample": true,
+      "fragmentIDs": [
+        "t20"
+      ],
+      "consequential": []
+    },
+    {
+      "speaker": "C",
+      "text": "We can close at four today",
+      "sample": true,
+      "fragmentIDs": [
+        "t21"
+      ],
+      "consequential": []
+    }
+  ],
+  "captions": [
+    {
+      "phraseEndMS": 5000,
+      "firstCorrectMS": 8000
+    },
+    {
+      "phraseEndMS": 35000,
+      "firstCorrectMS": 38000
+    },
+    {
+      "phraseEndMS": 65000,
+      "firstCorrectMS": 68000
+    },
+    {
+      "phraseEndMS": 95000,
+      "firstCorrectMS": 98000
+    },
+    {
+      "phraseEndMS": 125000,
+      "firstCorrectMS": 128000
+    },
+    {
+      "phraseEndMS": 155000,
+      "firstCorrectMS": 158000
+    },
+    {
+      "phraseEndMS": 185000,
+      "firstCorrectMS": 188000
+    },
+    {
+      "phraseEndMS": 215000,
+      "firstCorrectMS": 218000
+    },
+    {
+      "phraseEndMS": 245000,
+      "firstCorrectMS": 248000
+    },
+    {
+      "phraseEndMS": 275000,
+      "firstCorrectMS": 300001
+    }
+  ]
+}

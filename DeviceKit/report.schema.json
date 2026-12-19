@@ -1,0 +1,881 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Combined device qualification return",
+  "type": "object",
+  "properties": {
+    "revision": {
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^[a-fA-F0-9]{7,64}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "build": {
+      "anyOf": [
+        {
+          "type": "integer",
+          "minimum": 0
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "environment": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 400
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "iOS": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 400
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "storage": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 400
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "buildConfiguration": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 400
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "dependencyLock": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 400
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "whisperVersion": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 400
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sherpaVersion": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 400
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "notesVersion": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 400
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "promptVersion": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 400
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "room": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 400
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "route": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 400
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "clock": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 400
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "device",
+        "iOS",
+        "storage",
+        "buildConfiguration",
+        "dependencyLock",
+        "whisperVersion",
+        "sherpaVersion",
+        "notesVersion",
+        "promptVersion",
+        "room",
+        "route",
+        "clock"
+      ],
+      "additionalProperties": false
+    },
+    "models": {
+      "type": "object",
+      "properties": {
+        "liveRecognition": {
+          "$ref": "#/$defs/model"
+        },
+        "finalRecognition": {
+          "$ref": "#/$defs/model"
+        },
+        "segmentation": {
+          "$ref": "#/$defs/model"
+        },
+        "embedding": {
+          "$ref": "#/$defs/model"
+        },
+        "notes": {
+          "$ref": "#/$defs/model"
+        }
+      },
+      "required": [
+        "liveRecognition",
+        "finalRecognition",
+        "segmentation",
+        "embedding",
+        "notes"
+      ],
+      "additionalProperties": false
+    },
+    "runs": {
+      "type": "object",
+      "properties": {
+        "run1": {
+          "$ref": "#/$defs/run"
+        },
+        "run2": {
+          "$ref": "#/$defs/run"
+        }
+      },
+      "required": [
+        "run1",
+        "run2"
+      ],
+      "additionalProperties": false
+    },
+    "checks": {
+      "type": "object",
+      "properties": {
+        "01": {
+          "$ref": "#/$defs/check"
+        },
+        "02": {
+          "$ref": "#/$defs/check"
+        },
+        "03": {
+          "$ref": "#/$defs/check"
+        },
+        "04": {
+          "$ref": "#/$defs/check"
+        },
+        "05": {
+          "$ref": "#/$defs/check"
+        },
+        "06": {
+          "$ref": "#/$defs/check"
+        },
+        "07": {
+          "$ref": "#/$defs/check"
+        },
+        "08": {
+          "$ref": "#/$defs/check"
+        },
+        "09": {
+          "$ref": "#/$defs/check"
+        },
+        "10": {
+          "$ref": "#/$defs/check"
+        }
+      },
+      "required": [
+        "01",
+        "02",
+        "03",
+        "04",
+        "05",
+        "06",
+        "07",
+        "08",
+        "09",
+        "10"
+      ],
+      "additionalProperties": false
+    },
+    "controlTraceAttachments": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[a-zA-Z0-9_-]+[.]json$"
+      }
+    },
+    "firstBlocker": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/blocker"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "weakPoints": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/blocker"
+      }
+    }
+  },
+  "required": [
+    "revision",
+    "build",
+    "environment",
+    "models",
+    "runs",
+    "checks",
+    "controlTraceAttachments",
+    "firstBlocker",
+    "weakPoints"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "model": {
+      "type": "object",
+      "properties": {
+        "file": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[a-zA-Z0-9_.-]+$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sha256": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[a-fA-F0-9]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "settings": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 400
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "file",
+        "sha256",
+        "settings"
+      ],
+      "additionalProperties": false
+    },
+    "check": {
+      "type": "object",
+      "properties": {
+        "run1": {
+          "enum": [
+            "PASS",
+            "FAIL",
+            "UNVERIFIED"
+          ]
+        },
+        "run2": {
+          "enum": [
+            "PASS",
+            "FAIL",
+            "UNVERIFIED"
+          ]
+        },
+        "control": {
+          "enum": [
+            "PASS",
+            "FAIL",
+            "UNVERIFIED"
+          ]
+        },
+        "status": {
+          "enum": [
+            "PASS",
+            "FAIL",
+            "UNVERIFIED"
+          ]
+        },
+        "evidence": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400
+        },
+        "stage": {
+          "anyOf": [
+            {
+              "enum": [
+                "capture",
+                "recognition",
+                "attribution",
+                "lifecycle",
+                "B-side",
+                "unknown"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "run1",
+        "run2",
+        "control",
+        "status",
+        "evidence",
+        "stage"
+      ],
+      "additionalProperties": false
+    },
+    "blocker": {
+      "type": "object",
+      "properties": {
+        "check": {
+          "enum": [
+            "01",
+            "02",
+            "03",
+            "04",
+            "05",
+            "06",
+            "07",
+            "08",
+            "09",
+            "10"
+          ]
+        },
+        "stage": {
+          "enum": [
+            "capture",
+            "recognition",
+            "attribution",
+            "lifecycle",
+            "B-side",
+            "unknown"
+          ]
+        },
+        "caseID": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "offsetMS": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "observation": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400
+        },
+        "nextTest": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400
+        }
+      },
+      "required": [
+        "check",
+        "stage",
+        "caseID",
+        "offsetMS",
+        "observation",
+        "nextTest"
+      ],
+      "additionalProperties": false
+    },
+    "rate": {
+      "type": "object",
+      "properties": {
+        "correct": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "total": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "rate": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        }
+      },
+      "required": [
+        "correct",
+        "total",
+        "rate"
+      ],
+      "additionalProperties": false
+    },
+    "notes": {
+      "type": "object",
+      "properties": {
+        "criticalCorrect": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "criticalExpected": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "decisionsCorrect": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "decisionsExpected": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "falseDecisions": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "actionsCorrect": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "actionsExpected": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "inventedActions": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "openCorrect": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "openExpected": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "invalidLinks": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "criticalCorrect",
+        "criticalExpected",
+        "decisionsCorrect",
+        "decisionsExpected",
+        "falseDecisions",
+        "actionsCorrect",
+        "actionsExpected",
+        "inventedActions",
+        "openCorrect",
+        "openExpected",
+        "invalidLinks"
+      ],
+      "additionalProperties": false
+    },
+    "measurements": {
+      "type": "object",
+      "properties": {
+        "durationMS": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "gaps": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "detectedSpeakers": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "expectedSpeakers": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "referenceWords": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "substitutions": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "deletions": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "insertions": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "missing": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "unresolved": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "wrongLabel": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "overlapFragments": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "consequentialSpans": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "criticalTurnsWithSpeakerErrors": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "withinThreeSeconds": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "missedCaptions": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "wordErrorRate": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "overall": {
+          "$ref": "#/$defs/rate"
+        },
+        "perSpeaker": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "pattern": "^[A-Z]$"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/rate"
+          }
+        },
+        "weakestSpeaker": {
+          "type": "string",
+          "pattern": "^[A-Z]$"
+        },
+        "captionDelayMS": {
+          "type": "array",
+          "items": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "stopToVisibleMS": {
+          "type": "object",
+          "properties": {
+            "finalText": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "labelledTranscript": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "summaryAndDecisions": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "actionsAndOpenItems": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false
+        },
+        "totalVisibleMS": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "durationMS",
+        "gaps",
+        "detectedSpeakers",
+        "expectedSpeakers",
+        "referenceWords",
+        "substitutions",
+        "deletions",
+        "insertions",
+        "missing",
+        "unresolved",
+        "wrongLabel",
+        "overlapFragments",
+        "consequentialSpans",
+        "criticalTurnsWithSpeakerErrors",
+        "withinThreeSeconds",
+        "missedCaptions",
+        "wordErrorRate",
+        "overall",
+        "perSpeaker",
+        "weakestSpeaker",
+        "captionDelayMS",
+        "stopToVisibleMS",
+        "totalVisibleMS"
+      ],
+      "additionalProperties": false
+    },
+    "run": {
+      "type": "object",
+      "properties": {
+        "traceAttachment": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[a-zA-Z0-9_-]+[.]json$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "scoreAttachment": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[a-zA-Z0-9_-]+[.]json$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "conditions": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400
+        },
+        "measurements": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/measurements"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "review": {
+          "$ref": "#/$defs/notes"
+        }
+      },
+      "required": [
+        "traceAttachment",
+        "scoreAttachment",
+        "conditions",
+        "measurements",
+        "review"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

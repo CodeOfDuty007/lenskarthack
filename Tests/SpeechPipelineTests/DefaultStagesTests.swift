@@ -102,3 +102,74 @@ func defaultExchange(ambiguous: Bool) async throws {
     #expect(overlap.speakerReviewReasons.contains(.overlap))
     #expect(result.stageTimings.filter { $0.stage == "capture" }.count == 1)
 }
+
+private final class TraceClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var time = 900
+    func tick(_ ms: Int) { lock.withLock { time += ms } }
+    func now() -> Int { lock.withLock { time } }
+}
+
+@Test func traceUsesOneClockAndExportsOnlyMeasurements() async throws {
+    let source = Exchange(ambiguous: false)
+    let clock = TraceClock()
+    let trace = RunTrace(build: 8, revision: "f4837cf", nowMS: { clock.now() })
+    let digest = String(repeating: "a", count: 64)
+    trace.beginModel(.liveRecognition, url: URL(fileURLWithPath: "/private/Secret/live.bin"), sha256: digest)
+    clock.tick(20)
+    trace.endModel(.liveRecognition, loaded: true)
+    let session = LocalSpeechSession.make(capture: source, assets: source, live: source, final: source,
+                                          diarizer: source, trace: trace, windowMS: 600, stepMS: 300)
+    let id = MeetingID()
+    try await session.start(SessionStart(meetingID: id, localStart: Date(timeIntervalSince1970: 0),
+                                         timeZoneID: "UTC", configurationID: "Secret"))
+    var iterator = session.events.makeAsyncIterator()
+    for i in 0..<2 {
+        clock.tick(300)
+        let samples = Array(repeating: Float.zero, count: 160) + Array(repeating: Float(0.25), count: 4640)
+        source.input.yield(.samples(startSample: i * 4800, samples: samples))
+        guard case .snapshot = await iterator.next() else { Issue.record("Missing emission"); return }
+        #expect(trace.snapshot().marks["firstVisibleDraft"] == (i == 0 ? nil : 322))
+        clock.tick(2)
+        trace.mark(.firstVisibleDraft)
+    }
+    trace.mark(.stopTap)
+    clock.tick(5)
+    trace.mark(.stopTap)
+    await session.requestStop()
+    while await iterator.next() != nil {}
+    clock.tick(31)
+    trace.mark(.labelledTranscript)
+    let report = trace.snapshot()
+    #expect(report.models["liveRecognition"]?.endMS == 20)
+    #expect(report.models["liveRecognition"]?.sha256 == digest)
+    #expect(report.marks["micStart"] == 20)
+    #expect(report.marks["firstAudible"] == 30)
+    #expect(report.marks["firstVisibleDraft"] == 322)
+    #expect(report.snapshots.map(\.emittedMS) == [320, 622])
+    #expect(report.marks["stopTap"] == 624)
+    #expect(report.marks["drainEnd"] == 629)
+    #expect(report.stages.map(\.stage) == ["finalASR", "diarization", "attribution"])
+    #expect(report.stages.allSatisfy { $0.startMS == 629 && $0.endMS == 629 })
+    #expect(report.marks["delivery"] == 629)
+    #expect(report.marks["labelledTranscript"] == 660)
+    #expect(report.disputes?["negation"] == 1)
+    #expect(report.counts?.overlap == 1)
+    #expect(report.counts?.words == 6)
+    #expect(report.counts?.speakers == 3)
+    #expect(report.minCoverage == 0.6 && report.stepMS == 300)
+    #if DEBUG || DEVICE_KIT
+    let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        .deletingLastPathComponent().appendingPathComponent(".build/\(UUID().uuidString).json")
+    defer { try? FileManager.default.removeItem(at: file) }
+    try trace.export(to: file)
+    let data = try Data(contentsOf: file)
+    let json = String(decoding: data, as: UTF8.self)
+    for forbidden in ["Secret", "Proceed", "नहीं", "हाँ", "samples", "speakerID"] {
+        #expect(!json.contains(forbidden))
+    }
+    let decoded = try JSONDecoder().decode(RunTrace.Report.self, from: data)
+    #expect(decoded.models["liveRecognition"]?.file == "live.bin")
+    #expect(throws: CocoaError.self) { try trace.export(to: URL(string: "https://invalid.example/trace")!) }
+    #endif
+}

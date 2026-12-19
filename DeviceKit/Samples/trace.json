@@ -1,0 +1,61 @@
+{
+  "build": 1,
+  "revision": "abcdef0",
+  "meetingUUID": "901A360E-8C65-4A7B-A5F4-8712DCA1DDF9",
+  "models": {},
+  "windowMS": 8000,
+  "stepMS": 1000,
+  "countMode": {
+    "automatic": {}
+  },
+  "minCoverage": 0.6,
+  "minLead": 0.2,
+  "audiblePeak": 0.01,
+  "marks": {
+    "micStart": 100,
+    "firstAudible": 5100,
+    "firstVisibleDraft": 6200,
+    "stopTap": 300100,
+    "stopRequest": 300101,
+    "drainEnd": 300110,
+    "terminal": 316111,
+    "delivery": 316111,
+    "finalText": 316112,
+    "labelledTranscript": 316113,
+    "summaryAndDecisions": 330100,
+    "actionsAndOpenItems": 345100
+  },
+  "snapshots": [
+    {
+      "sequence": 1,
+      "emittedMS": 6100
+    }
+  ],
+  "stages": [
+    {
+      "stage": "finalASR",
+      "startMS": 300110,
+      "endMS": 310110
+    },
+    {
+      "stage": "diarization",
+      "startMS": 310110,
+      "endMS": 315110
+    },
+    {
+      "stage": "attribution",
+      "startMS": 315110,
+      "endMS": 316110
+    }
+  ],
+  "counts": {
+    "words": 124,
+    "turns": 20,
+    "unresolved": 0,
+    "overlap": 1,
+    "gaps": 0,
+    "speakers": 3
+  },
+  "disputes": {},
+  "outcome": "complete"
+}

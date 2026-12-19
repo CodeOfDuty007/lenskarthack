@@ -1,0 +1,1302 @@
+{
+  "meetingID": "901A360E-8C65-4A7B-A5F4-8712DCA1DDF9",
+  "revision": 1,
+  "status": "complete",
+  "durationMS": 300000,
+  "words": [
+    {
+      "id": "w1",
+      "text": "Let",
+      "startMS": 5000,
+      "endMS": 5200,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w2",
+      "text": " us",
+      "startMS": 5200,
+      "endMS": 5400,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w3",
+      "text": " plan",
+      "startMS": 5400,
+      "endMS": 5600,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w4",
+      "text": " the",
+      "startMS": 5600,
+      "endMS": 5800,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w5",
+      "text": " library",
+      "startMS": 5800,
+      "endMS": 6000,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w6",
+      "text": " fair",
+      "startMS": 6000,
+      "endMS": 6200,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w7",
+      "text": "पहले",
+      "startMS": 19000,
+      "endMS": 19200,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w8",
+      "text": " समय",
+      "startMS": 19200,
+      "endMS": 19400,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w9",
+      "text": " और",
+      "startMS": 19400,
+      "endMS": 19600,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w10",
+      "text": " जगह",
+      "startMS": 19600,
+      "endMS": 19800,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w11",
+      "text": " तय",
+      "startMS": 19800,
+      "endMS": 20000,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w12",
+      "text": " करें",
+      "startMS": 20000,
+      "endMS": 20200,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w13",
+      "text": "The",
+      "startMS": 33000,
+      "endMS": 33200,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w14",
+      "text": " courtyard",
+      "startMS": 33200,
+      "endMS": 33400,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w15",
+      "text": " is",
+      "startMS": 33400,
+      "endMS": 33600,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w16",
+      "text": " available",
+      "startMS": 33600,
+      "endMS": 33800,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w17",
+      "text": " on",
+      "startMS": 33800,
+      "endMS": 34000,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w18",
+      "text": " Sunday",
+      "startMS": 34000,
+      "endMS": 34200,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w19",
+      "text": "Can",
+      "startMS": 47000,
+      "endMS": 47200,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w20",
+      "text": " we",
+      "startMS": 47200,
+      "endMS": 47400,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w21",
+      "text": " share",
+      "startMS": 47400,
+      "endMS": 47600,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w22",
+      "text": " a",
+      "startMS": 47600,
+      "endMS": 47800,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w23",
+      "text": " small",
+      "startMS": 47800,
+      "endMS": 48000,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w24",
+      "text": " booth",
+      "startMS": 48000,
+      "endMS": 48200,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w25",
+      "text": "हाँ",
+      "startMS": 61000,
+      "endMS": 61200,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w26",
+      "text": " हम",
+      "startMS": 61200,
+      "endMS": 61400,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w27",
+      "text": " पोस्टर",
+      "startMS": 61400,
+      "endMS": 61600,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w28",
+      "text": " भी",
+      "startMS": 61600,
+      "endMS": 61800,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w29",
+      "text": " बना",
+      "startMS": 61800,
+      "endMS": 62000,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w30",
+      "text": " सकते",
+      "startMS": 62000,
+      "endMS": 62200,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w31",
+      "text": " हैं",
+      "startMS": 62200,
+      "endMS": 62400,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w32",
+      "text": "I",
+      "startMS": 75000,
+      "endMS": 75200,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w33",
+      "text": " will",
+      "startMS": 75200,
+      "endMS": 75400,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w34",
+      "text": " bring",
+      "startMS": 75400,
+      "endMS": 75600,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w35",
+      "text": " the",
+      "startMS": 75600,
+      "endMS": 75800,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w36",
+      "text": " display",
+      "startMS": 75800,
+      "endMS": 76000,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w37",
+      "text": " board",
+      "startMS": 76000,
+      "endMS": 76200,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w38",
+      "text": "Who",
+      "startMS": 89000,
+      "endMS": 89200,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w39",
+      "text": " will",
+      "startMS": 89200,
+      "endMS": 89400,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w40",
+      "text": " arrange",
+      "startMS": 89400,
+      "endMS": 89600,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w41",
+      "text": " chairs",
+      "startMS": 89600,
+      "endMS": 89800,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w42",
+      "text": " and",
+      "startMS": 89800,
+      "endMS": 90000,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w43",
+      "text": " lights",
+      "startMS": 90000,
+      "endMS": 90200,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w44",
+      "text": "I",
+      "startMS": 103000,
+      "endMS": 103200,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w45",
+      "text": " can",
+      "startMS": 103200,
+      "endMS": 103400,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w46",
+      "text": " bring",
+      "startMS": 103400,
+      "endMS": 103600,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w47",
+      "text": " twenty",
+      "startMS": 103600,
+      "endMS": 103800,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w48",
+      "text": " chairs",
+      "startMS": 103800,
+      "endMS": 104000,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w49",
+      "text": " tomorrow",
+      "startMS": 104000,
+      "endMS": 104200,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w50",
+      "text": "The",
+      "startMS": 117000,
+      "endMS": 117200,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w51",
+      "text": " lamps",
+      "startMS": 117200,
+      "endMS": 117400,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w52",
+      "text": " need",
+      "startMS": 117400,
+      "endMS": 117600,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w53",
+      "text": " a",
+      "startMS": 117600,
+      "endMS": 117800,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w54",
+      "text": " separate",
+      "startMS": 117800,
+      "endMS": 118000,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w55",
+      "text": " table",
+      "startMS": 118000,
+      "endMS": 118200,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w56",
+      "text": "क्या",
+      "startMS": 131000,
+      "endMS": 131200,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w57",
+      "text": " शनिवार",
+      "startMS": 131200,
+      "endMS": 131400,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w58",
+      "text": " को",
+      "startMS": 131400,
+      "endMS": 131600,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w59",
+      "text": " तैयारी",
+      "startMS": 131600,
+      "endMS": 131800,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w60",
+      "text": " हो",
+      "startMS": 131800,
+      "endMS": 132000,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w61",
+      "text": " सकती",
+      "startMS": 132000,
+      "endMS": 132200,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w62",
+      "text": " है",
+      "startMS": 132200,
+      "endMS": 132400,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w63",
+      "text": "No",
+      "startMS": 159000,
+      "endMS": 159200,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w64",
+      "text": " I",
+      "startMS": 159200,
+      "endMS": 159400,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w65",
+      "text": " meant",
+      "startMS": 159400,
+      "endMS": 159600,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w66",
+      "text": " ten",
+      "startMS": 159600,
+      "endMS": 159800,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w67",
+      "text": " this",
+      "startMS": 159800,
+      "endMS": 160000,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w68",
+      "text": " time",
+      "startMS": 160000,
+      "endMS": 160200,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w69",
+      "text": "ठीक",
+      "startMS": 173000,
+      "endMS": 173200,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w70",
+      "text": " है",
+      "startMS": 173200,
+      "endMS": 173400,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w71",
+      "text": " दस",
+      "startMS": 173400,
+      "endMS": 173600,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w72",
+      "text": " बजे",
+      "startMS": 173600,
+      "endMS": 173800,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w73",
+      "text": " मिलते",
+      "startMS": 173800,
+      "endMS": 174000,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w74",
+      "text": " हैं",
+      "startMS": 174000,
+      "endMS": 174200,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w75",
+      "text": "Please",
+      "startMS": 187000,
+      "endMS": 187200,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w76",
+      "text": " keep",
+      "startMS": 187200,
+      "endMS": 187400,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w77",
+      "text": " that",
+      "startMS": 187400,
+      "endMS": 187600,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w78",
+      "text": " side",
+      "startMS": 187600,
+      "endMS": 187800,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w79",
+      "text": " gate",
+      "startMS": 187800,
+      "endMS": 188000,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w80",
+      "text": " clear",
+      "startMS": 188000,
+      "endMS": 188200,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w81",
+      "text": "Can",
+      "startMS": 201000,
+      "endMS": 201200,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w82",
+      "text": " we",
+      "startMS": 201200,
+      "endMS": 201400,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w83",
+      "text": " add",
+      "startMS": 201400,
+      "endMS": 201600,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w84",
+      "text": " a",
+      "startMS": 201600,
+      "endMS": 201800,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w85",
+      "text": " reading",
+      "startMS": 201800,
+      "endMS": 202000,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w86",
+      "text": " corner",
+      "startMS": 202000,
+      "endMS": 202200,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w87",
+      "text": "We",
+      "startMS": 215000,
+      "endMS": 215200,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w88",
+      "text": " still",
+      "startMS": 215200,
+      "endMS": 215400,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w89",
+      "text": " need",
+      "startMS": 215400,
+      "endMS": 215600,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w90",
+      "text": " a",
+      "startMS": 215600,
+      "endMS": 215800,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w91",
+      "text": " volunteer",
+      "startMS": 215800,
+      "endMS": 216000,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w92",
+      "text": " there",
+      "startMS": 216000,
+      "endMS": 216200,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w93",
+      "text": "Let",
+      "startMS": 229000,
+      "endMS": 229200,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w94",
+      "text": " us",
+      "startMS": 229200,
+      "endMS": 229400,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w95",
+      "text": " skip",
+      "startMS": 229400,
+      "endMS": 229600,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w96",
+      "text": " the",
+      "startMS": 229600,
+      "endMS": 229800,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w97",
+      "text": " craft",
+      "startMS": 229800,
+      "endMS": 230000,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w98",
+      "text": " stall",
+      "startMS": 230000,
+      "endMS": 230200,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w99",
+      "text": "The",
+      "startMS": 243000,
+      "endMS": 243200,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w100",
+      "text": " art",
+      "startMS": 243200,
+      "endMS": 243400,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w101",
+      "text": " team",
+      "startMS": 243400,
+      "endMS": 243600,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w102",
+      "text": " will",
+      "startMS": 243600,
+      "endMS": 243800,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w103",
+      "text": " need",
+      "startMS": 243800,
+      "endMS": 244000,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w104",
+      "text": " space",
+      "startMS": 244000,
+      "endMS": 244200,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w105",
+      "text": "I",
+      "startMS": 257000,
+      "endMS": 257200,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w106",
+      "text": " will",
+      "startMS": 257200,
+      "endMS": 257400,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w107",
+      "text": " bring",
+      "startMS": 257400,
+      "endMS": 257600,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w108",
+      "text": " the",
+      "startMS": 257600,
+      "endMS": 257800,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w109",
+      "text": " story",
+      "startMS": 257800,
+      "endMS": 258000,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w110",
+      "text": " books",
+      "startMS": 258000,
+      "endMS": 258200,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w111",
+      "text": "किताबें",
+      "startMS": 271000,
+      "endMS": 271200,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w112",
+      "text": " और",
+      "startMS": 271200,
+      "endMS": 271400,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w113",
+      "text": " कुर्सियाँ",
+      "startMS": 271400,
+      "endMS": 271600,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w114",
+      "text": " अंदर",
+      "startMS": 271600,
+      "endMS": 271800,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w115",
+      "text": " रख",
+      "startMS": 271800,
+      "endMS": 272000,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w116",
+      "text": " देते",
+      "startMS": 272000,
+      "endMS": 272200,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w117",
+      "text": " हैं",
+      "startMS": 272200,
+      "endMS": 272400,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w118",
+      "text": "We",
+      "startMS": 285000,
+      "endMS": 285200,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w119",
+      "text": " can",
+      "startMS": 285200,
+      "endMS": 285400,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w120",
+      "text": " close",
+      "startMS": 285400,
+      "endMS": 285600,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w121",
+      "text": " at",
+      "startMS": 285600,
+      "endMS": 285800,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w122",
+      "text": " four",
+      "startMS": 285800,
+      "endMS": 286000,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w123",
+      "text": " today",
+      "startMS": 286000,
+      "endMS": 286200,
+      "timingQuality": "word"
+    },
+    {
+      "id": "w124",
+      "text": " please",
+      "startMS": 286200,
+      "endMS": 286400,
+      "timingQuality": "word"
+    }
+  ],
+  "turns": [
+    {
+      "id": "t1",
+      "wordIDs": [
+        "w1",
+        "w2",
+        "w3",
+        "w4",
+        "w5",
+        "w6"
+      ],
+      "text": "Let us plan the library fair",
+      "startMS": 5000,
+      "endMS": 6200,
+      "status": "resolved",
+      "overlap": false,
+      "wordReviewReasons": [],
+      "speakerReviewReasons": [],
+      "speakerID": "v1"
+    },
+    {
+      "id": "t2",
+      "wordIDs": [
+        "w7",
+        "w8",
+        "w9",
+        "w10",
+        "w11",
+        "w12"
+      ],
+      "text": "पहले समय और जगह तय करें",
+      "startMS": 19000,
+      "endMS": 20200,
+      "status": "resolved",
+      "overlap": false,
+      "wordReviewReasons": [],
+      "speakerReviewReasons": [],
+      "speakerID": "v2"
+    },
+    {
+      "id": "t3",
+      "wordIDs": [
+        "w13",
+        "w14",
+        "w15",
+        "w16",
+        "w17",
+        "w18"
+      ],
+      "text": "The courtyard is available on Sunday",
+      "startMS": 33000,
+      "endMS": 34200,
+      "status": "resolved",
+      "overlap": false,
+      "wordReviewReasons": [],
+      "speakerReviewReasons": [],
+      "speakerID": "v3"
+    },
+    {
+      "id": "t4",
+      "wordIDs": [
+        "w19",
+        "w20",
+        "w21",
+        "w22",
+        "w23",
+        "w24"
+      ],
+      "text": "Can we share a small booth",
+      "startMS": 47000,
+      "endMS": 48200,
+      "status": "resolved",
+      "overlap": false,
+      "wordReviewReasons": [],
+      "speakerReviewReasons": [],
+      "speakerID": "v1"
+    },
+    {
+      "id": "t5",
+      "wordIDs": [
+        "w25",
+        "w26",
+        "w27",
+        "w28",
+        "w29",
+        "w30",
+        "w31"
+      ],
+      "text": "हाँ हम पोस्टर भी बना सकते हैं",
+      "startMS": 61000,
+      "endMS": 62400,
+      "status": "resolved",
+      "overlap": false,
+      "wordReviewReasons": [],
+      "speakerReviewReasons": [],
+      "speakerID": "v2"
+    },
+    {
+      "id": "t6",
+      "wordIDs": [
+        "w32",
+        "w33",
+        "w34",
+        "w35",
+        "w36",
+        "w37"
+      ],
+      "text": "I will bring the display board",
+      "startMS": 75000,
+      "endMS": 76200,
+      "status": "resolved",
+      "overlap": false,
+      "wordReviewReasons": [],
+      "speakerReviewReasons": [],
+      "speakerID": "v3"
+    },
+    {
+      "id": "t7",
+      "wordIDs": [
+        "w38",
+        "w39",
+        "w40",
+        "w41",
+        "w42",
+        "w43"
+      ],
+      "text": "Who will arrange chairs and lights",
+      "startMS": 89000,
+      "endMS": 90200,
+      "status": "resolved",
+      "overlap": false,
+      "wordReviewReasons": [],
+      "speakerReviewReasons": [],
+      "speakerID": "v1"
+    },
+    {
+      "id": "t8",
+      "wordIDs": [
+        "w44",
+        "w45",
+        "w46",
+        "w47",
+        "w48",
+        "w49"
+      ],
+      "text": "I can bring twenty chairs tomorrow",
+      "startMS": 103000,
+      "endMS": 104200,
+      "status": "resolved",
+      "overlap": false,
+      "wordReviewReasons": [],
+      "speakerReviewReasons": [],
+      "speakerID": "v2"
+    },
+    {
+      "id": "t9",
+      "wordIDs": [
+        "w50",
+        "w51",
+        "w52",
+        "w53",
+        "w54",
+        "w55"
+      ],
+      "text": "The lamps need a separate table",
+      "startMS": 117000,
+      "endMS": 118200,
+      "status": "resolved",
+      "overlap": false,
+      "wordReviewReasons": [],
+      "speakerReviewReasons": [],
+      "speakerID": "v3"
+    },
+    {
+      "id": "t10",
+      "wordIDs": [
+        "w56",
+        "w57",
+        "w58",
+        "w59",
+        "w60",
+        "w61",
+        "w62"
+      ],
+      "text": "क्या शनिवार को तैयारी हो सकती है",
+      "startMS": 131000,
+      "endMS": 132400,
+      "status": "resolved",
+      "overlap": false,
+      "wordReviewReasons": [],
+      "speakerReviewReasons": [],
+      "speakerID": "v1"
+    },
+    {
+      "id": "t12",
+      "wordIDs": [
+        "w63",
+        "w64",
+        "w65",
+        "w66",
+        "w67",
+        "w68"
+      ],
+      "text": "No I meant ten this time",
+      "startMS": 159000,
+      "endMS": 160200,
+      "status": "overlap",
+      "overlap": true,
+      "wordReviewReasons": [],
+      "speakerReviewReasons": [
+        "overlap"
+      ]
+    },
+    {
+      "id": "t13",
+      "wordIDs": [
+        "w69",
+        "w70",
+        "w71",
+        "w72",
+        "w73",
+        "w74"
+      ],
+      "text": "ठीक है दस बजे मिलते हैं",
+      "startMS": 173000,
+      "endMS": 174200,
+      "status": "resolved",
+      "overlap": false,
+      "wordReviewReasons": [],
+      "speakerReviewReasons": [],
+      "speakerID": "v1"
+    },
+    {
+      "id": "t14",
+      "wordIDs": [
+        "w75",
+        "w76",
+        "w77",
+        "w78",
+        "w79",
+        "w80"
+      ],
+      "text": "Please keep that side gate clear",
+      "startMS": 187000,
+      "endMS": 188200,
+      "status": "resolved",
+      "overlap": false,
+      "wordReviewReasons": [],
+      "speakerReviewReasons": [],
+      "speakerID": "v2"
+    },
+    {
+      "id": "t15",
+      "wordIDs": [
+        "w81",
+        "w82",
+        "w83",
+        "w84",
+        "w85",
+        "w86"
+      ],
+      "text": "Can we add a reading corner",
+      "startMS": 201000,
+      "endMS": 202200,
+      "status": "resolved",
+      "overlap": false,
+      "wordReviewReasons": [],
+      "speakerReviewReasons": [],
+      "speakerID": "v3"
+    },
+    {
+      "id": "t16",
+      "wordIDs": [
+        "w87",
+        "w88",
+        "w89",
+        "w90",
+        "w91",
+        "w92"
+      ],
+      "text": "We still need a volunteer there",
+      "startMS": 215000,
+      "endMS": 216200,
+      "status": "resolved",
+      "overlap": false,
+      "wordReviewReasons": [],
+      "speakerReviewReasons": [],
+      "speakerID": "v1"
+    },
+    {
+      "id": "t17",
+      "wordIDs": [
+        "w93",
+        "w94",
+        "w95",
+        "w96",
+        "w97",
+        "w98"
+      ],
+      "text": "Let us skip the craft stall",
+      "startMS": 229000,
+      "endMS": 230200,
+      "status": "resolved",
+      "overlap": false,
+      "wordReviewReasons": [],
+      "speakerReviewReasons": [],
+      "speakerID": "v2"
+    },
+    {
+      "id": "t18",
+      "wordIDs": [
+        "w99",
+        "w100",
+        "w101",
+        "w102",
+        "w103",
+        "w104"
+      ],
+      "text": "The art team will need space",
+      "startMS": 243000,
+      "endMS": 244200,
+      "status": "resolved",
+      "overlap": false,
+      "wordReviewReasons": [],
+      "speakerReviewReasons": [],
+      "speakerID": "v3"
+    },
+    {
+      "id": "t19",
+      "wordIDs": [
+        "w105",
+        "w106",
+        "w107",
+        "w108",
+        "w109",
+        "w110"
+      ],
+      "text": "I will bring the story books",
+      "startMS": 257000,
+      "endMS": 258200,
+      "status": "resolved",
+      "overlap": false,
+      "wordReviewReasons": [],
+      "speakerReviewReasons": [],
+      "speakerID": "v1"
+    },
+    {
+      "id": "t20",
+      "wordIDs": [
+        "w111",
+        "w112",
+        "w113",
+        "w114",
+        "w115",
+        "w116",
+        "w117"
+      ],
+      "text": "किताबें और कुर्सियाँ अंदर रख देते हैं",
+      "startMS": 271000,
+      "endMS": 272400,
+      "status": "resolved",
+      "overlap": false,
+      "wordReviewReasons": [],
+      "speakerReviewReasons": [],
+      "speakerID": "v2"
+    },
+    {
+      "id": "t21",
+      "wordIDs": [
+        "w118",
+        "w119",
+        "w120",
+        "w121",
+        "w122",
+        "w123",
+        "w124"
+      ],
+      "text": "We can close at four today please",
+      "startMS": 285000,
+      "endMS": 286400,
+      "status": "resolved",
+      "overlap": false,
+      "wordReviewReasons": [],
+      "speakerReviewReasons": [],
+      "speakerID": "v3"
+    }
+  ],
+  "speakerIDs": [
+    "v1",
+    "v2",
+    "v3"
+  ],
+  "gaps": [],
+  "configurationID": "fiction",
+  "stageTimings": [
+    {
+      "stage": "capture",
+      "startMS": 0,
+      "endMS": 300000
+    },
+    {
+      "stage": "captureEnd",
+      "startMS": 300000,
+      "endMS": 300010
+    },
+    {
+      "stage": "finalASR",
+      "startMS": 300010,
+      "endMS": 310010
+    },
+    {
+      "stage": "diarization",
+      "startMS": 310010,
+      "endMS": 315010
+    },
+    {
+      "stage": "attribution",
+      "startMS": 315010,
+      "endMS": 316010
+    },
+    {
+      "stage": "delivery",
+      "startMS": 316010,
+      "endMS": 316011
+    }
+  ]
+}

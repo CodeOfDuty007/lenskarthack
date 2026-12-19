@@ -7,6 +7,7 @@ import MeetingSession
 public actor LocalSpeechSession: SpeechSession {
     public nonisolated let events: AsyncStream<SpeechEvent>
     private let engine: SessionEngine
+    private let trace: RunTrace?
     private let assets: any ModelAssetCatalog
     private let capture: any AudioCaptureSource
     private let live: any LiveRecognizer
@@ -30,10 +31,14 @@ public actor LocalSpeechSession: SpeechSession {
     public init(capture: any AudioCaptureSource, assets: any ModelAssetCatalog,
                 live: any LiveRecognizer, final: any FinalRecognizer,
                 diarizer: any SpeakerDiarizer, captions: any CaptionStage,
-                transcript: any TranscriptStage, mode: SpeakerCountMode = .automatic,
+                transcript: any TranscriptStage, trace: RunTrace? = nil, mode: SpeakerCountMode = .automatic,
                 windowMS: Int = 8_000, stepMS: Int = 1_000,
                 nowMS: @escaping @Sendable () -> Int = { Int(ProcessInfo.processInfo.systemUptime * 1_000) }) {
         precondition(stepMS > 0 && stepMS <= windowMS && windowMS <= Int.max / 16)
+        self.trace = trace
+        let clock: @Sendable () -> Int = { trace?.now() ?? nowMS() }
+        trace?.configure(assets: assets, windowMS: windowMS, stepMS: stepMS, mode: mode,
+                         thresholds: (transcript as? DefaultTranscriptStage)?.attributor.thresholds)
         self.capture = capture
         self.assets = assets
         self.live = live
@@ -42,9 +47,9 @@ public actor LocalSpeechSession: SpeechSession {
         stepSamples = stepMS * 16
         nextStep = stepSamples
         let processing = FinalPass(recognizer: final, diarizer: diarizer, transcript: transcript,
-                                   mode: mode, nowMS: nowMS)
+                                   mode: mode, nowMS: clock, trace: trace)
         // Dynamic readiness is checked at start, before acquiring the microphone.
-        engine = SessionEngine(readiness: .ready, nowMS: nowMS) { await processing.run($0) }
+        engine = SessionEngine(readiness: .ready, nowMS: clock) { await processing.run($0) }
         events = engine.events
     }
 
@@ -72,8 +77,13 @@ public actor LocalSpeechSession: SpeechSession {
         if case .unavailable(let reason) = await readiness() { throw reason }
         try Task.checkCancellation()
         let stream: AsyncStream<CaptureEvent>
+        if let trace {
+            await engine.observe(emission: { trace.emitted($0) }, terminal: { trace.delivered($0) })
+            trace.stamp("micRequest")
+        }
         do { stream = try await capture.start() }
         catch { throw error as? SpeechFailure ?? SpeechFailure.captureFailed }
+        if let trace { trace.started(request.meetingID, at: trace.now()) }
         // The stream buffers frames arriving during the start acknowledgement.
         try await engine.start(request)
         let meetingID = request.meetingID
@@ -99,6 +109,7 @@ public actor LocalSpeechSession: SpeechSession {
 
     public func requestStop() async {
         guard let id else { return }
+        trace?.stamp("stopRequest")
         if let startup { do { try await startup.value } catch { return } }
         beginStop(id)
         await drain?.value
@@ -135,6 +146,7 @@ public actor LocalSpeechSession: SpeechSession {
             await captions.freeze()
             await capture.stop()
             await reader?.value
+            trace?.stamp("drainEnd")
             reader = nil
             if !cancelled { await engine.requestStop() }
         }
@@ -152,6 +164,7 @@ public actor LocalSpeechSession: SpeechSession {
                 if !samples.isEmpty { await engine.recordGap(Gap(reason: .bufferLoss), meetingID: meetingID) }
                 return
             }
+            trace?.input(samples, at: start)
             if start != endSample { rolling = [] }
             endSample = start + samples.count
             guard drain == nil, !cancelled else { return }

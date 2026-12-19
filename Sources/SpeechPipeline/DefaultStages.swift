@@ -39,7 +39,13 @@ public actor DefaultCaptionStage: CaptionStage {
 public struct DefaultTranscriptStage: TranscriptStage {
     private let captions: DefaultCaptionStage
 
-    public init(captions: DefaultCaptionStage) { self.captions = captions }
+    private let trace: RunTrace?
+    let attributor = TranscriptAttributor()
+
+    public init(captions: DefaultCaptionStage, trace: RunTrace? = nil) {
+        self.captions = captions
+        self.trace = trace
+    }
 
     public func assemble(meetingID: MeetingID, tokens: [RecognizedToken],
                          segments: [DiarizationSegment]) async throws -> TranscriptParts {
@@ -53,8 +59,9 @@ public struct DefaultTranscriptStage: TranscriptStage {
         try Task.checkCancellation()
         let text = FinalTextBuilder.build(final: tokens, drafts: drafts, captureDurationMS: captureDurationMS)
         try Task.checkCancellation()
-        let labels = TranscriptAttributor().attribute(words: text.words, segments: segments,
-                                                       disputedWordIDs: text.disputedWordIDs)
+        trace?.reviewed(text.disputes)
+        let labels = attributor.attribute(words: text.words, segments: segments,
+                                          disputedWordIDs: text.disputedWordIDs)
         return TranscriptParts(words: text.words, turns: labels.turns, speakerIDs: labels.speakerIDs)
     }
 }
@@ -62,13 +69,14 @@ public struct DefaultTranscriptStage: TranscriptStage {
 public extension LocalSpeechSession {
     static func make(capture: any AudioCaptureSource, assets: any ModelAssetCatalog,
                      live: any LiveRecognizer, final: any FinalRecognizer, diarizer: any SpeakerDiarizer,
-                     mode: SpeakerCountMode = .automatic, windowMS: Int = 8_000, stepMS: Int = 1_000,
+                     trace: RunTrace? = nil, mode: SpeakerCountMode = .automatic,
+                     windowMS: Int = 8_000, stepMS: Int = 1_000,
                      nowMS: @escaping @Sendable () -> Int = { Int(ProcessInfo.processInfo.systemUptime * 1_000) })
         -> LocalSpeechSession {
         let captions = DefaultCaptionStage()
         return LocalSpeechSession(capture: capture, assets: assets, live: live, final: final,
                                   diarizer: diarizer, captions: captions,
-                                  transcript: DefaultTranscriptStage(captions: captions),
+                                  transcript: DefaultTranscriptStage(captions: captions, trace: trace), trace: trace,
                                   mode: mode, windowMS: windowMS, stepMS: stepMS, nowMS: nowMS)
     }
 }
