@@ -25,6 +25,15 @@ public struct CoverageThresholds: Sendable, Equatable {
     /// safeguard. No embedding model is run by the attributor.
     public let voiceCheckMinimumMS: Int?
 
+    /// Use the measured minimum for the exact embedding model and runtime.
+    /// Reject invalid calibration without silently restoring the trial value.
+    public func withMeasuredVoiceMinimum(ms: Int) -> Self? {
+        guard ms > 0 else { return nil }
+        return Self(minCoverage: minCoverage, minLead: minLead, voiceCheckMinimumMS: ms)
+    }
+
+    public var effectiveVoiceMinimumMS: Int { voiceCheckMinimumMS ?? 400 }
+
     public init(minCoverage: Double = 0.60, minLead: Double = 0.20, voiceCheckMinimumMS: Int? = nil) {
         self.minCoverage = minCoverage
         self.minLead = minLead
@@ -99,7 +108,7 @@ extension SpeakerTimeline {
         // Withhold before grouping so a neighbour cannot absorb this word.
         // Without a supplied model minimum use a conservative 400 ms cutoff
         // for competing voices only. Clean short replies remain eligible.
-        if issues.isEmpty, second > 0, span.count < (thresholds.voiceCheckMinimumMS ?? 400) {
+        if issues.isEmpty, second > 0, span.count < thresholds.effectiveVoiceMinimumMS {
             issues.insert(.shortSpeakerSwitch)
         }
         return WordEvidence(
