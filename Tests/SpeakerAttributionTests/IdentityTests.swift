@@ -2,6 +2,11 @@ import Testing
 @testable import SpeakerAttribution
 
 struct IdentityTests {
+    // These compact timelines exercise assignment independently of the
+    // production voice minimum. RepairRegressionTests checks the 400 ms
+    // fallback and measured minimums against full-duration evidence.
+    private let compact = CoverageThresholds(voiceCheckMinimumMS: 10)
+
     @Test func greedyWouldLose() {
         // Local 7 has 90 ms with 1 and 80 with 2. Local 8 only has
         // 70 ms with 1. The optimum is 80 + 70, not 90 + 0.
@@ -9,7 +14,8 @@ struct IdentityTests {
         let rerun = SpeakerTimeline([
             .init(7, 0, 90), .init(7, 0, 90), .init(7, 160, 240), .init(8, 90, 160)
         ])
-        #expect(rerun.reconcile(against: meeting, pass: .fullTimeline) == [7: .existing(2), 8: .existing(1)])
+        #expect(rerun.reconcile(against: meeting, pass: .fullTimeline, thresholds: compact)
+                == [7: .existing(2), 8: .existing(1)])
     }
 
     @Test func renumberReturnAndLateFourth() {
@@ -22,17 +28,20 @@ struct IdentityTests {
         ]
         let expected: [Int: IdentityMatch] = [3: .existing(1), 1: .existing(3), 2: .existing(2), 0: .new(4)]
         for order in [input, Array(input.reversed())] {
-            #expect(SpeakerTimeline(order).reconcile(against: meeting, pass: .fullTimeline) == expected)
+            #expect(SpeakerTimeline(order).reconcile(against: meeting, pass: .rerun(confirmedNew: [0]),
+                                                     thresholds: compact) == expected)
         }
     }
 
     @Test func windowKeepsUnprovenReturnUnknown() {
         let meeting = SpeakerTimeline([.init(1, 0, 50), .init(4, 50, 100)])
         let window = SpeakerTimeline([.init(7, 70, 120), .init(8, 120, 160), .init(9, 260, 300)])
-        let mapped = window.reconcile(against: meeting, reservedIDs: [2, 3], pass: .window(confirmedNew: [8]))
+        let mapped = window.reconcile(against: meeting, reservedIDs: [2, 3],
+                                      pass: .window(confirmedNew: [8]), thresholds: compact)
         #expect(mapped == [7: .existing(4), 8: .new(5), 9: .review(.noSharedEvidence)])
         #expect(mapped[9]?.meetingLabel == nil)
-        let first = window.reconcile(against: SpeakerTimeline([]), pass: .window(confirmedNew: []))
+        let first = window.reconcile(against: SpeakerTimeline([]), pass: .window(confirmedNew: []),
+                                     thresholds: compact)
         #expect(first == [7: .new(1), 8: .new(2), 9: .new(3)])
     }
 
@@ -43,18 +52,18 @@ struct IdentityTests {
             .init(4, 0, 70), .init(4, 130, 170), .init(5, 70, 130),
             .init(5, 170, 200), .init(6, 200, 250)
         ])
-        let mapped = rerun.reconcile(against: meeting, pass: .fullTimeline)
+        let mapped = rerun.reconcile(against: meeting, pass: .fullTimeline, thresholds: compact)
         #expect(mapped == [4: .review(.ambiguousOrSplit), 5: .review(.ambiguousOrSplit), 6: .existing(3)])
     }
 
     @Test func splitCannotInheritTwice() {
         let meeting = SpeakerTimeline([.init(4, 0, 100)])
         let split = SpeakerTimeline([.init(8, 0, 70), .init(9, 70, 100)])
-        #expect(split.reconcile(against: meeting, pass: .fullTimeline) == [
+        #expect(split.reconcile(against: meeting, pass: .fullTimeline, thresholds: compact) == [
             8: .existing(4), 9: .review(.ambiguousOrSplit)
         ])
         let tie = SpeakerTimeline([.init(8, 0, 50), .init(9, 50, 100)])
-        #expect(tie.reconcile(against: meeting, pass: .fullTimeline) == [
+        #expect(tie.reconcile(against: meeting, pass: .fullTimeline, thresholds: compact) == [
             8: .review(.ambiguousOrSplit), 9: .review(.ambiguousOrSplit)
         ])
     }
@@ -62,7 +71,7 @@ struct IdentityTests {
     @Test func mixedSpeechAloneCannotTransfer() {
         let meeting = SpeakerTimeline([.init(1, 0, 100), .init(2, 10, 90)])
         let rerun = SpeakerTimeline([.init(7, 0, 100), .init(8, 10, 90)])
-        #expect(rerun.reconcile(against: meeting, pass: .fullTimeline) == [
+        #expect(rerun.reconcile(against: meeting, pass: .fullTimeline, thresholds: compact) == [
             7: .existing(1), 8: .review(.noCleanSupport)
         ])
     }
@@ -110,14 +119,14 @@ extension IdentityTests {
     @Test func confirmedJoinerCannotDisplaceEstablishedVoice() {
         let meeting = SpeakerTimeline([.init(1, 0, 500)])
         let window = SpeakerTimeline([.init(6, 0, 200), .init(7, 150, 700)])
-        let mapped = window.reconcile(against: meeting, pass: .window(confirmedNew: [7]))
+        let mapped = window.reconcile(against: meeting, pass: .window(confirmedNew: [7]), thresholds: compact)
         #expect(mapped == [6: .existing(1), 7: .new(2)])
     }
 
     @Test func ambiguousLocalLabelCannotLeakIntoMeeting() {
         let meeting = SpeakerTimeline([.init(1, 0, 100), .init(2, 100, 200)])
         let rerun = SpeakerTimeline([.init(1, 0, 200)])
-        let matches = rerun.reconcile(against: meeting, pass: .fullTimeline)
+        let matches = rerun.reconcile(against: meeting, pass: .fullTimeline, thresholds: compact)
         let fragment = rerun.fragments([.init(id: 1, text: "नहीं", startMS: 40, endMS: 150)])[0]
         #expect(fragment.decision == .assigned(1))
         #expect(fragment.meetingDecision(using: matches) == .unresolved([.identityReview(.ambiguousOrSplit)]))
@@ -136,7 +145,8 @@ extension IdentityTests {
             .init(id: 6, text: "tak", startMS: 1700, endMS: 1800),
             .init(id: 7, text: "bhejunga.", startMS: 1800, endMS: 2000)
         ]
-        let mapped = rerun.reconcile(against: meeting, pass: .fullTimeline)
+        let thresholds = CoverageThresholds(voiceCheckMinimumMS: 300)
+        let mapped = rerun.reconcile(against: meeting, pass: .fullTimeline, thresholds: thresholds)
         let result = rerun.fragments(words)
         #expect(result.map { $0.meetingDecision(using: mapped).label } == [nil, 3, 2])
         #expect(result[0].meetingDecision(using: mapped) == .unresolved([.segmentOnly]))
@@ -153,7 +163,7 @@ extension IdentityTests {
         #expect(timed.map(\.text) == result.map(\.text))
 
         let disputed = SpeakerTimeline(rerun.original + [.init(2, 1410, 1450)])
-        let reviewed = disputed.reconcile(against: meeting, pass: .fullTimeline)
+        let reviewed = disputed.reconcile(against: meeting, pass: .fullTimeline, thresholds: thresholds)
         let correction = disputed.fragments(Array(words.dropFirst(2)))
         let labels = correction.map { $0.meetingDecision(using: reviewed).label }
         #expect(labels == [2, nil, 2])

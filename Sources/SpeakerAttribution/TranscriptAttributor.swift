@@ -31,8 +31,8 @@ public struct TranscriptAttributor: Sendable {
         self.thresholds = thresholds
     }
 
-    /// Word IDs must be unique within the meeting. Preserve the recognizer's
-    /// exact text, including any whitespace or punctuation on each word.
+    /// Word IDs must be unique within the meeting. Preserve each word's
+    /// original bytes and supply missing separators only when rendering.
     public func attribute(
         words: [Word], segments: [DiarizationSegment], disputedWordIDs: Set<WordID> = []
     ) -> AttributedTranscript {
@@ -55,7 +55,7 @@ public struct TranscriptAttributor: Sendable {
         let input = words.enumerated().map { offset, word in
             TimedWord(id: offset, text: word.text, startMS: word.startMS, endMS: word.endMS,
                       segmentOnly: word.timingQuality != .word,
-                      uncertainText: disputedWordIDs.contains(word.id), separatorBefore: "")
+                      uncertainText: disputedWordIDs.contains(word.id))
         }
         let turns = timeline.fragments(input, thresholds: thresholds).map { fragment in
             let first = words[fragment.id]
@@ -119,7 +119,21 @@ extension TranscriptAttributor {
     public func reconcile(
         _ rerun: AttributedTranscript, with previous: AttributedTranscript
     ) -> ReconciledTranscript {
-        let matches = rerun.timeline.reconcile(against: previous.timeline, pass: .fullTimeline)
+        reconcile(rerun, with: previous, confirmedNewLocalLabels: [])
+    }
+
+    /// Only supply independently confirmed new voices in the rerun's local
+    /// label space. A gap or a label change alone cannot confirm a joiner.
+    public func reconcile(
+        _ rerun: AttributedTranscript, with previous: AttributedTranscript,
+        confirmedNewLocalLabels: Set<String>
+    ) -> ReconciledTranscript {
+        let confirmed = Set(rerun.localLabels.indices.filter {
+            confirmedNewLocalLabels.contains(rerun.localLabels[$0])
+        })
+        let matches = rerun.timeline.reconcile(against: previous.timeline,
+                                               pass: .rerun(confirmedNew: confirmed),
+                                               thresholds: thresholds)
         var next = previous.nextOrdinal
         var mapping: [String: SpeakerID] = [:]
         var ambiguous = Set<String>()

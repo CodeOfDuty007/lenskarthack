@@ -16,9 +16,17 @@ struct AttributionFragment: Equatable {
     var overlap: Bool { words[0].overlap }
     var uncertainText: Bool { words.contains { $0.word.uncertainText } }
     var text: String {
-        words.dropFirst().reduce(into: words[0].word.text) {
-            $0 += $1.word.separatorBefore
-            $0 += $1.word.text
+        words.dropFirst().reduce(into: words[0].word.text) { text, evidence in
+            let word = evidence.word
+            if let last = text.last, let first = word.text.first,
+               !last.isWhitespace, !first.isWhitespace,
+               !word.text.allSatisfy(\.isPunctuation),
+               // Join split graphemes, including vowel marks and conjuncts,
+               // without normalizing the recognizer's original scalars.
+               (String(last) + String(first)).count > 1 {
+                text += word.separatorBefore
+            }
+            text += word.text
         }
     }
 

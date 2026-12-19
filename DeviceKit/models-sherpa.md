@@ -96,7 +96,9 @@ let attributor = TranscriptAttributor(thresholds: thresholds)
 let embedder = try SherpaVoiceEmbedder(assets: assets, thresholds: thresholds)
 ```
 
-Candidate 2's `DefaultTranscriptStage` constructs `TranscriptAttributor()` directly. C1 must inject the configured attributor there or supply a custom `TranscriptStage` through the session initializer. The factory alone retains the trial fallback. The optional extractor produces evidence only. The caller must decide whether a comparison is supported and discard vectors after use.
+`DefaultTranscriptStage` constructs `TranscriptAttributor()` directly. C1 must inject the configured attributor there or supply a custom `TranscriptStage` through the session initializer. The factory alone retains the trial fallback. The optional extractor produces evidence only. The caller must decide whether a comparison is supported and discard vectors after use.
+
+For both windows and reruns, count only continuous intersections where each pass reports exactly one active voice. Each contributing intersection must independently meet the voice minimum. Silence or simultaneous speech breaks a run. The former 20 ms floor and 20% relative-duration rule are retired. Use `reconcile(_:with:confirmedNewLocalLabels:)` only with independently established joiner labels from the current pass. The two-argument call assumes no confirmed joiners. Without a supported match or confirmation, keep the words and withhold the ID.
 
 ### Challenge each assumption before freezing
 
@@ -104,10 +106,10 @@ Candidate 2's `DefaultTranscriptStage` constructs `TranscriptAttributor()` direc
 |---|---|---|
 | 60% word coverage | Independently labelled boundary words at or above the cutoff stay with the right speaker. | Quiet corrections attach to a neighbour, or reliable clean words just below it repeatedly go missing. |
 | 20 percentage point lead | Close splits remain uncertain and wider leads track the reference. | A wide lead often picks the wrong speaker or clean changes are withheld unnecessarily. |
-| 20 ms clean shared floor | Slivers never transfer identities and larger supported matches survive replay. | A short accidental coincidence transfers an old identity or a genuine return fails. |
-| 20% of shorter solo history | Long disjoint histories with tiny agreement stay separate. | A joiner inherits an old name or short shared windows systematically lose true returns. |
+| Continuous shared minimum | A single clean match at the measured minimum can transfer. Disconnected shorter matches cannot add up to qualify. | A sliver or mixed span transfers a name, or a well-supported return loses its identity. |
+| Independent joiner evidence | A confirmed new voice gets a fresh ID. A separate run after a gap stays unresolved without confirmation or matching evidence. | A long silence creates an identity or transfers the previous speaker's alias. |
 | 20% global margin | A match persists after discounting its weight. Near ties are withheld. | A fragile permutation transfers a name or robust opening matches are frequently rejected. |
-| 100 ms competing support tolerance | Brief boundary jitter is harmless when the other voice is independently accounted for. | A short real interruption is absorbed or merged speakers share one old identity. |
+| 100 ms boundary tolerance | A short discrepancy adjoins a supported run within one continuous solo span, and the other voice is independently accounted for. | An isolated rejection across silence is treated as jitter, or merged speakers share one old identity. |
 | 400 ms fallback | The measured minimum is similar and the short-switch safeguard protects corrections. | Shorter spans reliably separate voices or longer spans are needed for reliable checks. Replace with measured data. |
 | Automatic versus disclosed known count | Automatic recovers established voices and joiners without swaps. | A diagnostic count masks merges or splits, or automatic misses the quietest voice. Keep automatic for joiner and unseen runs. |
 
