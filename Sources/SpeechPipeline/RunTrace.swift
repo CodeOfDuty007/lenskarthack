@@ -43,6 +43,9 @@ public final class RunTrace: @unchecked Sendable {
         public fileprivate(set) var windowMS: Int?
         public fileprivate(set) var stepMS: Int?
         public fileprivate(set) var countMode: SpeakerCountMode?
+        public fileprivate(set) var maxIslandWords: Int?
+        public fileprivate(set) var maxIslandMS: Int?
+        // Kept for decoding and comparing historical device reports.
         public fileprivate(set) var minCoverage: Double?
         public fileprivate(set) var minLead: Double?
         public fileprivate(set) var voiceCheckMinimumMS: Int?
@@ -110,18 +113,15 @@ public final class RunTrace: @unchecked Sendable {
     }
 
     func configure(assets: any ModelAssetCatalog, windowMS: Int, stepMS: Int, mode: SpeakerCountMode,
-                   thresholds: CoverageThresholds?) {
+                   attributor: SimpleAttributor?) {
         let roles: [SpeechAsset] = [.liveRecognition, .finalRecognition, .segmentation, .embedding]
         let files = roles.map { ($0.rawValue, assets.url(for: $0).flatMap(Self.filename)) }
         lock.withLock {
             report.windowMS = windowMS
             report.stepMS = stepMS
             report.countMode = mode
-            report.minCoverage = thresholds?.minCoverage
-            report.minLead = thresholds?.minLead
-            report.voiceCheckMinimumMS = thresholds?.voiceCheckMinimumMS
-            // C3's shortSpeakerSwitch fallback when no model minimum is supplied.
-            report.competingVoiceCutoffMS = thresholds.map { $0.voiceCheckMinimumMS ?? 400 }
+            report.maxIslandWords = attributor?.maxIslandWords
+            report.maxIslandMS = attributor?.maxIslandMS
             for (key, file) in files where report.models[key] == nil {
                 report.models[key] = Model(file: file)
             }

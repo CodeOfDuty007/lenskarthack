@@ -38,7 +38,7 @@ public actor LocalSpeechSession: SpeechSession {
         self.trace = trace
         let clock: @Sendable () -> Int = { trace?.now() ?? nowMS() }
         trace?.configure(assets: assets, windowMS: windowMS, stepMS: stepMS, mode: mode,
-                         thresholds: (transcript as? DefaultTranscriptStage)?.attributor.thresholds)
+                         attributor: (transcript as? DefaultTranscriptStage)?.simple)
         self.capture = capture
         self.assets = assets
         self.live = live

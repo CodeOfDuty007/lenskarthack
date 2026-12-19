@@ -18,17 +18,13 @@ struct SpeakerInterval: Equatable {
 }
 
 struct SpeakerTimeline {
-    let original: [SpeakerInterval]
-    let activity: [Int: [Range<Int>]]
     let clean: [Int: [Range<Int>]]
-    let simultaneous: [Range<Int>]
     let hasInvalidActivity: Bool
 
     init(_ intervals: [SpeakerInterval]) {
-        original = intervals
         hasInvalidActivity = intervals.contains { $0.span == nil }
         let grouped = Dictionary(grouping: intervals, by: \.label)
-        activity = grouped.mapValues { group in
+        let activity = grouped.mapValues { group in
             var merged: [Range<Int>] = []
             for span in group.compactMap(\.span).sorted(by: { $0.lowerBound < $1.lowerBound }) {
                 merged.appendUnion(span)
@@ -46,20 +42,16 @@ struct SpeakerTimeline {
             }
         }
         var solo: [Int: [Range<Int>]] = [:]
-        var mixed: [Range<Int>] = []
         var active = Set<Int>()
         var previous = 0
         for time in events.keys.sorted() {
             if active.count == 1, let label = active.first {
                 solo[label, default: []].appendUnion(previous..<time)
-            } else if active.count > 1 {
-                mixed.appendUnion(previous..<time)
             }
             active.formSymmetricDifference(events[time, default: []])
             previous = time
         }
         clean = solo
-        simultaneous = mixed
     }
 }
 

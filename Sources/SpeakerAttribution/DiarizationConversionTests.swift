@@ -47,7 +47,7 @@ struct DiarizationConversionTests {
                                            captureDurationMS: 500)
         #expect(output.segments.map(\.startMS) == [0, 301])
         #expect(output.segments.map(\.endMS) == [301, 400])
-        let result = TranscriptAttributor().attribute(
+        let result = SimpleAttributor().attribute(
             words: [Word(id: "a", text: "हाँ", startMS: 0, endMS: 301, timingQuality: .word)],
             segments: output.segments)
         #expect(result.turns.first?.status == .resolved && result.turns.first?.overlap == false)
@@ -63,19 +63,17 @@ struct DiarizationConversionTests {
     }
 
     @Test func measuredMinimumReplacesTrialInBothDirections() throws {
-        let base = CoverageThresholds(minCoverage: 0.7, minLead: 0.3)
+        let base = CoverageThresholds()
         #expect(base.withMeasuredVoiceMinimum(ms: 0) == nil)
         #expect(base.withMeasuredVoiceMinimum(ms: -1) == nil)
         #expect(base.effectiveVoiceMinimumMS == 400)
-        let segments = DiarizationConversion(rawSegments: [(0, 0.225, 1), (0.225, 0.3, 2)],
-                                              captureDurationMS: 300).segments
-        let word = Word(id: "x", text: "नहीं", startMS: 0, endMS: 300, timingQuality: .word)
+        let activity = [DiarizationSegment(localSpeaker: "1", startMS: 0, endMS: 300)]
         for minimum in [200, 300, 301, 500] {
             let measured = try #require(base.withMeasuredVoiceMinimum(ms: minimum))
-            #expect(measured.minCoverage == 0.7 && measured.minLead == 0.3)
             #expect(measured.effectiveVoiceMinimumMS == minimum)
-            let result = TranscriptAttributor(thresholds: measured).attribute(words: [word], segments: segments)
-            #expect(result.turns.first?.status == (minimum <= 300 ? .resolved : .unresolved))
+            let samples = measured.cleanVoiceSamples(spanMS: 0..<300, localSpeaker: "1",
+                                                      segments: activity, sampleCount: 4800)
+            #expect(samples == (minimum <= 300 ? 0..<4800 : nil))
         }
     }
 
@@ -96,20 +94,6 @@ struct DiarizationConversionTests {
         #expect(select(clean + [(0.299, 0.301, 2)]) == nil)
         #expect(select([(0.1, 0.199, 1), (0.2, 0.3, 1)]) == nil)
         #expect(select([(0, 0.5, 2)]) == nil)
-    }
-
-    @Test func longerMeasuredMinimumWithholdsPreviouslyEligibleSwitch() throws {
-        let ordinary = CoverageThresholds()
-        let measured = try #require(ordinary.withMeasuredVoiceMinimum(ms: 550))
-        let words = [Word(id: "q", text: "yes", startMS: 0, endMS: 500, timingQuality: .word)]
-        let activity = DiarizationConversion(rawSegments: [(0, 0.4, 1), (0.4, 0.5, 2)],
-                                             captureDurationMS: 500).segments
-        let trial = TranscriptAttributor().attribute(words: words, segments: activity)
-        let actual = TranscriptAttributor(thresholds: measured).attribute(words: words, segments: activity)
-        #expect(trial.turns.first?.status == .resolved)
-        #expect(actual.turns.first?.status == .unresolved)
-        #expect(actual.turns.first?.speakerReviewReasons == [.insufficientEvidence])
-        #expect(actual.turns.first?.speakerID == nil)
     }
 
     @Test func everyConvertedIntervalIsInsideCapture() {

@@ -16,8 +16,8 @@ public struct SherpaDiarizationSettings: Sendable, Codable, Equatable {
     /// Provenance only. The segmentation ONNX metadata fixes the window size.
     public let modelWindowSamples: Int?
 
-    public init(clusteringThreshold: Float = 0.5, minDurationOnSeconds: Float = 0.05,
-                minDurationOffSeconds: Float = 0.01, windowShiftRatio: Float = 0.1,
+    public init(clusteringThreshold: Float = 0.5, minDurationOnSeconds: Float = 0.3,
+                minDurationOffSeconds: Float = 0.5, windowShiftRatio: Float = 0.1,
                 minActiveRatio: Float = 0.2, modelWindowSamples: Int? = nil) {
         self.clusteringThreshold = clusteringThreshold
         self.minDurationOnSeconds = minDurationOnSeconds
