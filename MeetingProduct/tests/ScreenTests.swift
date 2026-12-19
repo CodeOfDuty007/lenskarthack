@@ -21,6 +21,14 @@ import Foundation
             UI.group(item, in: rows, speakerIDs: ids, partial: partial)
         }
 
+        check(UI.reviewHeading("negation").contains("missing"), "A dropped negation has a dedicated warning")
+        check(UI.reviewHeading("number").contains("number"), "Number disagreement has its own prompt")
+        check(UI.reviewHeading("private detail") == "Check the transcript", "Unknown kinds never echo private data")
+        check(UI.reviewTime(nil, 20) == nil && UI.reviewTime(-1, 10) == nil, "No invented timestamp")
+        check(UI.reviewTime(65_000, 68_500) == "01:05–01:08", "Ranges are in capture milliseconds")
+        check(UI.reviewTime(9_400, 9_700) == "00:09", "One instant in a single second")
+        check(UI.reading("  ", fallback:"Missing") == "Missing", "A missing final is explicit")
+        check(UI.reading(" nahi ", fallback:"Missing") == " nahi ", "A private reading never gets rewritten")
         check(ids.map { UI.badge($0, among: ids) } == ["1", "2", "3", "4"], "Joiner stays distinct")
         check(UI.badge("?", among: ids) == "?", "Unresolved is not a new participant")
         check(UI.badge("absent", among: ids) == "?", "No leaking unrecognised identity")

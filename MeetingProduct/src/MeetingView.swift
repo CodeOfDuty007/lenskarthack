@@ -11,6 +11,31 @@ enum MeetingPresentation {
         case dropped = "Dropped"
     }
 
+    // Labels contain no private readings. A gap in the final transcript is
+    // distinct from an empty meeting and never introduces a new speaker.
+    static func reviewHeading(_ category: String) -> String {
+        switch category {
+        case "negation": return "A ‘no’ may be missing"
+        case "weekday": return "Check the day"
+        case "time": return "Check the time"
+        case "number": return "Check the number"
+        case "objectWord": return "Check the wording"
+        case "unconfirmedSpeech": return "Speech may be missing"
+        default: return "Check the transcript"
+        }
+    }
+
+    static func reviewTime(_ start: Int?, _ end: Int?) -> String? {
+        guard let start, start >= 0 else { return nil }
+        let from = clock(Double(start) / 1_000)
+        guard let end, end > start, start / 1_000 != end / 1_000 else { return from }
+        return from + "–" + clock(Double(end) / 1_000)
+    }
+
+    static func reading(_ value: String, fallback: String) -> String {
+        value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? fallback : value
+    }
+
     static func badge(_ id: String, among orderedIDs: [String]) -> String {
         guard id != "?", !id.isEmpty, let offset = orderedIDs.firstIndex(of: id) else { return "?" }
         if id.count == 1, let letter = id.first, letter.isASCII, letter.isUppercase { return id }
@@ -205,6 +230,11 @@ struct MeetingScreen: View {
     @State private var returnToNote: Int?
     @State private var pendingDeletion: MeetingListItem?
     @State private var watchingDraft = true
+    @State private var comparingReadings = false
+    @State private var seenActionItems = Set<Int>()
+    @State private var reportedActions = false
+    @State private var seenSummaryItems = Set<Int>()
+    @State private var reportedSummary = false
 
     private enum Browser { case history, search, inbox }
     private enum Page: String, CaseIterable {
@@ -264,6 +294,25 @@ struct MeetingScreen: View {
         .foregroundStyle(pearl)
         .preferredColorScheme(.dark)
         .tint(pearl)
+        .disabled(model.deletingID != nil)
+        .overlay {
+            if model.deletingID != nil {
+                HStack(spacing: 9) {
+                    ProgressView().controlSize(.small)
+                    Text("Deleting meeting…").font(.subheadline.weight(.medium))
+                }
+                .padding().background(.regularMaterial, in: Capsule())
+            }
+        }
+        .sheet(isPresented: $comparingReadings) {
+            compareReadings
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+                .presentationBackground(surface)
+                .preferredColorScheme(.dark)
+                .tint(pearl)
+                .privacySensitive()
+        }
         .sheet(item: $choosingSpeaker) { selection in
             SpeakerPicker(model: model, selection: selection).tint(pearl)
         }
@@ -300,6 +349,11 @@ struct MeetingScreen: View {
                 reviewOnly = false
                 editing = nil
                 choosingSpeaker = nil
+                comparingReadings = false
+                seenActionItems.removeAll()
+                reportedActions = false
+                seenSummaryItems.removeAll()
+                reportedSummary = false
                 watchingDraft = true
             }
         }
@@ -307,7 +361,7 @@ struct MeetingScreen: View {
             guard next != nil, results else { return }
             if page == .summary {
                 displayed("notes")
-            } else if followsInitialResults && transcriptShown && editing == nil {
+            } else if followsInitialResults && transcriptShown && editing == nil && !comparingReadings {
                 page = .summary
             }
         }
@@ -1038,11 +1092,112 @@ struct MeetingScreen: View {
         }
     }
 
+    private var compareReadings: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("Check wording").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                Spacer()
+                circle("xmark", "Close") { comparingReadings = false }
+            }
+            .padding(.horizontal, 20).padding(.top, 20).padding(.bottom, 8)
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 18) {
+                    Text("The live caption and final transcript differ. Check nearby words before confirming. The live caption stays out of your notes.")
+                        .font(.subheadline).foregroundStyle(muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                    ForEach(model.reviewItems) { item in
+                        comparison(item)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 22).padding(.bottom, 26)
+            }
+        }
+        .foregroundStyle(pearl)
+    }
+
+    private func comparison(_ item: SpeechReview) -> some View {
+        let nearby = Display.rowIndices(item.nearby, in: model.lines)
+        return VStack(alignment: .leading, spacing: 12) {
+            Divider()
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(Display.reviewHeading(item.category))
+                    .font(.headline).accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 0)
+                if let time = Display.reviewTime(item.startMS, item.endMS) {
+                    Text(time).font(.caption.monospacedDigit()).foregroundStyle(muted)
+                }
+            }
+            readingRow("Live caption", value: Display.reading(item.draft, fallback: "No caption"))
+            readingRow("Final transcript", value: Display.reading(item.final, fallback: "No matching words"))
+            Button {
+                followsInitialResults = false
+                returnToNote = nil
+                reviewOnly = false
+                evidenceIDs = nearby.map { model.lines[$0].id }
+                page = .transcript
+                comparingReadings = false
+            } label: {
+                Label(nearby.isEmpty ? "Read transcript" : "Read nearby lines", systemImage: "text.alignleft")
+                    .frame(maxWidth: .infinity, minHeight: 44)
+            }
+            .font(.subheadline.weight(.medium))
+            .buttonStyle(.plain)
+            if !model.lines.isEmpty && !model.isPartial {
+                Button {
+                    guard model.reviewItems.contains(item) else { return }
+                    followsInitialResults = false
+                    model.resolveReview(item.id)
+                    if model.reviewItems.isEmpty { comparingReadings = false }
+                } label: {
+                    Text("Confirm current transcript").font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity, minHeight: 48)
+                        .background(pearl.opacity(0.105), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint("Clears this warning only. Keeps the current words. Can be undone.")
+            }
+        }
+    }
+
+    private func readingRow(_ title: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.caption.weight(.medium)).foregroundStyle(muted)
+            Text(verbatim: value).font(.body).fixedSize(horizontal: false, vertical: true)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder
+    private var wordingBanner: some View {
+        if let first = model.reviewItems.first {
+            let count = model.reviewItems.count
+            Button {
+                followsInitialResults = false
+                comparingReadings = true
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "text.magnifyingglass")
+                    Text(count == 1 ? Display.reviewHeading(first.category) : "Check wording in \(count) places")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer(minLength: 4)
+                    Image(systemName: "chevron.right").font(.caption.weight(.semibold))
+                }
+                .foregroundStyle(warning)
+                .frame(minHeight: 46)
+                .padding(.horizontal, 14)
+                .background(warning.opacity(0.085), in: RoundedRectangle(cornerRadius: 15))
+            }
+            .accessibilityHint("Compare the live caption and final transcript.")
+            .buttonStyle(.plain)
+        }
+    }
+
     @ViewBuilder
     private var reviewBanner: some View {
         let rows = flagged
         let count = rows.count
-        if count > 0 && !reviewOnly && evidenceIDs.isEmpty {
+        if model.reviewItems.isEmpty && count > 0 && !reviewOnly && evidenceIDs.isEmpty {
             let important = Display.importantRows(model.lines, entries: model.notesPanel?.items ?? [])
             let tint = important.isDisjoint(with: rows) ? muted : warning
             Button {
@@ -1082,6 +1237,7 @@ struct MeetingScreen: View {
                             .font(.title.bold()).tracking(-0.7)
                             .accessibilityAddTraits(.isHeader)
                     }
+                    wordingBanner
                     reviewBanner
                     noteStatus
                     if model.isPartial {
@@ -1110,20 +1266,57 @@ struct MeetingScreen: View {
         }
     }
 
+    /// A mounted scroll view alone does not prove that its last task was seen.
+    /// Count original, validated, on-screen task rows only, across both tabs.
+    private func observedTask(_ index: Int?, required: Set<Int>) {
+        guard model.onScreenUpdate != nil, !reportedActions, !model.reviewing,
+              !model.isPartial, model.record?.revision == 0, notesReady,
+              model.phase == .done, let id = model.meetingID else { return }
+        if let index {
+            guard required.contains(index) else { return }
+            seenActionItems.insert(index)
+        }
+        if required.isSubset(of: seenActionItems) {
+            reportedActions = true
+            model.onScreenUpdate?(id, "actions")
+        }
+    }
+
+    // -1 denotes the overview. A missing or disputed overview never counts.
+    private func observedSummary(_ index: Int, required: Set<Int>) {
+        guard model.onScreenUpdate != nil, !reportedSummary, !model.reviewing,
+              !model.isPartial, model.record?.revision == 0, notesReady,
+              model.phase == .done, page == .summary, let id = model.meetingID,
+              required.contains(index) else { return }
+        seenSummaryItems.insert(index)
+        if required.isSubset(of: seenSummaryItems) {
+            reportedSummary = true
+            model.onScreenUpdate?(id, "summary")
+        }
+    }
+
     @ViewBuilder
     private func noteSections(_ summary: MeetingSummary) -> some View {
         let groups = Dictionary(grouping: summary.items.indices) { i in
             Display.group(summary.items[i], in: model.lines, speakerIDs: labels, partial: model.isPartial)
         }
+        let expectedSummary = Set(groups[.decisions] ?? []).union([-1])
+        let expectedTasks = Set((groups[.actions] ?? []) + (groups[.open] ?? []))
         let overview = Display.sources(summary.citedRows ?? [], in: model.lines)
         let uncertain = Set((groups[.review] ?? []).flatMap { summary.items[$0].evidence })
         let tentative = overview.contains { uncertain.contains($0) || Display.reviewMessage(model.lines[$0 - 1]) != nil }
         let order: [Group] = page == .tasks ? [.actions, .open, .review] : Group.allCases
         if page == .summary && !tentative && !overview.isEmpty {
             summaryText(summary, ids: overview)
+                .onScrollVisibilityChange(threshold: 0.5) { visible in
+                    if visible { observedSummary(-1, required: expectedSummary) }
+                }
         }
         if page == .tasks && (groups[.actions] ?? []).isEmpty && (groups[.open] ?? []).isEmpty {
             Text("No confirmed tasks.").font(.body).foregroundStyle(muted)
+                .onScrollVisibilityChange(threshold: 0.5) { visible in
+                    if visible { observedTask(nil, required: expectedTasks) }
+                }
         }
         ForEach(order, id: \.self) { group in
             let indices = (groups[group] ?? []).filter { i in
@@ -1148,6 +1341,12 @@ struct MeetingScreen: View {
                             taskRow(note, responsible: owner(note), eligible: group == .actions,
                                     link: sourceLabel(ids)) {
                                 showSources(ids, from: index)
+                            }
+                            .onScrollVisibilityChange(threshold: 0.5) { visible in
+                                if visible {
+                                    observedTask(index, required: expectedTasks)
+                                    observedSummary(index, required: expectedSummary)
+                                }
                             }
                             .id(index)
                         }
@@ -1296,6 +1495,7 @@ struct MeetingScreen: View {
                         Text(gap).font(.subheadline.weight(.medium)).foregroundStyle(warning)
                     }
                 }
+                wordingBanner
                 noteStatus
                 if !evidenceIDs.isEmpty || reviewOnly {
                     HStack(spacing: 10) {
