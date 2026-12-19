@@ -165,14 +165,16 @@ private func collected(_ session: SessionEngine) async -> [SpeechEvent] {
     #expect(await engine.state == .finalising)
     await #expect(throws: SpeechFailure.duplicateStart) { try await engine.start(startRequest()) }
     await engine.publish(draft(id, 1))
-    await engine.cleanup(id)
-    await engine.cleanup(id)
+    let cleaning = Task { await engine.cleanup(id) }
+    let output = await collected(engine)
     resume?.resume()
+    await cleaning.value
+    await engine.cleanup(id)
     await engine.cancel()
     await engine.publish(draft(id, 2))
     await #expect(throws: SpeechFailure.duplicateStart) { try await engine.start(request) }
-    #expect(await collected(engine) == [.progress(meetingID: id, stage: "finalising"),
-                                      .terminal(meetingID: id, outcome: .cancelled)])
+    #expect(output == [.progress(meetingID: id, stage: "finalising"),
+                       .terminal(meetingID: id, outcome: .cancelled)])
     #expect(await engine.state == .terminal)
 }
 
@@ -376,4 +378,43 @@ func H_C1_4_decodeSpeaker(_ status: AttributionStatus) throws {
     let decoded = try JSONDecoder().decode(OriginalTranscript.self, from: JSONSerialization.data(withJSONObject: json))
     #expect(decoded.turns.map(\.id) == expected)
     #expect(decoded.words.map(\.id) == expected)
+}
+
+@Test("H2-C1-6") func H2_C1_6_normalizeEvidence() async throws {
+    let noGap = try await deliver { .partial(transcript($0), gaps: []) }
+    guard case .partial(let t, let gaps) = noGap else {
+        Issue.record("Usable partial became a failure")
+        return
+    }
+    #expect(t.gaps == gaps && gaps == [Gap(reason: .recognitionFailed)])
+    let loss = Gap(startMS: 20, reason: .inputLost)
+    let noText = try await deliver {
+        .partial(OriginalTranscript(meetingID: $0.meetingID, status: .partial, durationMS: 100,
+            words: [], turns: [], speakerIDs: [], configurationID: $0.configurationID), gaps: [loss])
+    }
+    guard case .failed(.captureFailed, let evidence?) = noText else {
+        Issue.record("Textless input loss was treated as speech")
+        return
+    }
+    #expect(evidence.gaps == [loss])
+}
+
+@Test func H2_C1_8_recoverMalformedFinalizer() async throws {
+    let outcome = try await deliver {
+        .complete(OriginalTranscript(meetingID: $0.meetingID, status: .complete, durationMS: 100,
+            words: [Word(id: "same", text: "one"), Word(id: "same", text: "two", timingQuality: .word)],
+            turns: [Turn(id: "source", wordIDs: ["same"], text: "one two", status: .unresolved)],
+            speakerIDs: [], configurationID: $0.configurationID,
+            reviewItems: [.init(id: "local", category: .objectWord, draftReading: "three", finalReading: "",
+                                nearestTurnIDs: ["missing"])]))
+    }
+    guard case .partial(let t, let gaps) = outcome else { Issue.record("Invalid terminal"); return }
+    #expect(t.words.map(\.text) == ["one", "two"])
+    #expect(t.words.last?.timingQuality == .unknown)
+    #expect(Set(t.words.map(\.id)).count == 2)
+    #expect(t.turns.flatMap(\.wordIDs) == t.words.map(\.id))
+    #expect(t.turns.allSatisfy { $0.status == .unresolved })
+    #expect(t.reviewItems.first?.draftReading == "three")
+    #expect(t.reviewItems.first?.nearestTurnIDs == [])
+    #expect(t.gaps == gaps && gaps == [Gap(reason: .attributionFailed)])
 }

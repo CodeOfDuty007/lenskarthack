@@ -60,9 +60,14 @@ public struct LiveSnapshot: Sendable, Codable, Equatable {
 
 public enum TerminalOutcome: Sendable, Codable, Equatable {
     /// Includes explicit no-speech results (transcript.status == .empty).
+    /// A complete decode can still carry reviewItems and disputed turns.
     case complete(OriginalTranscript)
+    /// Surviving final words and at least one reasoned gap. Both gap lists agree.
     case partial(OriginalTranscript, gaps: [Gap])
     case cancelled
+    /// A payload can preserve gaps and private review evidence without words.
+    /// Live speech followed by no usable final words is recognitionFailed with
+    /// an unknown-bounds gap and unconfirmedSpeech. Drafts never supply words.
     case failed(SpeechFailure, partial: OriginalTranscript?)
 }
 
@@ -79,13 +84,21 @@ public enum SpeechEvent: Sendable, Codable, Equatable {
     }
 }
 
-/// A successful start acknowledges the supplied ID. One consumer replaces live
-/// snapshots until Stop and receives exactly one terminal per accepted start.
+/// Subscribe once. A rejected start produces no terminal for that attempt.
+/// On acceptance, snapshots (full replacements) and progress may interleave.
+/// Stop closes previews. Capture loss can begin finalisation before Stop.
+/// Exactly one terminal, possibly the first event, ends the accepted stream.
+/// Use a fresh session and ID after any terminal. Retry a rejected start only
+/// after correcting readiness. A duplicate start leaves the active take alone.
 public protocol SpeechSession: Sendable {
     var events: AsyncStream<SpeechEvent> { get }
     func readiness() async -> SpeechReadiness
     func start(_ request: SessionStart) async throws
     func requestStop() async
     func cancel() async
+    /// Idempotent deletion barrier for this ID, even after terminal delivery.
+    /// Cancels pending work and waits for all readers of temporary audio to
+    /// return. Invalidate the active ID and await cleanup before confirming
+    /// deletion. A cancelled event alone only acknowledges termination.
     func cleanup(_ meetingID: MeetingID) async
 }

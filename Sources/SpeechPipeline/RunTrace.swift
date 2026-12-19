@@ -155,8 +155,9 @@ public final class RunTrace: @unchecked Sendable {
         }
     }
 
-    func reviewed(_ disputes: [RecognitionDispute]) {
+    func reviewed(_ disputes: [RecognitionDispute], unconfirmedSpeech: Bool) {
         var counts = ["negation": 0, "weekday": 0, "time": 0, "number": 0, "objectWord": 0]
+        counts["unconfirmedSpeech"] = unconfirmedSpeech ? 1 : 0
         for dispute in disputes {
             for category in dispute.categories {
                 counts[String(describing: category), default: 0] += 1

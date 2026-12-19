@@ -16,6 +16,8 @@ Copy this form and [return-template.json](return-template.json) per candidate. T
 | WER map version, N, S/D/I, sample WER, script or translation errors | | |
 | Detected / expected voices, each letter correct / total and lowest | | |
 | Missing / unresolved / wrong turns, overlap fragments | | |
+| Turns with draftFinalDisagreement / unanchored review items by category / unconfirmedSpeech | | |
+| Missing critical clauses / invalid review links / disputed claims withheld | | |
 | Critical spans correct / expected, critical turns with speaker errors | | |
 | Decisions correct / expected, false decisions | | |
 | Actions correct / expected, inventions, open correct / expected, bad links | | |
@@ -23,6 +25,12 @@ Copy this form and [return-template.json](return-template.json) per candidate. T
 | Stop to visible text / labels / summary and decisions / actions and open items / last | | |
 
 All times in ms. Subtract `marks.stopTap` from absolute stage ends, never from durations. Preserve raw trace JSON for the orchestrator. If Stop or a presentation mark is absent, state which one.
+
+## Review controls and CB01
+
+- For each run record counts for negation, weekday, time, number and objectWord separately. A single omission can have multiple categories. Record unknown windows, independently confirmed omissions, items shown on reopen, withheld claims and deletion results. Use anonymous counts in check 06 evidence and control results under 01, 02 and 10. Never attach draft or final readings. Count missed words and turns even when flagged.
+- Record route formats before/after, gap and resumption ___, meter during live failure ___, early terminal and retry ___, no-final-words status ___, reader return vs cleanup order ___.
+- Attach the [CB01 checklist](LOGIC-TO-QUESTION.md#cb01--open-blocker--unverified) as a redacted Markdown receipt. Root signature ___, configuration ID match ___, product membership and release exclusions ___, build and test counts ___, device outcome ___, first blocker ___. Link the receipt by anonymous ID in JSON evidence. Keep the existing JSON schema.
 
 ## Evidence and decision
 

@@ -18,10 +18,13 @@ public protocol AudioCaptureSource: Sendable {
 }
 
 /// Return absolute capture offsets, adding the supplied origin exactly once.
+/// Release sample storage before returning, including on cancellation.
+/// Never dispatch unjoined work that retains meeting audio.
 public protocol LiveRecognizer: Sendable {
     func recognize(samples: [Float], windowStartMS: Int) async throws -> [RecognizedToken]
 }
 
+/// Apply the same sample-lifetime rule as LiveRecognizer.
 public protocol FinalRecognizer: Sendable {
     func recognize(samples: [Float], startMS: Int) async throws -> [RecognizedToken]
 }
@@ -32,6 +35,7 @@ public struct PartialRecognitionFailure: Error, Sendable {
     public init(tokens: [RecognizedToken]) { self.tokens = tokens }
 }
 
+/// Apply the same sample-lifetime rule as LiveRecognizer.
 public protocol SpeakerDiarizer: Sendable {
     func diarize(samples: [Float], mode: SpeakerCountMode) async throws -> [DiarizationSegment]
 }
@@ -53,11 +57,14 @@ public struct TranscriptParts: Sendable {
     public let words: [Word]
     public let turns: [Turn]
     public let speakerIDs: [SpeakerID]
+    public let reviewItems: [TranscriptReviewItem]
 
-    public init(words: [Word], turns: [Turn], speakerIDs: [SpeakerID]) {
-        self.words = words
-        self.turns = Turn.covering(words, with: turns)
+    public init(words: [Word], turns: [Turn], speakerIDs: [SpeakerID],
+                reviewItems: [TranscriptReviewItem] = []) {
+        self.words = Word.ordered(words)
+        self.turns = Turn.covering(self.words, with: turns)
         self.speakerIDs = speakerIDs
+        self.reviewItems = reviewItems
     }
 }
 

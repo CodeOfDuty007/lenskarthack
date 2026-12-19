@@ -57,12 +57,18 @@ public struct DefaultTranscriptStage: TranscriptStage {
                          segments: [DiarizationSegment], captureDurationMS: Int) async throws -> TranscriptParts {
         let drafts = await captions.drafts(for: meetingID)
         try Task.checkCancellation()
-        let text = FinalTextBuilder.build(final: tokens, drafts: drafts, captureDurationMS: captureDurationMS)
+        let reviewed = ReviewedText(tokens: tokens, drafts: drafts, duration: captureDurationMS, trace: trace)
         try Task.checkCancellation()
-        trace?.reviewed(text.disputes)
+        return assemble(reviewed, segments: segments)
+    }
+
+    func assemble(_ reviewed: ReviewedText, segments: [DiarizationSegment]) -> TranscriptParts {
+        guard reviewed.hasWords else { return reviewed.noWords() }
+        let text = reviewed.text
         let labels = attributor.attribute(words: text.words, segments: segments,
                                           disputedWordIDs: text.disputedWordIDs)
-        return TranscriptParts(words: text.words, turns: labels.turns, speakerIDs: labels.speakerIDs)
+        return TranscriptParts(words: text.words, turns: labels.turns, speakerIDs: labels.speakerIDs,
+                               reviewItems: reviewed.reviews(near: labels.turns))
     }
 }
 
