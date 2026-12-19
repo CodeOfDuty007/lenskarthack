@@ -1,0 +1,18 @@
+.build/
+.swiftpm/
+DerivedData/
+*.xcuserstate
+xcuserdata/
+.DS_Store
+# never commit models, recordings, secrets or private evaluation material
+*.bin
+*.gguf
+*.onnx
+*.mlmodelc/
+*.wav
+*.m4a
+*.caf
+*.env
+.env*
+redteam/
+evidence-private/
