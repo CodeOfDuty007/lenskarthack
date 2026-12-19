@@ -5,6 +5,9 @@ This build has unit tests on macOS only. Nothing here has run on an iPhone yet. 
 
 Start here: `DeviceKit/README.md`. To connect the speech session to B's screen, read `Integration/README.md`. It covers `MeetingSpeechBridge.swift`, an app-target file that drives B's `MeetingProduct`. It is compile-unverified. It covers setup, models, acceptance tests, the report to send back, and `DeviceKit/LOGIC-TO-QUESTION.md`.
 
+## ActionSync (new feature): offline action checklist with sync to AWS, Notion and Reminders
+Start with `ACTIONSYNC.md`, which is the full test guide for the phone machine. The core is unit-tested on macOS; the iOS connectors are **COMPILE-UNVERIFIED**; the AWS stack in `backend/` has not been deployed yet. Only item text, owner, due date, done state and meeting title/date leave the phone, and items still marked "Needs review" are never sent.
+
 ## What is in this push
 
 | Area | Module | State |
