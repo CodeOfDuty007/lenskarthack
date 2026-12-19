@@ -33,8 +33,21 @@ import Foundation
         check(UI.speaker("foreign", among: ids, aliases: aliases) == "Unidentified", "Foreign identity stays unidentified")
         check(UI.clock(290.9) == "04:50" && UI.clock(3661) == "1:01:01", "Whole seconds and hour-long recordings")
         check(UI.clock(-2) == "Time unknown" && UI.clock(.nan) == "Time unknown", "Invalid timing")
-        check((0..<4).allSatisfy { UI.meterHeight(0, index: $0) == 5 }, "No simulated activity during silence")
-        check((0..<4).allSatisfy { UI.meterHeight(1, index: $0) <= 25 }, "Meter stays inside its bounds")
+        check(UI.inkLevel(0) == 0 && UI.inkLevel(.nan) == 0 && UI.inkLevel(-1) == 0, "No fake input signal")
+        check(UI.inkLevel(0.04) < UI.inkLevel(0.14) && UI.inkLevel(1) == 1, "Meter follows bounded real input")
+        let appended = UI.Caption(previous: "First move", current: "First move to Jaipur.")
+        check(appended.before == "First move" && appended.incoming == " to Jaipur." && appended.after.isEmpty,
+              "Streaming leaves the shared prefix alone")
+        let changed = UI.Caption(previous: "Send Friday please", current: "Send Monday please")
+        check(changed.before == "Send " && changed.incoming == "Mon" && changed.after == "day please",
+              "Corrections animate only the changed graphemes")
+        let revised = UI.Caption(previous: "कल भेजना है 👨🏽‍💻", current: "सोमवार को भेजना है 👨🏽‍💻")
+        check(revised.before + revised.incoming + revised.after == "सोमवार को भेजना है 👨🏽‍💻",
+              "Graphemes and whitespace survive a replacement")
+        let retracted = UI.Caption(previous: "We agreed to", current: "We agreed")
+        check(retracted.incoming.isEmpty && retracted.before == "We agreed", "A retraction cannot invent a new word")
+        let duplicate = UI.Caption(previous: "Already visible", current: "Already visible")
+        check(duplicate.incoming.isEmpty && duplicate.after.isEmpty, "Repeated snapshots never replay")
         let cards = UI.cards(width: 354, heights: [198, 80, 134, 126, 99, 212, 76])
         check(cards[0].minY == 0 && cards[1].minY > 0, "Grid has staggered starts")
         check(cards[2].minX == cards[1].minX && cards[2].minY == cards[1].maxY + 12, "Shortest column gets next item")
@@ -48,6 +61,27 @@ import Foundation
 
         var item = SummaryEntry(category: "task", text: "Print the poster", owner: ids[1],
                                 due: "next Tuesday", evidence: [2, 5, 6], review: false)
+        var phrasing = item
+        phrasing.text = "Yes, I will print the poster by next Tuesday."
+        check(UI.actionTitle(phrasing) == "Print the poster", "Confirmed task removes only wrapper and exact deadline")
+        check(phrasing.text == "Yes, I will print the poster by next Tuesday." && phrasing.evidence == [2, 5, 6],
+              "Display title never mutates source or provenance")
+        phrasing.text = "I’ll review the quote before next Tuesday."
+        check(UI.actionTitle(phrasing) == "Review the quote before next Tuesday.", "Keep a distinct before constraint")
+        phrasing.text = "I will not approve the quote."
+        check(UI.actionTitle(phrasing) == phrasing.text, "Preserve negation")
+        phrasing.text = "Could you send it? Yes, I will."
+        check(UI.actionTitle(phrasing) == phrasing.text, "Never rewrite a quoted request as an order")
+        phrasing.text = "Yes, I will send ₹8,500 by next Tuesday."
+        check(UI.actionTitle(phrasing) == "Send ₹8,500", "Keep exact amounts")
+        phrasing.review = true
+        check(UI.actionTitle(phrasing) == phrasing.text, "No shortening a review candidate")
+        check(UI.importantRows(turns, entries: [item]) == [1, 4, 5], "Highlight only specific task turns")
+        phrasing.category = "dropped"
+        phrasing.evidence = [7]
+        check(UI.importantRows(turns, entries: [phrasing]).isEmpty, "Ordinary missing voices remain visually neutral")
+        phrasing.category = "decision"
+        check(UI.importantRows(turns, entries: [phrasing]) == [6], "Recognise unresolved voices on important decisions")
         let overview = MeetingSummary(overview: "A poster is planned. [2] [5] [6]", items: [item])
         let linked = UI.citedTurnIDs(item.evidence, in: turns)
         check(linked == ["turn-31", "turn-34", "turn-35"], "All and only the supporting turns")

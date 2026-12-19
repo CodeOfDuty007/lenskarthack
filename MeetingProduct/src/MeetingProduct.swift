@@ -31,6 +31,7 @@ final class MeetingProduct: ObservableObject {
     @Published private(set) var reviewing = false
     @Published private(set) var history: [MeetingListItem] = []
     @Published private(set) var actionGroups: [MeetingActionGroup] = []
+    @Published private(set) var homeActions: [MeetingSearchHit] = []
     /// One-based positions resolved from stable source IDs after loading the target meeting.
     @Published private(set) var focusedRows: [Int] = []
     @Published private(set) var realTime: Double?
@@ -142,6 +143,13 @@ final class MeetingProduct: ObservableObject {
             $0.date == $1.date ? $0.id.uuidString < $1.id.uuidString : $0.date > $1.date
         }
         actionGroups = catalog.values.compactMap(\.group).sorted(by:MeetingActionGroup.precedes)
+        // Interleave groups on the home screen so one meeting's undated
+        // actions cannot hide an earlier deadline from another meeting.
+        homeActions = actionGroups.flatMap(\.actions).enumerated().sorted {
+            let left = $0.element.dueDate, right = $1.element.dueDate
+            if left == right { return $0.offset < $1.offset }
+            return (left ?? .distantFuture) < (right ?? .distantFuture)
+        }.map(\.element)
     }
     private func updateCatalog(_ id: UUID, record: ReviewRecord?) {
         let index = record.map(MeetingSearchIndex.init)
@@ -151,17 +159,30 @@ final class MeetingProduct: ObservableObject {
                             sender:ObjectIdentifier(self),id:id,index:index))
     }
 
-    /// No disk or inference work occurs while typing. Match complete titles,
-    /// then prefixes or phrases, then all words. Ties retain newest meeting
-    /// first and deterministic source order inside a meeting.
-    func search(_ query: String, filter: MeetingSearchKind = .all) -> [MeetingSearchHit] {
+    /// No disk or inference work occurs while typing. An exact day query
+    /// ranks meetings held that day, then tasks due, then literal matches.
+    /// Other queries rank titles, prefixes, phrases and all-word matches.
+    func search(_ query: String, filter: MeetingSearchKind = .all,
+                referenceDate: Date = Date()) -> [MeetingSearchHit] {
         let phrase = MeetingSearchIndex.normalize(query)
         let terms = phrase.split(separator:" ").map(String.init)
         let literal = query.trimmingCharacters(in:.whitespacesAndNewlines)
-        var ranked = [[MeetingSearchHit]](repeating:[],count:7)
+        let dateQuery = MeetingDateQuery(literal)
+        var days = [String:DateInterval]()
+        var ranked = [[MeetingSearchHit]](repeating:[],count:9)
         for item in history {
             guard let index = catalog[item.id] else { continue }
+            if let dateQuery, days[item.timeZone] == nil {
+                days[item.timeZone] = dateQuery.interval(reference:referenceDate,timeZone:item.timeZone)
+            }
+            let day = days[item.timeZone]
             for doc in index.documents where filter == .all || filter == doc.hit.kind {
+                if let day, let reason = doc.hit.match(in:day) {
+                    var hit = doc.hit
+                    hit.dateMatch = reason
+                    ranked[hit.kind == .meetings ? 8 : 7].append(hit)
+                    continue
+                }
                 if phrase.isEmpty && !literal.isEmpty {
                     let matches = doc.hit.title.contains(literal) ||
                         (doc.hit.kind != .people && doc.hit.detail.contains(literal))
@@ -403,7 +424,12 @@ final class MeetingProduct: ObservableObject {
         guard phase == .done, speakerIDs.contains(speaker), !spelling.isEmpty,
               spelling.rangeOfCharacter(from:.controlCharacters) == nil,
               displayName(speaker) != spelling, lines.contains(where: { $0.person == speaker }) else { return }
-        guard spelling != "?", !speakerIDs.contains(where: { key in
+        let reserved = spelling.lowercased().split(whereSeparator:\.isWhitespace).joined(separator:" ")
+        guard !["?", "unidentified", "speaker unconfirmed"].contains(reserved) else {
+            alertText = "Choose a name that isn’t used for an uncertain speaker."
+            return
+        }
+        guard !speakerIDs.contains(where: { key in
             guard key != speaker else { return false }
             let label = displayName(key)
             if aliases[key] == nil, let n = speakerIDs.firstIndex(of:key),

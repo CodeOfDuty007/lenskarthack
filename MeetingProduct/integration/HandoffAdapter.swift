@@ -1,0 +1,172 @@
+import Foundation
+import MeetingContract
+
+/// The host owns one speech session and its event consumer. This adapter only
+/// forwards that session's replacement captions and immutable revision one.
+@MainActor
+final class HandoffAdapter {
+    private let product: MeetingProduct
+    private var active: UUID?
+    private var configuration: String?
+    private var previewInterrupted = false
+
+    init(product: MeetingProduct) { self.product = product }
+
+    func begin(_ id: UUID, configuration: String? = nil) {
+        guard product.meetingID == id, product.phase == .asking || product.phase == .recording else { return }
+        active = id
+        self.configuration = configuration
+        previewInterrupted = false
+    }
+
+    func clear(_ id: UUID) {
+        guard active == id else { return }
+        active = nil
+        configuration = nil
+        previewInterrupted = false
+    }
+
+    func receive(_ event: SpeechEvent, id: UUID) {
+        guard id == active, id == product.meetingID, event.meetingID.rawValue == id.uuidString else { return }
+        switch event {
+        case .snapshot(let snapshot):
+            // B guards monotonic sequence and elapsed time, and freezes on Stop.
+            // A has already inserted the correct spaces and punctuation.
+            product.display(id, sequence: snapshot.sequence, seconds: Double(snapshot.elapsedMS) / 1_000,
+                            level: Float(snapshot.micLevel), caption: snapshot.stableText + snapshot.draftText)
+        case .progress(_, let stage):
+            if stage == "liveRecognitionFailed" {
+                // Capture and the final decoder are still running independently.
+                previewInterrupted = true
+            } else if stage == "finalising" {
+                product.processing(id, message: "Finishing the transcript…")
+            }
+        case .terminal(_, let outcome):
+            // Invalidate before invoking product callbacks, including cancellation.
+            let expected = configuration
+            let interrupted = previewInterrupted
+            clear(id)
+            switch outcome {
+            case .cancelled:
+                product.cancelled(id)
+            case .failed(let failure, nil):
+                product.fail(id, reason: Self.problem(failure))
+            case .failed(let failure, let source?):
+                publish(source, id: id, expected: expected, previewInterrupted: interrupted,
+                        partial: true, failure: failure)
+            case .partial(let source, let gaps):
+                publish(source, id: id, expected: expected, previewInterrupted: interrupted,
+                        partial: true, reported: gaps)
+            case .complete(let source):
+                publish(source, id: id, expected: expected, previewInterrupted: interrupted,
+                        partial: false)
+            }
+        }
+    }
+
+    private func publish(_ source: OriginalTranscript, id: UUID, expected: String?, previewInterrupted: Bool,
+                         partial: Bool, reported: [Gap] = [], failure: SpeechFailure? = nil) {
+        guard source.meetingID.rawValue == id.uuidString, source.revision == 1,
+              expected == nil || expected == source.configurationID,
+              !source.configurationID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              source.durationMS >= 0 else {
+            product.fail(id, reason: "Couldn’t verify this recording’s transcript.")
+            return
+        }
+        var gaps = source.gaps
+        for gap in reported where !gaps.contains(gap) { gaps.append(gap) }
+        var messages = gaps.map(Self.describe)
+        if let failure, !messages.contains(Self.problem(failure)) { messages.append(Self.problem(failure)) }
+        guard source.status != .empty, source.turns.contains(where: { turn in
+            turn.text.contains { !$0.isWhitespace }
+        }) else {
+            // The recognizer handles any recoverable draft. Never promote an old caption here.
+            product.fail(id, reason: messages.isEmpty ? "No clear speech was found. Move closer and try again."
+                         : messages.joined(separator: " ") + " No speech could be recovered.")
+            return
+        }
+        // OriginalTranscript creates unresolved turns for any uncovered words.
+        // Reject ambiguous source references rather than relabelling or reindexing.
+        let words = Set(source.words.map(\.id))
+        let references = source.turns.flatMap(\.wordIDs)
+        guard words.count == source.words.count, !words.contains(""),
+              references.count == words.count, Set(references) == words else {
+            product.fail(id, reason: "Transcript word references were incomplete.")
+            return
+        }
+        let recovered = failure == .recognitionFailed || gaps.contains { $0.reason == .recognitionFailed }
+        let unlabelled = recovered || failure == .attributionFailed || gaps.contains { $0.reason == .attributionFailed }
+        let rows = source.turns.map { turn -> ReviewLine in
+            let sourceID = ReviewLine.identity(turn.speakerID?.rawValue)
+            let overlap = turn.overlap || turn.status == .overlap || turn.speakerReviewReasons.contains(.overlap)
+            let unclearVoice = unlabelled || sourceID == nil || overlap || turn.status != .resolved ||
+                !turn.speakerReviewReasons.isEmpty
+            let unclearWords = recovered || !turn.wordReviewReasons.isEmpty
+            var reasons = [String]()
+            if overlap { reasons.append("Overlapping voices") }
+            else if unclearVoice { reasons.append("Confirm speaker") }
+            if turn.wordReviewReasons.contains(.draftFinalDisagreement) { reasons.append("Draft and final wording differ") }
+            else if unclearWords { reasons.append("Check wording") }
+            return ReviewLine(id: turn.id, start: turn.startMS.map { Double($0) / 1_000 },
+                              end: turn.endMS.map { Double($0) / 1_000 }, text: turn.text,
+                              person: unclearVoice ? nil : sourceID, sourceSpeakerID: sourceID, overlap: overlap,
+                              uncertainWords: unclearWords, reviewReason: reasons.isEmpty ? nil : reasons.joined(separator: " · "),
+                              wordIDs: turn.wordIDs)
+        }
+        if !rows.contains(where: { !$0.voiceUnclear && $0.text.contains { !$0.isWhitespace } }) && messages.isEmpty {
+            messages.append("No speakers could be confirmed. Check the transcript.")
+        }
+        var measurements = source.stageTimings.compactMap(Self.measurement)
+        if previewInterrupted { measurements.append("Live captions were interrupted during recording.") }
+        product.present(id, rows: rows, duration: Double(source.durationMS) / 1_000,
+                        partial: partial || source.status != .complete || !messages.isEmpty, gaps: messages,
+                        configuration: source.configurationID, inputRevision: String(source.revision),
+                        measurements: measurements, knownSpeakerIDs: source.speakerIDs.map(\.rawValue))
+    }
+
+    private static func measurement(_ stage: StageTiming) -> String? {
+        guard stage.startMS >= 0, stage.endMS >= stage.startMS else { return nil }
+        let label: String
+        switch stage.stage {
+        case "capture": label = "Capture"
+        case "captureEnd": label = "Stop and drain"
+        case "finalASR": label = "Final transcription"
+        case "diarization": label = "Speaker separation"
+        case "attribution": label = "Speaker assignment"
+        case "delivery": label = "Transcript handoff"
+        default: return nil
+        }
+        // These are overlapping intervals from capture start, never a UI clock.
+        return "\(label) · \(stage.startMS)–\(stage.endMS) ms from start"
+    }
+
+    private static func describe(_ gap: Gap) -> String {
+        let reason: String
+        switch gap.reason {
+        case .interruption: reason = "Recording interrupted"
+        case .inputLost: reason = "Microphone input lost"
+        case .bufferLoss: reason = "Audio missing"
+        case .recognitionFailed: reason = "Transcription interrupted"
+        case .attributionFailed: reason = "Speakers not identified"
+        }
+        let start = gap.startMS.flatMap { $0 >= 0 ? $0 : nil }
+        let end = gap.endMS.flatMap { $0 >= 0 ? $0 : nil }
+        switch (start, end) {
+        case let (a?, b?) where a <= b: return "\(reason) · \(a)–\(b) ms"
+        case let (a?, nil): return "\(reason) · from \(a) ms, end unknown"
+        case let (nil, b?): return "\(reason) · until \(b) ms, start unknown"
+        default: return "\(reason) · time unknown"
+        }
+    }
+
+    private static func problem(_ failure: SpeechFailure) -> String {
+        switch failure {
+        case .microphonePermissionRequired, .microphoneDenied: return "Allow microphone access in Settings to record."
+        case .microphoneUnavailable, .captureFailed: return "The microphone stopped recording."
+        case .missingAsset, .invalidAsset: return "A required on-device speech model is unavailable."
+        case .recognitionFailed: return "Final transcription failed."
+        case .attributionFailed: return "Speaker identification failed."
+        case .duplicateStart: return "A recording is already in progress."
+        }
+    }
+}

@@ -97,10 +97,62 @@ enum MeetingPresentation {
         return String(format: "%02d:%02d", s / 60, s % 60)
     }
 
-    static func meterHeight(_ level: Float, index: Int) -> CGFloat {
-        let gain = max(0, min(1, CGFloat(level.isFinite ? level : 0) * 3.8))
-        let ranges: [CGFloat] = [10, 20, 15, 8]
-        return 5 + gain * ranges[index]
+    /// Presentation only. Never alter the source, infer a missing object or
+    /// convert an uncertain, conditional or negative utterance into an order.
+    static func actionTitle(_ entry: SummaryEntry) -> String {
+        let original = entry.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard ["task", "action"].contains(entry.category.lowercased()),
+              !entry.review, entry.dateNeedsReview != true, !original.contains("?"),
+              entry.owner != nil || entry.namedOwner != nil else { return original }
+        let wrapper = #"(?i)^(?:(?:yes|yeah|okay|ok|sure)[\s,.!]+)?i(?:['’]ll|\s+(?:will|shall))\s+"#
+        var text = original.replacingOccurrences(of: wrapper, with: "", options: .regularExpression)
+        if let named = entry.namedOwner?.trimmingCharacters(in: .whitespacesAndNewlines), !named.isEmpty {
+            let name = NSRegularExpression.escapedPattern(for: named)
+            text = text.replacingOccurrences(of: "(?i)^" + name + #"\s+will\s+"#, with: "", options: .regularExpression)
+        }
+        guard !text.isEmpty, text.range(of: #"(?i)^(?:not|never|only|probably|maybe|try|see if|be|have|no|if|unless|instead)\b"#,
+                                        options: .regularExpression) == nil else { return original }
+        if let due = entry.due?.trimmingCharacters(in: .whitespacesAndNewlines), !due.isEmpty {
+            let exact = NSRegularExpression.escapedPattern(for: due)
+            let tail = #"(?i)\s+(?:by|on|at)\s+"# + exact + #"[.!।]?$"#
+            let shorter = text.replacingOccurrences(of: tail, with: "", options: .regularExpression)
+            if !shorter.isEmpty { text = shorter }
+        }
+        guard let first = text.first, text != original else { return original }
+        return first.uppercased() + text.dropFirst()
+    }
+
+    /// Only the sources of real tasks or decisions warrant speaker emphasis.
+    /// Every uncertain turn remains available in the complete review filter.
+    static func importantRows(_ lines: [ReviewLine], entries: [SummaryEntry]) -> Set<Int> {
+        var rows = Set<Int>()
+        for item in entries where item.category.lowercased() == "decision" || taskLike(item) {
+            rows.formUnion(sources(item.evidence, in: lines).map { $0 - 1 })
+        }
+        return rows
+    }
+
+    struct Caption: Equatable {
+        let before: String
+        let incoming: String
+        let after: String
+
+        /// Work at grapheme boundaries. Keep exact spelling and whitespace,
+        /// including a stable suffix after a mid-sentence ASR correction.
+        init(previous: String, current: String) {
+            let common = zip(previous, current).prefix { $0.0 == $0.1 }.count
+            let oldTail = previous.dropFirst(common)
+            let tail = current.dropFirst(common)
+            let end = zip(oldTail.reversed(), tail.reversed()).prefix { $0.0 == $0.1 }.count
+            before = String(current.prefix(common))
+            incoming = String(tail.dropLast(end))
+            after = String(tail.suffix(end))
+        }
+    }
+
+    static func inkLevel(_ level: Float) -> CGFloat {
+        guard level.isFinite else { return 0 }
+        return sqrt(max(0, min(1, CGFloat(level) * 3.6)))
     }
 
     static func columnWidth(_ width: CGFloat) -> CGFloat {
@@ -146,6 +198,7 @@ struct MeetingScreen: View {
     @State private var page = Page.transcript
     @State private var reviewOnly = false
     @State private var editing: EditRequest?
+    @State private var choosingSpeaker: TurnSelection?
     @State private var evidenceIDs: [String] = []
     @State private var transcriptShown = false
     @State private var followsInitialResults = false
@@ -211,6 +264,9 @@ struct MeetingScreen: View {
         .foregroundStyle(pearl)
         .preferredColorScheme(.dark)
         .tint(pearl)
+        .sheet(item: $choosingSpeaker) { selection in
+            SpeakerPicker(model: model, selection: selection).tint(pearl)
+        }
         .sheet(item: $editing) { request in
             MeetingEditor(request: request) { value in
                 guard model.phase == .done, model.meetingID == request.meeting else { return }
@@ -243,6 +299,7 @@ struct MeetingScreen: View {
                 returnToNote = nil
                 reviewOnly = false
                 editing = nil
+                choosingSpeaker = nil
                 watchingDraft = true
             }
         }
@@ -328,6 +385,7 @@ struct MeetingScreen: View {
                 empty("No meetings yet", "Ask everyone before you record. Your meetings and notes stay on this iPhone.")
             } else {
                 ScrollView {
+                    upNext
                     if grid && !roomy && model.history.count > 1 {
                         HistoryColumns {
                             ForEach(model.history) { item in
@@ -347,6 +405,37 @@ struct MeetingScreen: View {
                 }
                 .scrollIndicators(.hidden)
             }
+        }
+    }
+
+    @ViewBuilder
+    private var upNext: some View {
+        let next = Array(model.homeActions.prefix(roomy ? 1 : 2))
+        if !next.isEmpty {
+            VStack(alignment: .leading, spacing: 0) {
+                Button { browser = .inbox } label: {
+                    HStack {
+                        Text("Up next").font(.title3.weight(.semibold)).tracking(-0.4)
+                        Spacer()
+                        Text("All actions").font(.subheadline.weight(.medium)).foregroundStyle(muted)
+                    }
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(.isHeader)
+                ForEach(next) { hit in
+                    if let task = hit.entry {
+                        if next.first?.id != hit.id { Divider() }
+                        taskRow(task, responsible: hit.ownerName, eligible: true,
+                                link: sourceCount(hit.turnIDs.count), compact: true) {
+                            model.open(hit)
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 22)
+            .padding(.bottom, 16)
         }
     }
 
@@ -524,7 +613,7 @@ struct MeetingScreen: View {
             HStack(spacing: 12) {
                 HStack(spacing: 10) {
                     Image(systemName: "magnifyingglass").foregroundStyle(muted)
-                    TextField("Search meetings", text: $query)
+                    TextField("Search words or dates", text: $query)
                         .focused($searching)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
@@ -578,7 +667,7 @@ struct MeetingScreen: View {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         ForEach(hits) { hit in
                             searchRow(hit)
-                            Divider()
+                            if hit.kind != .actions { Divider() }
                         }
                     }
                     .padding(.horizontal, 22)
@@ -590,30 +679,47 @@ struct MeetingScreen: View {
         .onAppear { searching = true }
     }
 
+    @ViewBuilder
     private func searchRow(_ hit: MeetingSearchHit) -> some View {
-        Button {
-            searching = false
-            model.open(hit)
-        } label: {
-            VStack(alignment: .leading, spacing: 6) {
-                Text("\(filterLabel(hit.kind))  ·  \(shortDate(hit.meeting.date))")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(muted)
-                Text(hit.title).font(.headline).lineLimit(roomy ? nil : 2)
-                if !hit.detail.isEmpty {
-                    Text(hit.detail).font(.subheadline).lineLimit(roomy ? nil : 3).foregroundStyle(muted)
+        let match = hit.dateMatchLabel ?? shortDate(hit.meeting.date)
+        let card = hit.kind == .actions
+        VStack(alignment: .leading, spacing: 5) {
+            Text("\(filterLabel(hit.kind))  ·  \(match)")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(muted)
+            if hit.kind == .actions, let task = hit.entry {
+                taskRow(task, responsible: hit.ownerName, eligible: true,
+                        link: sourceCount(hit.turnIDs.count), compact: true) {
+                    searching = false
+                    model.open(hit)
                 }
-                if hit.kind != .meetings && hit.title != title(hit.meeting) && hit.detail != title(hit.meeting) {
-                    Text(title(hit.meeting)).font(.caption).foregroundStyle(muted).lineLimit(1)
+                Text(title(hit.meeting)).font(.caption).foregroundStyle(muted).lineLimit(1)
+            } else {
+                Button {
+                    searching = false
+                    model.open(hit)
+                } label: {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(hit.title).font(.headline).lineLimit(roomy ? nil : 2)
+                        if !hit.detail.isEmpty {
+                            Text(hit.detail).font(.subheadline).lineLimit(roomy ? nil : 3).foregroundStyle(muted)
+                        }
+                        if hit.kind != .meetings && hit.title != title(hit.meeting) && hit.detail != title(hit.meeting) {
+                            Text(title(hit.meeting)).font(.caption).foregroundStyle(muted).lineLimit(1)
+                        }
+                    }
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .accessibilityHint(hit.turnIDs.isEmpty ? "Open meeting." : "Open the matching transcript turns.")
             }
-            .multilineTextAlignment(.leading)
-            .padding(.vertical, 14)
-            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .accessibilityHint(hit.turnIDs.isEmpty ? "Open meeting." : "Open the matching transcript turns.")
+        .padding(.vertical, 13)
+        .padding(.horizontal, card ? 14 : 0)
+        .background(card ? surface : .clear, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .padding(.vertical, card ? 6 : 0)
     }
 
     private var inbox: some View {
@@ -635,27 +741,26 @@ struct MeetingScreen: View {
                         ForEach(groups) { group in
                             VStack(alignment: .leading, spacing: 0) {
                                 Button { model.open(group.meeting.id) } label: {
-                                    VStack(alignment: .leading, spacing: 5) {
+                                    HStack(alignment: .firstTextBaseline, spacing: 9) {
+                                        Text(title(group.meeting))
+                                            .font(.subheadline.weight(.medium)).lineLimit(roomy ? nil : 1)
+                                        Spacer(minLength: 0)
                                         Text(shortDate(group.meeting.date))
-                                            .font(.caption.weight(.semibold)).foregroundStyle(muted)
-                                        HStack {
-                                            Text(title(group.meeting)).font(.title3.bold()).tracking(-0.35)
-                                            Spacer()
-                                            Image(systemName: "chevron.right")
-                                                .font(.footnote.weight(.semibold)).foregroundStyle(muted)
-                                        }
+                                            .font(.caption.weight(.medium)).layoutPriority(1)
+                                        Image(systemName: "arrow.up.right")
+                                            .font(.caption2.weight(.medium)).accessibilityHidden(true)
                                     }
+                                    .foregroundStyle(muted)
                                     .multilineTextAlignment(.leading)
                                     .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                                     .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
                                 .accessibilityAddTraits(.isHeader)
-                                .padding(.bottom, 6)
                                 ForEach(group.actions) { action in
                                     if let task = action.entry {
                                         Divider()
-                                        taskRow(task, responsible: action.ownerName,
+                                        taskRow(task, responsible: action.ownerName, eligible: true,
                                                 link: sourceCount(action.turnIDs.count)) {
                                             model.open(action)
                                         }
@@ -674,9 +779,10 @@ struct MeetingScreen: View {
 
     private var live: some View {
         VStack(spacing: 0) {
-            HStack(alignment: .firstTextBaseline) {
+            HStack(alignment: .center, spacing: 10) {
                 Text("Live transcript").font(.headline).accessibilityAddTraits(.isHeader)
-                Spacer(minLength: 12)
+                Spacer(minLength: 4)
+                InkLevel(level: model.meter, still: reduceMotion)
                 Text(Display.clock(model.seconds))
                     .font(.body.weight(.medium)).monospacedDigit()
                     .foregroundStyle(muted)
@@ -687,8 +793,8 @@ struct MeetingScreen: View {
             .padding(.top, 18).padding(.bottom, 22)
             ScrollViewReader { proxy in
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 16) {
-                        Text(model.draft.isEmpty ? "Listening…" : model.draft)
+                    VStack(alignment: .leading, spacing: 9) {
+                        StreamingWords(words: model.draft, still: reduceMotion)
                             .font(.system(.title2, design: .default, weight: .regular))
                             .lineSpacing(8)
                             .tracking(-0.22)
@@ -705,10 +811,19 @@ struct MeetingScreen: View {
                 .onScrollPhaseChange { _, phase in
                     if phase == .interacting { watchingDraft = false }
                 }
+                .onScrollGeometryChange(for: Bool.self) { metrics in
+                    metrics.visibleRect.maxY >= metrics.contentSize.height - 12
+                } action: { _, bottom in
+                    if bottom { watchingDraft = true }
+                }
+                .onScrollGeometryChange(for: CGFloat.self) { $0.contentSize.height } action: { old, height in
+                    guard watchingDraft, height != old else { return }
+                    withAnimation(reduceMotion || old == 0 ? nil : .easeOut(duration: 0.22)) {
+                        proxy.scrollTo("draft-end", anchor: .bottom)
+                    }
+                }
                 .onChange(of: model.draft, initial: true) { _, words in
-                    guard !words.isEmpty else { return }
-                    model.viewUpdated("draft")
-                    if watchingDraft { proxy.scrollTo("draft-end", anchor: .bottom) }
+                    if !words.isEmpty { model.viewUpdated("draft") }
                 }
                 .overlay(alignment: .bottom) {
                     if !watchingDraft && !model.draft.isEmpty {
@@ -726,11 +841,10 @@ struct MeetingScreen: View {
                     }
                 }
             }
-            VStack(spacing: 20) {
+            VStack(spacing: 14) {
                 if model.usesLegacyCount && model.seconds >= 330 {
                     Text("Recording stops at 06:00").font(.footnote.weight(.medium)).foregroundStyle(warning)
                 }
-                PearlMeter(level: model.meter, still: reduceMotion)
                 primary("Stop", symbol: "stop.fill") { model.stop() }
                     .frame(maxWidth: 218)
                     .accessibilityHint("Finish this recording and prepare the transcript.")
@@ -926,8 +1040,11 @@ struct MeetingScreen: View {
 
     @ViewBuilder
     private var reviewBanner: some View {
-        let count = flagged.count
+        let rows = flagged
+        let count = rows.count
         if count > 0 && !reviewOnly && evidenceIDs.isEmpty {
+            let important = Display.importantRows(model.lines, entries: model.notesPanel?.items ?? [])
+            let tint = important.isDisjoint(with: rows) ? muted : warning
             Button {
                 followsInitialResults = false
                 returnToNote = nil
@@ -941,10 +1058,10 @@ struct MeetingScreen: View {
                     Spacer(minLength: 4)
                     Image(systemName: "chevron.right").font(.caption.weight(.semibold))
                 }
-                .foregroundStyle(warning)
+                .foregroundStyle(tint)
                 .padding(.horizontal, 14)
                 .frame(minHeight: 46)
-                .background(warning.opacity(0.085), in: RoundedRectangle(cornerRadius: 15))
+                .background(tint.opacity(0.085), in: RoundedRectangle(cornerRadius: 15))
             }
             .buttonStyle(.plain)
             .accessibilityHint("Review uncertain words and speaker labels.")
@@ -1028,7 +1145,7 @@ struct MeetingScreen: View {
                         if ids.isEmpty {
                             message("Supporting turns unavailable. Check the transcript.")
                         } else {
-                            taskRow(note, responsible: owner(note),
+                            taskRow(note, responsible: owner(note), eligible: group == .actions,
                                     link: sourceLabel(ids)) {
                                 showSources(ids, from: index)
                             }
@@ -1083,20 +1200,44 @@ struct MeetingScreen: View {
         page = .transcript
     }
 
-    private func taskRow(_ note: SummaryEntry, responsible: String?,
-                         link: String, open: @escaping () -> Void) -> some View {
+    private func taskRow(_ note: SummaryEntry, responsible: String?, eligible: Bool,
+                         link: String, compact: Bool = false,
+                         open: @escaping () -> Void) -> some View {
+        let isTask = Display.taskLike(note)
         let metadata = Display.taskInfo(note, owner: responsible)
-        return VStack(alignment: .leading, spacing: 2) {
+        let owner = responsible ?? (note.category.lowercased() == "open" ? "Unassigned" : "Owner needs review")
+        let due = Display.date(note)
+        let label = eligible ? Display.actionTitle(note) : note.text
+        let arrangement = roomy ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+                                : AnyLayout(HStackLayout(alignment: .center, spacing: 10))
+        return arrangement {
             Button(action: open) {
-                VStack(alignment: .leading, spacing: 7) {
-                    Text(note.text)
-                        .font(.body).lineSpacing(3)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(label)
+                        .font(eligible ? .headline.weight(.semibold) : .body)
+                        .tracking(eligible ? -0.23 : 0)
+                        .lineSpacing(2)
+                        .lineLimit(compact && !roomy ? 2 : nil)
                         .fixedSize(horizontal: false, vertical: true)
-                    if !metadata.isEmpty {
-                        Text(metadata)
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(note.dateNeedsReview == true ? warning : Color(white: 0.8))
-                            .fixedSize(horizontal: false, vertical: true)
+                    if isTask {
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 7) {
+                                Text(owner).foregroundStyle(muted)
+                                Text("·").foregroundStyle(muted).accessibilityHidden(true)
+                                Text(due).foregroundStyle(note.dateNeedsReview == true ? warning : pearl)
+                            }
+                            .fixedSize(horizontal: true, vertical: false)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(owner).foregroundStyle(muted)
+                                Text(due).foregroundStyle(note.dateNeedsReview == true ? warning : pearl)
+                            }
+                        }
+                        .font(.subheadline.weight(.medium))
+                        .monospacedDigit()
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel("Owner, \(owner). Due date, \(due)")
+                    } else if !metadata.isEmpty {
+                        Text(metadata).font(.subheadline).foregroundStyle(muted)
                     }
                 }
                 .multilineTextAlignment(.leading)
@@ -1106,18 +1247,10 @@ struct MeetingScreen: View {
             .buttonStyle(.plain)
             .accessibilityValue(link)
             .accessibilityHint("Open all supporting turns.")
-            HStack(alignment: .center, spacing: 4) {
-                Button(action: open) {
-                    sourceLink(link).frame(minHeight: 44, alignment: .leading)
-                }
-                .buttonStyle(.plain)
-                .accessibilityHidden(true)
-                Spacer(minLength: 3)
-            }
         }
-        .padding(.top, 12)
-        .padding(.bottom, 3)
+        .padding(.vertical, compact ? 9 : 13)
     }
+
 
     @ViewBuilder
     private var processingDetails: some View {
@@ -1155,6 +1288,7 @@ struct MeetingScreen: View {
 
     private var timeline: some View {
         let rows = visibleRows
+        let important = Display.importantRows(model.lines, entries: model.notesPanel?.items ?? [])
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 15) {
                 if model.isPartial {
@@ -1178,13 +1312,13 @@ struct MeetingScreen: View {
                 } else {
                     reviewBanner
                 }
-                if rows.isEmpty {
+                if rows.isEmpty && !model.notesBusy {
                     Text(reviewOnly ? "No more turns need review." : "No matching turns.")
                         .foregroundStyle(muted)
                 }
                 ForEach(rows, id: \.self) { index in
                     if model.lines.indices.contains(index) {
-                        transcriptTurn(model.lines[index], at: index)
+                        transcriptTurn(model.lines[index], at: index, important: important.contains(index))
                             .id(model.lines[index].id)
                             .onAppear {
                                 if rows.first == index { displayed("transcript") }
@@ -1200,10 +1334,32 @@ struct MeetingScreen: View {
         }
     }
 
-    private func transcriptTurn(_ line: ReviewLine, at index: Int) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
+    private func transcriptTurn(_ line: ReviewLine, at index: Int, important: Bool) -> some View {
+        let unidentified = !labels.contains(line.person)
+        let attention = important && line.voiceUnclear
+        return VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .center, spacing: 12) {
-                speakerMenu(line)
+                Button {
+                    guard let meeting = model.meetingID else { return }
+                    followsInitialResults = false
+                    returnToNote = nil
+                    choosingSpeaker = TurnSelection(meeting: meeting, turn: line.id)
+                } label: {
+                    HStack(spacing: 6) {
+                        if attention {
+                            Image(systemName: "exclamationmark.circle")
+                                .font(.caption.weight(.medium)).accessibilityHidden(true)
+                        }
+                        Text(name(line.person)).font(.subheadline.weight(.semibold))
+                    }
+                    .foregroundStyle(attention ? warning : muted)
+                    .multilineTextAlignment(.leading)
+                    .frame(minWidth: 44, minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Speaker, \(name(line.person))")
+                .accessibilityHint(attention ? "Important turn. Confirm who spoke." : "Choose a speaker for this turn or rename a speaker.")
                 Spacer(minLength: 4)
                 Text(stamp(line))
                     .font(.footnote.weight(.medium)).monospacedDigit()
@@ -1211,15 +1367,16 @@ struct MeetingScreen: View {
                     .multilineTextAlignment(.trailing)
                     .layoutPriority(1)
             }
-            if let reason = Display.reviewMessage(line) {
-                Label(reason, systemImage: "exclamationmark.circle")
+            if let reason = Display.reviewMessage(line),
+               !unidentified || line.uncertainWords || reviewOnly {
+                Text(reason)
                     .font(.footnote.weight(.medium))
-                    .foregroundStyle(warning)
+                    .foregroundStyle(important ? warning : muted)
                     .padding(.bottom, 7)
-            } else if reviewOnly {
+            } else if reviewOnly && important && !line.voiceUnclear {
                 Text("Linked to a note that needs review")
                     .font(.footnote.weight(.medium))
-                    .foregroundStyle(warning)
+                    .foregroundStyle(muted)
                     .padding(.bottom, 7)
             }
             Button {
@@ -1239,62 +1396,10 @@ struct MeetingScreen: View {
             .buttonStyle(.plain)
             .accessibilityHint(line.uncertainWords ? "Confirm or edit these words." : "Edit this turn.")
             if model.editedRows.contains(index + 1), let original = model.originalLine(index) {
-                DisclosureGroup {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(Display.speaker(original.person, among: labels, aliases: [:]))
-                            .font(.footnote.weight(.semibold))
-                        Text(original.text).font(.subheadline).lineSpacing(3)
-                    }
-                    .foregroundStyle(muted)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.bottom, 6)
-                } label: {
-                    Text("Edited · Original turn")
-                        .font(.footnote.weight(.medium))
-                        .foregroundStyle(muted)
-                        .frame(minHeight: 44)
-                }
+                OriginalTurn(voice: Display.speaker(original.person, among: labels, aliases: [:]),
+                             words: original.text)
             }
         }
-    }
-
-    private func speakerMenu(_ line: ReviewLine) -> some View {
-        let meeting = model.meetingID
-        return Menu {
-            Section("Change this turn") {
-                ForEach(labels + ["?"], id: \.self) { speaker in
-                    Button {
-                        guard meeting == model.meetingID,
-                              let index = model.lines.firstIndex(where: { $0.id == line.id }) else { return }
-                        returnToNote = nil
-                        followsInitialResults = false
-                        model.relabel(index, as: speaker)
-                    } label: {
-                        if line.person == speaker && !line.voiceUnclear {
-                            Label(name(speaker), systemImage: "checkmark")
-                        } else {
-                            Text(name(speaker))
-                        }
-                    }
-                }
-            }
-            if labels.contains(line.person) {
-                Button("Rename this speaker", systemImage: "pencil") { rename(line.person) }
-            }
-        } label: {
-            HStack(spacing: 6) {
-                Text(name(line.person)).font(.subheadline.weight(.semibold))
-                Image(systemName: "chevron.down").font(.caption2.weight(.semibold))
-            }
-            .multilineTextAlignment(.leading)
-            .foregroundStyle(muted)
-            .frame(minHeight: 44, alignment: .center)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .simultaneousGesture(TapGesture().onEnded { followsInitialResults = false })
-        .accessibilityLabel("Change this turn. Currently \(name(line.person))")
     }
 
     private func rename(_ id: String) {
@@ -1330,29 +1435,259 @@ private struct HistoryColumns: Layout {
     }
 }
 
-/// Four quiet marks follow actual input. Silence and Reduce Motion never animate.
-private struct PearlMeter: View {
+/// A single ink stroke next to the timer. Its thickness follows microphone
+/// level. With no signal or Reduce Motion, the time-driven animation pauses.
+private struct InkLevel: View {
     let level: Float
     let still: Bool
+
     var body: some View {
-        Group {
-            if still {
-                Image(systemName: "mic.fill").font(.title3)
-            } else {
-                HStack(spacing: 4) {
-                    ForEach(0..<4, id: \.self) { i in
-                        Capsule()
-                            .frame(width: 5, height: MeetingPresentation.meterHeight(level, index: i))
-                    }
-                }
-                .animation(.easeOut(duration: 0.11), value: level)
-            }
+        let amount = MeetingPresentation.inkLevel(level)
+        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: still || amount < 0.02)) { tick in
+            let phase = still ? 0 : tick.date.timeIntervalSinceReferenceDate * 3.7
+            InkStroke(amount: still ? 0 : amount, phase: phase)
+                .fill(Color(white: still ? Double(0.68 + amount * 0.25) : 0.88))
+                .animation(still ? nil : .easeInOut(duration: 0.15), value: amount)
         }
-        .foregroundStyle(Color(white: 0.89))
-        .frame(height: 30)
+        .frame(width: 43, height: 22)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Microphone level")
         .accessibilityValue("\(Int(min(1, max(0, level)) * 100)) percent")
+    }
+
+    private struct InkStroke: Shape {
+        var amount: CGFloat
+        let phase: Double
+        var animatableData: CGFloat {
+            get { amount }
+            set { amount = newValue }
+        }
+        func path(in rect: CGRect) -> Path {
+            var path = Path()
+            let crest = CGFloat(0.5 + 0.23 * sin(phase))
+            let variation = CGFloat(0.6 + 0.4 * cos(phase * 1.3))
+            func point(_ step: Int, _ side: CGFloat) -> CGPoint {
+                let x = CGFloat(step) / 42
+                let taper = sin(.pi * x)
+                let away = (x - crest) * 5
+                let pressure = 0.28 + 0.72 / (1 + away * away)
+                let offset = sin(x * 5.3 + CGFloat(phase)) * 2.5 * amount
+                let thickness = 1.3 + amount * (5 + 2 * variation) * pressure
+                return CGPoint(x: rect.minX + x * rect.width, y: rect.midY + taper * (offset + side * thickness))
+            }
+            path.move(to: point(0, 1))
+            for i in 1...42 { path.addLine(to: point(i, 1)) }
+            for i in (0..<42).reversed() { path.addLine(to: point(i, -1)) }
+            path.closeSubpath()
+            return path
+        }
+    }
+}
+
+/// Each incoming snapshot is rendered as one text layout. Keep the shared
+/// prefix and suffix fixed while only the changed glyph runs settle into place.
+private struct StreamingWords: View {
+    let words: String
+    let still: Bool
+    @State private var change = MeetingPresentation.Caption(previous: "", current: "")
+    @State private var progress = 1.0
+
+    var body: some View {
+        let updated = Text(verbatim: change.incoming).customAttribute(Incoming())
+        Group {
+            if words.isEmpty {
+                Text("Listening…")
+            } else if still {
+                Text(verbatim: words)
+            } else {
+                Text("\(Text(verbatim: change.before))\(updated)\(Text(verbatim: change.after))")
+                    .textRenderer(Reveal(progress: progress))
+            }
+        }
+        .onChange(of: words, initial: true) { old, current in
+            change = .init(previous: old, current: current)
+            progress = still || change.incoming.isEmpty ? 1 : 0
+        }
+        .task(id: words) {
+            guard !still, !words.isEmpty else { return }
+            await Task.yield()
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.22)) { progress = 1 }
+        }
+    }
+
+    private struct Incoming: TextAttribute {}
+    private struct Reveal: TextRenderer {
+        var progress: Double
+        var animatableData: Double {
+            get { progress }
+            set { progress = newValue }
+        }
+        func draw(layout: Text.Layout, in context: inout GraphicsContext) {
+            for line in layout {
+                for run in line {
+                    var pen = context
+                    if run[Incoming.self] != nil {
+                        pen.opacity *= 0.46 + progress * 0.54
+                        pen.translateBy(x: 0, y: CGFloat(1 - progress) * 3)
+                    }
+                    pen.draw(run)
+                }
+            }
+        }
+    }
+}
+
+private struct OriginalTurn: View {
+    let voice: String
+    let words: String
+    @State private var expanded = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button(expanded ? "Hide original" : "Edited · Show original") { expanded.toggle() }
+                .font(.footnote.weight(.medium))
+                .frame(minHeight: 44)
+            if expanded {
+                Text(voice).font(.footnote.weight(.semibold))
+                Text(words).font(.subheadline).lineSpacing(3)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .foregroundStyle(Color(white: 0.69))
+    }
+}
+
+private struct TurnSelection: Identifiable {
+    let id = UUID()
+    let meeting: UUID
+    let turn: String
+}
+
+/// One tap identifies exactly one turn. Rename has a separate, visibly
+/// meeting-wide scope, and never changes the source speaker or a task owner.
+private struct SpeakerPicker: View {
+    @ObservedObject var model: MeetingProduct
+    let selection: TurnSelection
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @State private var renaming: String?
+    @State private var alias = ""
+    @FocusState private var focused: Bool
+
+    private var location: Int? {
+        guard model.phase == .done, model.meetingID == selection.meeting else { return nil }
+        return model.lines.firstIndex { $0.id == selection.turn }
+    }
+
+    private func label(_ id: String) -> String {
+        MeetingPresentation.speaker(id, among: model.speakerIDs, aliases: model.aliases)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text(renaming == nil ? "Who said this?" : "Rename this speaker")
+                    .font(.title3.weight(.semibold))
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                Button { dismiss() } label: {
+                    Image(systemName: "xmark")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(width: 44, height: 44)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .glassEffect(.regular.interactive(), in: .circle)
+                .accessibilityLabel("Cancel")
+            }
+            if let index = location {
+                let line = model.lines[index]
+                if let id = renaming {
+                    renameForm(id)
+                } else {
+                    Text(line.text).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
+                    ScrollView {
+                        VStack(spacing: 0) {
+                            ForEach(model.speakerIDs + ["?"], id: \.self) { id in
+                                choice(id, current: line)
+                            }
+                        }
+                    }
+                    .scrollBounceBehavior(.basedOnSize)
+                }
+            }
+        }
+        .padding(.horizontal, 22).padding(.top, 21)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .presentationDetents(typeSize.isAccessibilitySize ? [.medium, .large] :
+            [.height(min(480, 195 + 55 * CGFloat(model.speakerIDs.count)))])
+        .presentationDragIndicator(.visible)
+    }
+
+    private func choice(_ id: String, current line: ReviewLine) -> some View {
+        HStack(spacing: 10) {
+            Button {
+                if let index = location { model.relabel(index, as: id) }
+                dismiss()
+            } label: {
+                HStack(spacing: 10) {
+                    Text(label(id)).font(.body.weight(.medium))
+                    if id == line.person {
+                        Image(systemName: "checkmark").font(.footnote.weight(.semibold))
+                    }
+                    Spacer(minLength: 0)
+                }
+                .frame(maxWidth: .infinity, minHeight: 54, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(id == line.person ? .isSelected : [])
+            .accessibilityHint("Apply to this turn only.")
+            if id != "?" && model.lines.contains(where: { $0.person == id }) {
+                Button("Rename") {
+                    alias = model.aliases[id] ?? ""
+                    renaming = id
+                    focused = true
+                }
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.secondary)
+                .frame(minHeight: 44)
+                .accessibilityLabel("Rename \(label(id)) throughout this meeting")
+            }
+        }
+    }
+
+    private func renameForm(_ id: String) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                TextField(label(id), text: $alias)
+                    .focused($focused)
+                    .textInputAutocapitalization(.words)
+                    .autocorrectionDisabled()
+                    .padding(14)
+                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 15))
+                    .submitLabel(.done)
+                    .onSubmit { saveAlias(id) }
+                Text("This name applies to every turn by \(label(id)) in this meeting.")
+                    .font(.subheadline).foregroundStyle(.secondary)
+                HStack {
+                    Button("Back") { renaming = nil }.frame(minHeight: 44)
+                    Spacer()
+                    Button("Save") { saveAlias(id) }
+                        .font(.headline)
+                        .disabled(alias.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .frame(minHeight: 44)
+                }
+            }
+        }
+        .scrollBounceBehavior(.basedOnSize)
+    }
+
+    private func saveAlias(_ id: String) {
+        guard location != nil, !alias.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        model.rename(id, to: alias)
+        dismiss()
     }
 }
 

@@ -165,7 +165,8 @@ struct ReviewRecord: Codable, Sendable {
         }
         let decision = accepted.first { $0.category.lowercased() == "decision" }
         let tasks = accepted.filter { $0.category.lowercased() == "task" }
-        let title = decision?.text ?? tasks.first?.text ?? "Meeting"
+        let title = decision?.text ?? tasks.first?.text ??
+            LocalBrief.cardQuestion(ReviewLine.turns(Array(rows.prefix(12)))) ?? "Meeting"
         let citations = notes?.citedRows ?? []
         let blocked = Set((notes?.items ?? []).filter { $0.review || $0.dateNeedsReview == true }
                            .flatMap(\.evidence))
@@ -361,6 +362,11 @@ enum MeetingSearchKind: String, CaseIterable, Identifiable, Sendable {
     var id: String { rawValue }
 }
 
+enum MeetingDateMatch: Equatable, Sendable {
+    case recorded(Date)
+    case due(Date)
+}
+
 struct MeetingSearchHit: Identifiable, Equatable, Sendable {
     let id: String
     let meeting: MeetingListItem
@@ -373,6 +379,22 @@ struct MeetingSearchHit: Identifiable, Equatable, Sendable {
     /// For ordering only. Present the literal entry.due and confirm any calendar date separately.
     let dueDate: Date?
     let source: ReviewRecord.SourceRevision
+    var dateMatch: MeetingDateMatch? = nil
+
+    var duePrecision: MeetingDue.Precision {
+        guard kind == .actions, let entry else { return .unknown }
+        return MeetingDue.precision(for:entry,anchor:meeting.date,timeZone:meeting.timeZone)
+    }
+
+    var dateMatchLabel: String? {
+        guard let dateMatch, let zone = TimeZone(identifier:meeting.timeZone) else { return nil }
+        var style = Date.FormatStyle().locale(Locale(identifier:"en_IN")).day().month(.abbreviated)
+        style.timeZone = zone
+        switch dateMatch {
+        case .recorded(let date): return "Recorded " + date.formatted(style)
+        case .due(let date): return "Due " + date.formatted(style)
+        }
+    }
 }
 
 struct MeetingActionGroup: Identifiable, Equatable, Sendable {
@@ -385,7 +407,20 @@ struct MeetingActionGroup: Identifiable, Equatable, Sendable {
 /// Relative days belong to the saved meeting's calendar, never the current
 /// user's zone or today's clock. A date-only key denotes a day, not midnight.
 enum MeetingDue {
-    private static let weekdays: [[String]] = [
+    enum Precision: Equatable, Sendable {
+        case unknown
+        case day(Date)
+        case clock(Date)
+
+        var date: Date? {
+            switch self {
+            case .unknown: return nil
+            case .day(let value), .clock(let value): return value
+            }
+        }
+    }
+
+    fileprivate static let weekdays: [[String]] = [
         ["sunday","ravivar","raviwar","ravivaar","raviwaar","रविवार"],
         ["monday","somvar","somwar","somvaar","somwaar","सोमवार"],
         ["tuesday","mangalvar","mangalwar","mangalvaar","mangalwaar","मंगलवार"],
@@ -396,54 +431,93 @@ enum MeetingDue {
     ]
 
     static func date(for entry: SummaryEntry, anchor: Date, timeZone: String) -> Date? {
+        precision(for:entry,anchor:anchor,timeZone:timeZone).date
+    }
+
+    static func precision(for entry: SummaryEntry, anchor: Date, timeZone: String) -> Precision {
         guard !entry.review, entry.dateNeedsReview != true, let due = entry.due,
-              let zone = TimeZone(identifier:timeZone) else { return nil }
+              let zone = TimeZone(identifier:timeZone) else { return .unknown }
         var cal = Calendar(identifier:.gregorian)
         cal.timeZone = zone
         let parts = due.lowercased().split(whereSeparator:\.isWhitespace).map(String.init)
-        guard let word = parts.first else { return nil }
+        guard let word = parts.first else { return .unknown }
         let base = cal.startOfDay(for:anchor)
         let day: Date
         if ["today","aaj","आज","tonight"].contains(word) {
             day = base
         } else if word == "tomorrow" {
-            guard let tomorrow = cal.date(byAdding:.day,value:1,to:base) else { return nil }
+            guard let tomorrow = cal.date(byAdding:.day,value:1,to:base) else { return .unknown }
             day = tomorrow
         } else if let weekday = weekdays.firstIndex(where:{ $0.contains(word) }) {
             let distance = (weekday + 1 - cal.component(.weekday,from:base) + 7) % 7
-            guard let result = cal.date(byAdding:.day,value:distance,to:base) else { return nil }
+            guard let result = cal.date(byAdding:.day,value:distance,to:base) else { return .unknown }
             day = result
         } else {
             let iso = word.split(separator:"-",omittingEmptySubsequences:false)
             guard iso.count == 3, iso[0].count == 4, iso[1].count == 2, iso[2].count == 2,
-                  let year = Int(iso[0]), let month = Int(iso[1]), let date = Int(iso[2]),
+                  iso.allSatisfy({ $0.allSatisfy(\.isNumber) }),
+                  let year = Int(iso[0]), year > 0, let month = Int(iso[1]), let date = Int(iso[2]),
                   let result = cal.date(from:DateComponents(year:year,month:month,day:date)),
                   cal.component(.year,from:result) == year, cal.component(.month,from:result) == month,
-                  cal.component(.day,from:result) == date else { return nil }
+                  cal.component(.day,from:result) == date else { return .unknown }
             day = result
         }
-        let time = parts.dropFirst().drop(while:{ ["at","by","ko","को"].contains($0) })
-            .joined().replacingOccurrences(of:".",with:"")
-        if ["","morning","afternoon","evening","night"].contains(time) { return day }
+        var clockWords = parts.dropFirst()
+        if let first = clockWords.first, ["at","by","ko","को"].contains(first) {
+            clockWords = clockWords.dropFirst()
+        }
+        guard !clockWords.isEmpty else { return .day(day) }
+        // Never turn separate numbers into a single time. Only a meridiem
+        // or an explicit o'clock suffix may be joined to an hour.
+        let suffixes = ["am","pm","a.m.","p.m.","a.m","p.m","o’clock","o'clock"]
+        guard clockWords.count == 1 || (clockWords.count == 2 && suffixes.contains(clockWords.last ?? "")) else {
+            return .unknown
+        }
+        var time = clockWords.joined()
+        if time.hasSuffix(".") { time.removeLast() }
+        time = time.replacingOccurrences(of:"a.m",with:"am").replacingOccurrences(of:"p.m",with:"pm")
+        if ["morning","afternoon","evening","night"].contains(time) { return .day(day) }
         let meridiem = time.hasSuffix("am") || time.hasSuffix("pm")
+        // Preserve a day-only sort key for “at ten”. Only explicit AM/PM
+        // may turn that wording into a specific clock time.
+        let numberWords = ["one","two","three","four","five","six","seven","eight","nine","ten","eleven","twelve"]
+        let wordHour = meridiem ? String(time.dropLast(2)) : time
+        if let index = numberWords.firstIndex(of:wordHour) {
+            guard meridiem else { return .day(day) }
+            time = String(index+1) + String(time.suffix(2))
+        } else if numberWords.contains(where: { wordHour == $0 + "o’clock" || wordHour == $0 + "o'clock" }) {
+            return .day(day)
+        }
         let digits = (meridiem ? String(time.dropLast(2)) : time).split(separator:":",omittingEmptySubsequences:false)
         var hour = 0, minute = 0
         if time == "noon" { hour = 12 }
         else if time != "midnight" {
             guard digits.count == 1 || digits.count == 2,
-                  let value = Int(digits[0]), (0...23).contains(value) else { return nil }
+                  digits.allSatisfy({ (1...2).contains($0.count) && $0.allSatisfy(\.isNumber) }),
+                  let value = Int(digits[0]), (0...23).contains(value) else { return .unknown }
             if digits.count == 2 {
-                guard digits[1].count == 2, let m = Int(digits[1]), (0...59).contains(m) else { return nil }
+                guard digits[1].count == 2, let m = Int(digits[1]), (0...59).contains(m) else { return .unknown }
                 minute = m
-            } else if !meridiem { return nil }
+            } else if !meridiem {
+                return (1...12).contains(value) ? .day(day) : .unknown
+            }
+            // A bare 1–12 hour leaves AM/PM open. A leading zero
+            // or a value outside that range indicates 24-hour notation.
+            if !meridiem && (1...12).contains(value) && !digits[0].hasPrefix("0") { return .day(day) }
             if meridiem {
-                guard (1...12).contains(value) else { return nil }
+                guard (1...12).contains(value) else { return .unknown }
                 hour = value % 12 + (time.hasSuffix("pm") ? 12 : 0)
             } else { hour = value }
         }
-        guard let result = cal.date(bySettingHour:hour,minute:minute,second:0,of:day,matchingPolicy:.strict),
-              cal.isDate(result,inSameDayAs:day) else { return nil }
-        return result
+        // Match strictly within the named day. Neither side of a repeated
+        // clock nor a nonexistent DST hour can establish one precise instant.
+        guard let result = cal.date(bySettingHour:hour,minute:minute,second:0,of:day,
+                                    matchingPolicy:.strict,repeatedTimePolicy:.first),
+              cal.isDate(result,inSameDayAs:day),
+              result == cal.date(bySettingHour:hour,minute:minute,second:0,of:day,
+                                 matchingPolicy:.strict,repeatedTimePolicy:.last)
+        else { return .unknown }
+        return .clock(result)
     }
 }
 
@@ -566,5 +640,102 @@ struct MeetingSearchIndex {
             return (a ?? .distantFuture) < (b ?? .distantFuture)
         }.map(\.element)
         self.group = sorted.isEmpty ? nil : MeetingActionGroup(meeting:item,actions:sorted)
+    }
+}
+
+/// A date query adds matches without altering the literal full-text search.
+/// Resolve each day in the source meeting's time zone, including DST boundaries.
+enum MeetingDateQuery {
+    case relative(Int)
+    case weekday(Int, strict: Bool)
+    case date(year: Int?, month: Int, day: Int)
+
+    private static let months = ["january","february","march","april","may","june","july","august",
+                                 "september","october","november","december"]
+
+    init?(_ query: String) {
+        let parts = query.lowercased().split(whereSeparator:\.isWhitespace).map(String.init)
+        guard !parts.isEmpty, parts.count <= 3 else { return nil }
+        if parts.count == 1 {
+            switch parts[0] {
+            case "today", "aaj", "आज": self = .relative(0); return
+            case "yesterday": self = .relative(-1); return
+            case "tomorrow": self = .relative(1); return
+            default: break
+            }
+            let iso = parts[0].split(separator:"-",omittingEmptySubsequences:false)
+            if iso.count == 3, iso[0].count == 4, iso[1].count == 2, iso[2].count == 2,
+               iso.allSatisfy({ $0.allSatisfy(\.isNumber) }),
+               let y = Int(iso[0]), y > 0, let m = Int(iso[1]), let d = Int(iso[2]) {
+                self = .date(year:y,month:m,day:d)
+                return
+            }
+        }
+        let strict = parts.count == 2 && parts[0] == "last"
+        if parts.count == 1 || strict {
+            let name = parts[parts.count-1]
+            guard let i = MeetingDue.weekdays.firstIndex(where:{
+                $0.contains(name) || $0.first.map { String($0.prefix(3)) == name } == true
+            }) else { return nil }
+            self = .weekday(i+1,strict:strict)
+            return
+        }
+        // Numeric slashed dates have incompatible regional interpretations.
+        // Require a written month for dates without an ISO year-month-day.
+        let words = parts.map { $0.trimmingCharacters(in:CharacterSet(charactersIn:".,")) }
+        let monthIndex = Int(words[0]) == nil ? 0 : 1
+        let month = words[monthIndex] == "sept" ? "sep" : words[monthIndex]
+        let spelling = words[1-monthIndex]
+        guard let m = Self.months.firstIndex(where:{ $0 == month || String($0.prefix(3)) == month }),
+              spelling.count <= 2, spelling.allSatisfy(\.isNumber), let day = Int(spelling) else { return nil }
+        var year: Int?
+        if parts.count == 3 {
+            guard words[2].count == 4, words[2].allSatisfy(\.isNumber), let y = Int(words[2]), y > 0 else { return nil }
+            year = y
+        }
+        self = .date(year:year,month:m+1,day:day)
+    }
+
+    func interval(reference: Date, timeZone: String) -> DateInterval? {
+        guard let zone = TimeZone(identifier:timeZone) else { return nil }
+        var cal = Calendar(identifier:.gregorian)
+        cal.timeZone = zone
+        let today = cal.startOfDay(for:reference)
+        let target: Date?
+        switch self {
+        case .relative(let shift):
+            target = cal.date(byAdding:.day,value:shift,to:today)
+        case .weekday(let weekday,let strict):
+            let delta = (cal.component(.weekday,from:today) - weekday + 7) % 7
+            target = cal.date(byAdding:.day,value:strict && delta == 0 ? -7 : -delta,to:today)
+        case .date(let year,let month,let day):
+            guard (1...12).contains(month), (1...31).contains(day) else { return nil }
+            let end = year ?? cal.component(.year,from:today)
+            var result: Date?
+            // A missing year means the most recent occurrence. An eight-year
+            // bound also handles February 29 across a non-leap century.
+            for y in stride(from:end,through:year ?? end-8,by:-1) {
+                guard let date = cal.date(from:DateComponents(year:y,month:month,day:day)),
+                      cal.component(.year,from:date) == y, cal.component(.month,from:date) == month,
+                      cal.component(.day,from:date) == day, year != nil || date <= today else { continue }
+                result = date
+                break
+            }
+            target = result
+        }
+        return target.flatMap { cal.dateInterval(of:.day,for:$0) }
+    }
+}
+
+extension MeetingSearchHit {
+    func match(in day: DateInterval) -> MeetingDateMatch? {
+        switch kind {
+        case .meetings where meeting.date >= day.start && meeting.date < day.end:
+            return .recorded(meeting.date)
+        case .actions:
+            guard let dueDate, dueDate >= day.start, dueDate < day.end else { return nil }
+            return .due(dueDate)
+        default: return nil
+        }
     }
 }
