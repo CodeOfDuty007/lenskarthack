@@ -72,6 +72,8 @@ Resources:
           import base64
           import json
           import os
+          import re
+          from datetime import datetime, timedelta, timezone
           import boto3
 
           db = boto3.client("dynamodb")
@@ -91,32 +93,56 @@ Resources:
                   raise ValueError()
               return sub
 
-          def identifier(value):
-              if not isinstance(value, str) or not value.strip() or not value.isprintable():
+          REQUIRED = {"itemId", "meetingId", "meetingTitle", "meetingDate", "kind",
+                      "text", "dueHasTime", "done", "updatedAt", "deleted"}
+          ALLOWED = REQUIRED | {"owner", "dueText", "dueDate"}
+          EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+          ISO = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,9})?"
+                           r"(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)", re.ASCII)
+
+          def printable(value, limit, allow_empty=False):
+              if (not isinstance(value, str) or len(value.encode()) > limit
+                      or not value.isprintable() or (not allow_empty and not value.strip())):
                   raise ValueError()
               return value
 
+          def instant(value, require_fraction=False):
+              match = ISO.fullmatch(printable(value, 35))
+              if not match or (require_fraction and not match[1]):
+                  raise ValueError()
+              return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
           def prepare(user, item):
-              common = {"operation", "meetingId", "itemId", "updatedAt"}
-              op = item["operation"]
-              if op not in ("delete", "upsert"):
+              if not isinstance(item, dict) or not REQUIRED <= item.keys() <= ALLOWED:
                   raise ValueError()
-              if set(item) != (common if op == "delete" else common | {"kind", "text", "done"}):
+              if any(type(item[name]) is not bool for name in ("deleted", "done", "dueHasTime")):
                   raise ValueError()
-              meeting = identifier(item["meetingId"])
-              key = meeting + "#" + identifier(item["itemId"])
-              stamp = item["updatedAt"]
-              if ("#" in meeting or len(key.encode()) > 1024 or type(stamp) is not int
-                      or not -(2**63) <= stamp < 2**63):
+              meeting = printable(item["meetingId"], 1024)
+              key = meeting + "#" + printable(item["itemId"], 1024)
+              if "#" in meeting or len(key.encode()) > 1024 or item["kind"] not in ("task", "decision", "open"):
                   raise ValueError()
+              deleted = item["deleted"]
+              printable(item["meetingTitle"], 1024, allow_empty=deleted)
+              printable(item["text"], 8192, allow_empty=deleted)
+              instant(item["meetingDate"])
+              if "dueDate" in item:
+                  instant(item["dueDate"])
+              for field, limit in (("owner", 512), ("dueText", 1024)):
+                  if field in item:
+                      printable(item[field], limit)
+
+              # Integer arithmetic avoids rounding a millisecond down via a float.
+              stamp = (instant(item["updatedAt"], require_fraction=True) - EPOCH) // timedelta(milliseconds=1)
               row = {"userId": {"S": user}, "itemKey": {"S": key},
-                     "updatedAt": {"N": str(stamp)}, "deleted": {"BOOL": op == "delete"}}
-              if op == "upsert":
-                  text = item["text"]
-                  if (not isinstance(text, str) or not text.strip() or len(text.encode()) > 8192
-                          or item["kind"] not in ("task", "decision", "open") or type(item["done"]) is not bool):
-                      raise ValueError()
-                  row.update(text={"S": text}, kind={"S": item["kind"]}, done={"BOOL": item["done"]})
+                     "updatedAt": {"N": str(stamp)}, "deleted": {"BOOL": deleted}}
+              # The shared encoder sends the same shape on delete. Persist only
+              # the tombstone even if a client still supplied the original text.
+              if not deleted:
+                  for field in ("meetingTitle", "meetingDate", "kind", "text", "owner", "dueText", "dueDate"):
+                      if field in item:
+                          row[field] = {"S": item[field]}
+                  for field in ("done", "dueHasTime"):
+                      row[field] = {"BOOL": item[field]}
               return row
 
           def write(row):

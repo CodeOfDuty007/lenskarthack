@@ -1,7 +1,8 @@
 import Foundation
 
 public extension ActionItem {
-    /// The wire version is UTC microseconds. Use a later updatedAt for each edit.
+    /// Local ordering and idempotency keys use UTC microseconds. AWS stores
+    /// millisecond versions, so advance updatedAt by at least 1 ms per edit.
     var syncVersion: Int64 {
         let micros = (updatedAt.timeIntervalSince1970 * 1_000_000).rounded()
         return Int64(exactly: micros) ?? 0

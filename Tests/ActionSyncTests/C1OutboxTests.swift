@@ -217,3 +217,42 @@ private struct PausedDestination: ActionDestination {
     #expect(snapshot.owner == nil && snapshot.dueText == nil)
     #expect(snapshot.receipts == [.notion: "page"])
 }
+
+@Test func C1AWSSharedBatchDeleteAndStaleReplay() async throws {
+    let fixture = Fixture()
+    let box = try fixture.open()
+    var item = ActionItem(id: "m#1#0#x", meetingID: "m", meetingTitle: "Practice", meetingDate: epoch,
+                          summaryRevision: 1, kind: .task, text: "Pack samples", owner: "Mira",
+                          dueText: "कल", dueDate: epoch.addingTimeInterval(118_800), dueHasTime: true,
+                          evidence: ["local-only"], done: true, updatedAt: epoch.addingTimeInterval(0.125))
+    let upserts = try await box.enqueue(item: item, operation: .upsert, destinations: [.aws])
+    let upsert = try #require(upserts.first)
+    item.updatedAt = epoch.addingTimeInterval(0.250)
+    let deletes = try await box.enqueue(item: item, operation: .delete, destinations: [.aws])
+    let delete = try #require(deletes.first)
+    let entries = [upsert, delete, upsert]
+    let batch = AWSBatchPayload(items: entries.map { AWSItemPayload(item: $0.item, operation: $0.operation) })
+    #expect(batch == AWSBatchPayload(entries: entries))
+    let data = try JSONEncoder().encode(batch)
+    let root = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    let rows = try #require(root["items"] as? [[String: Any]])
+    let required: Set<String> = ["itemId", "meetingId", "meetingTitle", "meetingDate", "kind", "text",
+                                 "dueHasTime", "done", "updatedAt", "deleted"]
+    #expect(rows.count == 3)
+    #expect(rows.compactMap { $0["deleted"] as? Bool } == [false, true, false])
+    #expect(rows.compactMap { $0["updatedAt"] as? String } == [
+        "1970-01-01T00:00:00.125Z", "1970-01-01T00:00:00.250Z", "1970-01-01T00:00:00.125Z"
+    ])
+    for row in rows {
+        if row["deleted"] as? Bool == true {
+            #expect(Set(row.keys) == required)
+            #expect(row["text"] as? String == "")
+            #expect(row["meetingTitle"] as? String == "")
+        } else {
+            #expect(Set(row.keys) == required.union(["owner", "dueText", "dueDate"]))
+            #expect(row["owner"] as? String == "Mira")
+            #expect(row["dueText"] as? String == "कल")
+            #expect(row["dueDate"] as? String == "1970-01-02T09:00:00.000Z")
+        }
+    }
+}
