@@ -4,6 +4,7 @@ import MeetingSession
 struct FinalPass: Sendable {
     let recognizer: any FinalRecognizer
     let diarizer: any SpeakerDiarizer
+    let captions: any CaptionStage
     let transcript: any TranscriptStage
     let mode: SpeakerCountMode
     let nowMS: @Sendable () -> Int
@@ -22,7 +23,8 @@ struct FinalPass: Sendable {
             let original = OriginalTranscript(meetingID: capture.request.meetingID,
                 status: failure == nil ? .complete : .partial, durationMS: capture.durationMS,
                 words: parts.words, turns: parts.turns, speakerIDs: parts.speakerIDs,
-                gaps: gaps, configurationID: capture.request.configurationID, stageTimings: stages)
+                gaps: gaps, configurationID: capture.request.configurationID, stageTimings: stages,
+                reviewItems: parts.reviewItems)
             return gaps.isEmpty ? .complete(original) : .partial(original, gaps: gaps)
         }
 
@@ -37,25 +39,33 @@ struct FinalPass: Sendable {
         }
 
         let tokens: [RecognizedToken]
+        let recognitionFailed: Bool
         let asrStart = elapsed()
         do {
             tokens = try await recognizer.recognize(samples: samples, startMS: 0)
+            recognitionFailed = false
         } catch {
-            record("finalASR", from: asrStart)
-            guard !Task.isCancelled else { return .cancelled }
-            var usable = (error as? PartialRecognitionFailure)?.tokens ?? []
-            // Only the last complete replacement is eligible for recovery.
-            // Mark all salvaged text uncertain and never assign a voice.
-            if usable.isEmpty, let snapshot = capture.lastPreview {
-                usable = [snapshot.stableText, snapshot.draftText].filter { !$0.isEmpty }
-                    .map { RecognizedToken(text: $0, timing: .unknown) }
-            }
-            guard !usable.isEmpty else { return .failed(.recognitionFailed, partial: nil) }
-            return result(unresolved(usable, unclear: true), failure: .recognitionFailed)
+            tokens = (error as? PartialRecognitionFailure)?.tokens ?? []
+            recognitionFailed = true
         }
         record("finalASR", from: asrStart)
         guard !Task.isCancelled else { return .cancelled }
-        guard !tokens.isEmpty else { return result(unresolved([])) }
+        let id = capture.request.meetingID
+        var drafts = await (captions as? DefaultCaptionStage)?.drafts(for: id) ?? []
+        if drafts.isEmpty, let snapshot = capture.lastPreview {
+            let reading = snapshot.stableText + snapshot.draftText
+            if Word.hasSpeech(reading) { drafts = [RecognizedToken(text: reading, timing: .unknown)] }
+        }
+        let reviewed = ReviewedText(tokens: tokens, drafts: drafts, duration: capture.durationMS, trace: trace)
+        guard !Task.isCancelled else { return .cancelled }
+        guard reviewed.hasWords else {
+            if reviewed.hadPreview {
+                return result(reviewed.noWords(preview: capture.lastPreview), failure: .recognitionFailed)
+            }
+            if recognitionFailed { return .failed(.recognitionFailed, partial: nil) }
+            return result(reviewed.noWords())
+        }
+        if recognitionFailed { return result(reviewed.unresolved(unclear: true), failure: .recognitionFailed) }
 
         let segments: [DiarizationSegment]
         let diarizationStart = elapsed()
@@ -63,38 +73,30 @@ struct FinalPass: Sendable {
             segments = try await diarizer.diarize(samples: samples, mode: mode)
         } catch {
             record("diarization", from: diarizationStart)
-            return result(unresolved(tokens), failure: .attributionFailed)
+            return result(reviewed.unresolved(), failure: .attributionFailed)
         }
         record("diarization", from: diarizationStart)
         guard !Task.isCancelled else { return .cancelled }
 
         let attributionStart = elapsed()
         do {
-            let parts = try await transcript.assemble(meetingID: capture.request.meetingID,
-                                                      tokens: tokens, segments: segments,
-                                                      captureDurationMS: capture.durationMS)
-            guard !parts.words.isEmpty, !parts.turns.isEmpty else { throw SpeechFailure.attributionFailed }
+            let parts: TranscriptParts
+            if let stage = transcript as? DefaultTranscriptStage {
+                parts = stage.assemble(reviewed, segments: segments)
+            } else {
+                let assembled = try await transcript.assemble(meetingID: id, tokens: tokens, segments: segments,
+                                                              captureDurationMS: capture.durationMS)
+                parts = try reviewed.applyingReview(to: assembled)
+            }
+            guard OriginalTranscript.validLinks(words: parts.words, turns: parts.turns,
+                    speakers: parts.speakerIDs, items: parts.reviewItems) else {
+                throw SpeechFailure.attributionFailed
+            }
             record("attribution", from: attributionStart)
             return result(parts)
         } catch {
             record("attribution", from: attributionStart)
-            return result(unresolved(tokens), failure: .attributionFailed)
+            return result(reviewed.unresolved(), failure: .attributionFailed)
         }
-    }
-
-    /// Preserve source boundaries and timing quality without joining different
-    /// speakers together or claiming a segment timestamp is word precision.
-    private func unresolved(_ tokens: [RecognizedToken], unclear: Bool = false) -> TranscriptParts {
-        let words = tokens.enumerated().map { index, token in
-            Word(id: "w\(index)", text: token.text, startMS: token.startMS,
-                 endMS: token.endMS, timingQuality: token.timing)
-        }
-        let turns = words.map { word in
-            Turn(id: "t-\(word.id)", startMS: word.startMS, endMS: word.endMS,
-                 wordIDs: [word.id], text: word.text, status: .unresolved,
-                 wordReviewReasons: unclear ? [.unclearWords] : [],
-                 speakerReviewReasons: [.insufficientEvidence])
-        }
-        return TranscriptParts(words: words, turns: turns, speakerIDs: [])
     }
 }

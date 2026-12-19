@@ -2,7 +2,7 @@
 
 Start with [DeviceKit](DeviceKit/README.md) for the phone run, instrumentation, offline scoring and return report. [Setup](DeviceKit/SETUP.md) extends the native registration steps below.
 
-**Provisional.** This checkout contains a local Swift package. The existing app project, scheme, B's root signature, native binaries and models are external inputs. Capture is COMPILE-UNVERIFIED. The guarded Whisper and Sherpa placeholders provide no inference. Record the actual names and revisions in the integration receipt before the rehearsal. All ten worksheet checks are UNVERIFIED here.
+**Provisional.** This checkout contains a local Swift package. The existing app project, scheme, B's root signature, native binaries and models are external inputs. Capture is COMPILE-UNVERIFIED. The guarded Whisper and Sherpa adapters require matching native modules and remain COMPILE-UNVERIFIED. Record the actual names and revisions in the integration receipt before the rehearsal. All ten worksheet checks are UNVERIFIED here.
 
 ## 1. Match revisions and add the package
 
@@ -10,6 +10,10 @@ Start with [DeviceKit](DeviceKit/README.md) for the phone run, instrumentation, 
 2. Select full Xcode in Xcode Settings → Locations → Command Line Tools. From the package root run `scripts/test.sh --disable-sandbox`. Open the existing app workspace (or project if there is no workspace). Use Product → Scheme → Manage Schemes to identify the existing iPhone scheme, app and test targets. Confirm iOS 17 or later and keep existing signing.
 3. File → Add Package Dependencies → Add Local. Choose the directory containing this Package.swift. Add MeetingContract, SpeechPipeline and SpeechEnginesIOS to the app under General → Frameworks, Libraries, and Embedded Content. Add SpeechText or SpeakerAttribution if the app composition file directly imports those modules. Link MeetingContract to any separate B feature/test target importing it. Leave package source files out of the app's Compile Sources. Keep MeetingTestSupport and scripted inputs test-only.
 4. Confirm the existing B feature and test files have membership in their intended targets. Run the app test scheme against B's test-only provider and the same MeetingContract. Check snapshot replacement, withholding on disputed speakers, duplicate Stop and stale IDs. Record any signature mismatch before connecting production.
+
+### B-root tests without a microphone
+
+Add the **MeetingTestSupport** library product to B's unit or integration **test target only** alongside MeetingContract. Import both there. Create a fictional SessionStart, use the same ID and configuration for the scripted events and pass `ScriptedSpeechSession(snapshots: replacements, afterStop: [.terminal(meetingID: id, outcome: outcome)])` through B's speech dependency. The provider emits increasing snapshots during start, then scripted progress and the first matching terminal on Stop. Test each outcome and stale IDs. Verify the shipping app's target dependencies, link phase and Release link map exclude MeetingTestSupport and all fixtures. No live pipeline is required by this product.
 
 ## 2. Provide native modules offline
 
@@ -20,11 +24,11 @@ Use the existing pinned whisper.cpp and sherpa-onnx builds. Record their version
 
 ```swift
 .binaryTarget(name: "whisper", path: "Vendor/whisper.xcframework"),
-.binaryTarget(name: "sherpa_onnx", path: "Vendor/sherpa_onnx.xcframework"),
+.binaryTarget(name: "SherpaOnnx", path: "Vendor/SherpaOnnx.xcframework"),
 .target(name: "SpeechEnginesIOS", dependencies: [
-    "MeetingContract", "SpeechPipeline",
+    "MeetingContract", "SpeechPipeline", "SpeechText", "SpeakerAttribution",
     .target(name: "whisper", condition: .when(platforms: [.iOS])),
-    .target(name: "sherpa_onnx", condition: .when(platforms: [.iOS]))
+    .target(name: "SherpaOnnx", condition: .when(platforms: [.iOS]))
 ]),
 ```
 
@@ -77,7 +81,20 @@ func makeSpeech(assets: any ModelAssetCatalog, live: any LiveRecognizer,
 1. In the existing App / WindowGroup composition, replace the old speech dependency with the factory result at B's confirmed initializer parameter, e.g. `MeetingRoot(speechSession: session)` **only if B confirms that signature**. Keep B's other dependencies unchanged. Retain the instance for a meeting in the app's flow owner, outside SwiftUI body recomputation. Allocate a fresh session and fresh meeting-scoped engines on the next Record. Keep a single app entry point and a single mic owner.
 2. Check `await session.readiness()` and B's notes readiness. Subscribe once to `session.events`. B creates SessionStart with a unique MeetingID, local date, time zone and frozen configuration ID. Call `try await session.start(request)` once. Handle rejected starts directly. Replace the entire current caption on increasing sequence for the active ID.
 3. On tap B records system uptime in milliseconds, freezes previews and calls `await session.requestStop()`. Await the sole terminal event in the consumer. StageTiming offsets are relative to session start. The start of captureEnd marks the engine's Stop boundary. Delivery measures assembly for handoff. Measure actual visible times separately from the tap on the same monotonic clock. Never sum overlapping intervals.
-4. Only a complete labelled revision enters ordinary notes. Handle empty, partial, failed and cancelled explicitly. A recognition failure can retain an uncertain prefix or the last replacement caption for manual review only. Gaps and unresolved turns must stay visible. Invalidate the active ID before deletion, cancel dependent work and call `await session.cleanup(id)`. Do this on abandoned flows too. Native calls must cooperate with cancellation and release retained buffers on return. No audio or embeddings go to B.
+4. Gate notes on a usable complete revision. Handle empty, partial, failed and cancelled explicitly. Keep gaps, unresolved turns and private review evidence visible. No audio or embeddings go to B.
+
+### Event order, retry and deletion
+
+- Subscribe once before start. A thrown start has no terminal for that attempt. Correct readiness and retry with the same idle session and subscription, or discard both and create a fresh pair. A duplicate start leaves the first meeting active.
+- Accept zero or more replacement snapshots and progress events. A failed live job emits `liveRecognitionFailed` once per failure streak and refreshes elapsed time and mic level with the prior caption intact. Freeze at Stop. A lost input can initiate drain before a tap. Progress is optional. The first event may already be terminal.
+- Handle the sole terminal for the active ID immediately, even before Stop returns. The stream then ends. A new attempt after any terminal needs a new session, stages, stream, trace and ID.
+- Invalidate the active ID, cancel dependent work and await `session.cleanup(id)` before confirming deletion or disposal. Repeat calls join the same outstanding readers. Cancellation can close the stream after mic release while recognition is still returning. A decoder ignoring cancellation will delay cleanup. Native code must release audio before returning and leave no detached reader.
+
+### v1.2 review evidence
+
+Original revision remains 1. Older payloads decode with an empty reviewItems array. Anchored disputes flag wordReviewReasons on the affected turns. An omitted clause can leave a complete decode with speakerless TranscriptReviewItem entries, one per affected category. IDs are stable within the revision. Recheck ranges use capture milliseconds. Adjacent turns provide navigation only. Keep readings private, show them separately and withhold disputed facts pending review. Never add a draft reading to final words, ordinary notes or logs.
+
+Only surviving final words support a partial. Its nonempty gap list matches the payload, with unknown bounds when necessary. Lost input without usable words fails with capture evidence. A silent or punctuation-only success without speech evidence is empty. Speech in the preview with no usable final decode fails recognition, carrying an unknown-bounds gap and unconfirmedSpeech evidence. A recovered final prefix remains unclear. Failed labelling retains final words unresolved.
 
 ## 5. Build and qualify
 

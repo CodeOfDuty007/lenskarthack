@@ -10,6 +10,8 @@ let package = Package(
     products: [
         .executable(name: "meeting-score", targets: ["meeting-score"]),
         .library(name: "MeetingContract", targets: ["MeetingContract"]),
+        // Link only from test targets, never from the shipping app.
+        .library(name: "MeetingTestSupport", targets: ["MeetingTestSupport"]),
         .library(name: "MeetingSession", targets: ["MeetingSession"]),
         .library(name: "SpeechText", targets: ["SpeechText"]),
         .library(name: "SpeakerAttribution", targets: ["SpeakerAttribution"]),
@@ -26,7 +28,8 @@ let package = Package(
         .target(name: "SpeakerAttribution", dependencies: ["MeetingContract"]),
         .target(name: "SpeechPipeline", dependencies: ["MeetingContract", "MeetingSession",
                                                       "SpeechText", "SpeakerAttribution"]),
-        .target(name: "SpeechEnginesIOS", dependencies: ["MeetingContract", "SpeechPipeline"]),
+        .target(name: "SpeechEnginesIOS", dependencies: ["MeetingContract", "SpeechPipeline",
+                                                        "SpeechText", "SpeakerAttribution"]),
         .testTarget(name: "SpeechPipelineTests", dependencies: ["MeetingContract", "SpeechPipeline"]),
         .target(name: "MeetingTestSupport", dependencies: ["MeetingContract"],
                 path: "Tests/MeetingTestSupport"),

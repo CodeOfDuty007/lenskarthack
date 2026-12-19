@@ -46,7 +46,8 @@ public actor LocalSpeechSession: SpeechSession {
         windowSamples = windowMS * 16
         stepSamples = stepMS * 16
         nextStep = stepSamples
-        let processing = FinalPass(recognizer: final, diarizer: diarizer, transcript: transcript,
+        let processing = FinalPass(recognizer: final, diarizer: diarizer, captions: captions,
+                                   transcript: transcript,
                                    mode: mode, nowMS: clock, trace: trace)
         // Dynamic readiness is checked at start, before acquiring the microphone.
         engine = SessionEngine(readiness: .ready, nowMS: clock) { await processing.run($0) }
@@ -133,12 +134,16 @@ public actor LocalSpeechSession: SpeechSession {
     public func cleanup(_ meetingID: MeetingID) async {
         guard id == meetingID else { return }
         await cancel()
+        // A cancelled terminal may already be visible. Deletion waits for
+        // both audio readers, including decoders that ignore cancellation.
+        await engine.cleanup(meetingID)
+        await preview?.value
+        preview = nil
     }
 
     private func beginStop(_ meetingID: MeetingID) {
         guard drain == nil else { return }
         preview?.cancel()
-        preview = nil
         pending = false
         rolling = []
         drain = Task {
@@ -196,13 +201,18 @@ public actor LocalSpeechSession: SpeechSession {
             } else {
                 snapshot = nil
             }
-            await self?.previewFinished(snapshot, failed: tokens == nil, meetingID: meetingID)
+            await self?.previewFinished(snapshot, failed: tokens == nil, meetingID: meetingID,
+                                        elapsedMS: window.upperBound, micLevel: min(1, level))
         }
     }
 
-    private func previewFinished(_ snapshot: LiveSnapshot?, failed: Bool, meetingID: MeetingID) async {
+    private func previewFinished(_ snapshot: LiveSnapshot?, failed: Bool, meetingID: MeetingID,
+                                 elapsedMS: Int, micLevel: Double) async {
         guard drain == nil, !cancelled else { return }
-        if failed && !previewFailed { await engine.previewUnavailable(meetingID) }
+        if failed {
+            await engine.previewUnavailable(meetingID, sequence: sequence, elapsedMS: elapsedMS,
+                                            micLevel: micLevel, notify: !previewFailed)
+        }
         previewFailed = failed
         if let snapshot, snapshot.sequence == sequence { await engine.publish(snapshot) }
         preview = nil

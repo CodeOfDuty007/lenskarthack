@@ -12,12 +12,16 @@ private final class Clock: @unchecked Sendable {
 
 private actor Gate {
     let (entered, signal) = AsyncStream<Void>.makeStream()
+    private(set) var returned = false
+    private(set) var wasCancelled = false
     private var continuation: CheckedContinuation<Void, Never>?
     func wait() async {
         await withCheckedContinuation {
             continuation = $0
             signal.yield(())
         }
+        wasCancelled = Task.isCancelled
+        returned = true
     }
     func untilWaiting() async {
         var iterator = entered.makeAsyncIterator()
@@ -281,6 +285,11 @@ struct PipelineTests {
         var iterator = session.events.makeAsyncIterator()
         await fake.send(first)
         #expect(await iterator.next() == .progress(meetingID: start.meetingID, stage: "liveRecognitionFailed"))
+        guard case .snapshot(let mic) = await iterator.next() else { Issue.record("Missing meter"); return }
+        #expect(mic.sequence == 1 && mic.elapsedMS == 1)
+        await fake.send(.samples(startSample: 16, samples: frame))
+        guard case .snapshot(let next) = await iterator.next() else { Issue.record("Missing next meter"); return }
+        #expect(next.sequence == 2 && next.elapsedMS == 2)
         await session.requestStop()
         _ = await iterator.next()
         guard case .terminal(_, .complete(let t)) = await iterator.next() else {
@@ -302,7 +311,7 @@ struct PipelineTests {
     }
 
     @Test(arguments: [Fake.Fault.prefix, .asr])
-    fileprivate func recognitionFailureSalvagesPrefixOrUncertainSnapshot(_ fault: Fake.Fault) async throws {
+    fileprivate func recognitionFailureKeepsOnlyFinalPrefixAndReviewsSnapshot(_ fault: Fake.Fault) async throws {
         let fake = Fake(fault)
         let session = fake.session()
         try await session.start(request())
@@ -311,12 +320,23 @@ struct PipelineTests {
         _ = await iterator.next()
         await session.requestStop()
         _ = await iterator.next()
-        guard case .terminal(_, .partial(let t, let gaps)) = await iterator.next() else {
+        let terminal = await iterator.next()
+        if fault == .asr {
+            guard case .terminal(_, .failed(.recognitionFailed, let t?)) = terminal else {
+                Issue.record("Unconfirmed preview must not become final speech")
+                return
+            }
+            #expect(t.words.isEmpty && t.turns.isEmpty)
+            #expect(t.reviewItems.contains { $0.category == .unconfirmedSpeech && $0.draftReading == "draft" })
+            #expect(t.gaps == [Gap(reason: .recognitionFailed)])
+            return
+        }
+        guard case .terminal(_, .partial(let t, let gaps)) = terminal else {
             Issue.record("Missing recovery")
             return
         }
-        #expect(t.words.map(\.text) == [fault == .prefix ? "later" : "draft"])
-        #expect(t.turns.first?.wordReviewReasons == [.unclearWords])
+        #expect(t.words.map(\.text) == ["later"])
+        #expect(t.turns.first?.wordReviewReasons.contains(.unclearWords) == true)
         #expect(t.turns.first?.speakerID == nil)
         #expect(gaps == [Gap(reason: .recognitionFailed)])
     }
@@ -347,10 +367,11 @@ struct PipelineTests {
         try await session.start(start)
         await session.requestStop()
         await gate.untilWaiting()
-        await session.cleanup(start.meetingID)
-        await session.cleanup(start.meetingID)
+        let cleaning = Task { await session.cleanup(start.meetingID) }
         let output = await events(session)
         await gate.release()
+        await cleaning.value
+        await session.cleanup(start.meetingID)
         #expect(output == [.progress(meetingID: start.meetingID, stage: "finalising"),
                            .terminal(meetingID: start.meetingID, outcome: .cancelled)])
         #expect(await fake.stops == 1)
@@ -434,4 +455,59 @@ struct PipelineTests {
         #expect(await remote.readiness() == .unavailable(.invalidAsset(.liveRecognition)))
         #expect(remote.url(for: .liveRecognition) == nil)
     }
+}
+
+@Test("H2-C1-7", arguments: [true, false])
+func H2_C1_7_cleanupJoinsReaders(live: Bool) async throws {
+    let gate = Gate()
+    let fake = live ? Fake(live: gate) : Fake(final: gate, end: [first])
+    let session = fake.session()
+    let start = request()
+    try await session.start(start)
+    if live { await fake.send(first) } else { await session.requestStop() }
+    await gate.untilWaiting()
+    let delayedReturn = Task {
+        // The terminal closes the stream even while the decoder ignores cancellation.
+        let output = await events(session)
+        try await Task.sleep(for: .milliseconds(40))
+        await gate.release()
+        return output
+    }
+    await withTaskGroup(of: Void.self) { group in
+        for _ in 0..<2 {
+            group.addTask {
+                await session.cleanup(start.meetingID)
+                #expect(await gate.returned)
+            }
+        }
+    }
+    let output = try await delayedReturn.value
+    await session.cleanup(start.meetingID)
+    #expect(await gate.wasCancelled)
+    #expect(output.last == .terminal(meetingID: start.meetingID, outcome: .cancelled))
+    #expect(await fake.stops == 1)
+}
+
+@Test func H2_C1_7_cleanupAfterTerminalJoinsLiveReader() async throws {
+    let gate = Gate()
+    let fake = Fake(live: gate)
+    let session = fake.session()
+    let start = request()
+    try await session.start(start)
+    await fake.send(first)
+    await gate.untilWaiting()
+    await session.requestStop()
+    guard case .terminal(_, .complete) = await events(session).last else {
+        await gate.release()
+        Issue.record("Stop lost its terminal")
+        return
+    }
+    let release = Task {
+        try await Task.sleep(for: .milliseconds(40))
+        await gate.release()
+    }
+    await session.cleanup(start.meetingID)
+    #expect(await gate.returned)
+    #expect(await gate.wasCancelled)
+    try await release.value
 }

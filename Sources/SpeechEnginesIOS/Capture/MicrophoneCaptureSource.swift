@@ -10,6 +10,7 @@ public actor MicrophoneCaptureSource: AudioCaptureSource {
     private let session = AVAudioSession.sharedInstance()
     private let engine = AVAudioEngine()
     private enum Change: Sendable {
+        case configuration
         case interruption(began: Bool)
         case route(AVAudioSession.RouteChangeReason)
     }
@@ -78,12 +79,12 @@ public actor MicrophoneCaptureSource: AudioCaptureSource {
         guard format.sampleRate > 0, format.channelCount > 0 else {
             throw SpeechFailure.microphoneUnavailable
         }
-        if tap == nil {
-            tap = try ConvertingTap(format: format, output: continuation) { [weak self] in
-                Task { await self?.conversionFailed() }
-            }
+        // detach() flushed and sealed the old converter. A new route may
+        // have a different sample rate, layout or channel count.
+        let tap = try ConvertingTap(format: format, output: continuation) { [weak self] sender, changed in
+            Task { await self?.tapStopped(sender, formatChanged: changed) }
         }
-        guard let tap, tap.format.isEqual(format) else { throw SpeechFailure.captureFailed }
+        self.tap = tap
         tap.open(at: nextSample)
         input.installTap(onBus: 0, bufferSize: 1_024, format: format) { buffer, time in
             tap.submit(buffer, time: time)
@@ -103,6 +104,10 @@ public actor MicrophoneCaptureSource: AudioCaptureSource {
             }
         }
         let center = NotificationCenter.default
+        observers.append(center.addObserver(forName: .AVAudioEngineConfigurationChange,
+                                           object: engine, queue: nil) { _ in
+            sender.yield(.configuration)
+        })
         observers.append(center.addObserver(forName: AVAudioSession.interruptionNotification,
                                            object: session, queue: nil) { note in
             guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
@@ -119,6 +124,12 @@ public actor MicrophoneCaptureSource: AudioCaptureSource {
 
     private func handle(_ change: Change) {
         switch change {
+        case .configuration:
+            // Hardware format can change without a route notification.
+            // Ignore queued changes already handled by a successful restart.
+            guard output != nil, paused == nil, let tap,
+                  !engine.isRunning || !tap.format.isEqual(engine.inputNode.outputFormat(forBus: 0)) else { return }
+            switchInput()
         case .interruption(let began): interruption(began: began)
         case .route(let reason): routeChanged(reason)
         }
@@ -137,7 +148,12 @@ public actor MicrophoneCaptureSource: AudioCaptureSource {
         guard output != nil, paused == nil else { return }
         // Setting the category or preferred input can trigger our own notification.
         if (reason == .categoryChange || reason == .override),
-           session.currentRoute.inputs.first?.portType == .builtInMic, engine.isRunning { return }
+           session.currentRoute.inputs.first?.portType == .builtInMic, engine.isRunning,
+           tap?.format.isEqual(engine.inputNode.outputFormat(forBus: 0)) == true { return }
+        switchInput()
+    }
+
+    private func switchInput() {
         detach()
         paused = .inputLost
         restart()
@@ -160,9 +176,11 @@ public actor MicrophoneCaptureSource: AudioCaptureSource {
         }
     }
 
-    private func conversionFailed() {
-        guard output != nil else { return }
-        close() // detach reports the failed conversion, including failures during flush
+    private func tapStopped(_ sender: ConvertingTap, formatChanged: Bool) {
+        // An earlier route's worker may finish after its replacement went live.
+        guard output != nil, installed, tap === sender else { return }
+        if formatChanged { switchInput() }
+        else { close() }
     }
 
     private func detach() {
@@ -198,7 +216,7 @@ private final class ConvertingTap: @unchecked Sendable {
     private let converter: AVAudioConverter
     private let converted: AVAudioPCMBuffer
     private let output: AsyncStream<CaptureEvent>.Continuation
-    private let onFailure: @Sendable () -> Void
+    private let onStop: @Sendable (ConvertingTap, Bool) -> Void
     private let worker = DispatchQueue(label: "meeting.capture.convert")
     private let admission = NSLock()
     private var accepting = false
@@ -207,7 +225,7 @@ private final class ConvertingTap: @unchecked Sendable {
     private var failed = false
 
     init(format: AVAudioFormat, output: AsyncStream<CaptureEvent>.Continuation,
-         onFailure: @escaping @Sendable () -> Void) throws {
+         onStop: @escaping @Sendable (ConvertingTap, Bool) -> Void) throws {
         guard let mono = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000,
                                        channels: 1, interleaved: false),
               let converter = AVAudioConverter(from: format, to: mono),
@@ -218,7 +236,7 @@ private final class ConvertingTap: @unchecked Sendable {
         self.converter = converter
         self.converted = buffer
         self.output = output
-        self.onFailure = onFailure
+        self.onStop = onStop
     }
 
     func open(at start: Int) {
@@ -233,8 +251,13 @@ private final class ConvertingTap: @unchecked Sendable {
     func submit(_ source: AVAudioPCMBuffer, time: AVAudioTime) {
         admission.withLock {
             guard accepting, source.frameLength > 0 else { return }
-            guard source.format.isEqual(format),
-                  let copy = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: source.frameLength) else {
+            guard source.format.isEqual(format) else {
+                // A new-format buffer can arrive before the route notification.
+                accepting = false
+                onStop(self, true)
+                return
+            }
+            guard let copy = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: source.frameLength) else {
                 worker.async { self.fail() }
                 return
             }
@@ -304,7 +327,7 @@ private final class ConvertingTap: @unchecked Sendable {
         guard !failed else { return }
         failed = true
         output.yield(.gap(Gap(startMS: index / 16, reason: .inputLost)))
-        onFailure()
+        onStop(self, false)
     }
 }
 #endif

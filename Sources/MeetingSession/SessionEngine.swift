@@ -26,6 +26,7 @@ public actor SessionEngine: SpeechSession {
     }
 
     private var work: Task<Void, Never>?
+    private var cleanupID: MeetingID?
     private var request: SessionStart?
     private var origin = 0
     private var lastPreview: LiveSnapshot?
@@ -49,6 +50,7 @@ public actor SessionEngine: SpeechSession {
         guard state == .ready else { throw SpeechFailure.duplicateStart }
         if case .unavailable(let reason) = availability { throw reason }
         self.request = request
+        cleanupID = request.meetingID
         origin = nowMS()
         state = .recording
     }
@@ -78,9 +80,12 @@ public actor SessionEngine: SpeechSession {
         interruptions.append(gap)
     }
 
-    package func previewUnavailable(_ meetingID: MeetingID) {
+    package func previewUnavailable(_ meetingID: MeetingID, sequence: Int, elapsedMS: Int,
+                                    micLevel: Double, notify: Bool) {
         guard state == .recording, request?.meetingID == meetingID, stopMS == nil else { return }
-        output.yield(.progress(meetingID: meetingID, stage: "liveRecognitionFailed"))
+        if notify { output.yield(.progress(meetingID: meetingID, stage: "liveRecognitionFailed")) }
+        publish(LiveSnapshot(meetingID: meetingID, sequence: sequence, elapsedMS: elapsedMS, micLevel: micLevel,
+                             stableText: lastPreview?.stableText ?? "", draftText: lastPreview?.draftText ?? ""))
     }
 
     /// A missing resume callback leaves the end unknown, even after Stop.
@@ -130,15 +135,17 @@ public actor SessionEngine: SpeechSession {
         finish(.cancelled)
     }
 
-    public func cleanup(_ meetingID: MeetingID) {
-        guard request?.meetingID == meetingID else { return }
+    public func cleanup(_ meetingID: MeetingID) async {
+        guard cleanupID == meetingID else { return }
         cancel()
+        await work?.value
+        work = nil
     }
 
     private func finish(_ outcome: TerminalOutcome) {
         guard let request, state == .recording || state == .finalising else { return }
         state = .terminal
-        work = nil
+        // Keep the task handle until cleanup joins even a cancelled finalizer.
         finalizer = nil
         lastPreview = nil
         audio = AudioBufferLedger(sampleRate: audio.sampleRate)
@@ -194,16 +201,21 @@ public actor SessionEngine: SpeechSession {
         }
         for gap in source.gaps where !gaps.contains(gap) { gaps.append(gap) }
         if (source.status == .partial || requiresGap) && gaps.isEmpty {
-            // A partial without a gap has no evidence for its cause or interval.
-            return .failed(.recognitionFailed, partial: source)
+            // An incomplete decode with no finer location has unknown bounds.
+            gaps.append(Gap(reason: .recognitionFailed))
         }
-        let result = transcript(for: capture, source: source, gaps: gaps)
+        let valid = OriginalTranscript.validLinks(words: source.words, turns: source.turns,
+                                                  speakers: source.speakerIDs, items: source.reviewItems)
+        if !valid && !gaps.contains(where: { $0.reason == .attributionFailed }) {
+            gaps.append(Gap(reason: .attributionFailed))
+        }
+        let result = transcript(for: capture, source: source, gaps: gaps, recover: !valid)
         return self.outcome(for: result, failure: failure)
     }
 
     private func outcome(for result: OriginalTranscript, failure: SpeechFailure? = nil) -> TerminalOutcome {
         guard !result.gaps.isEmpty else { return .complete(result) }
-        if result.words.contains(where: { word in word.text.contains { !$0.isWhitespace } }) {
+        if !result.words.isEmpty {
             return .partial(result, gaps: result.gaps)
         }
         // Keep metadata on the failure when no speech survived.
@@ -216,10 +228,32 @@ public actor SessionEngine: SpeechSession {
     }
 
     private func transcript(for capture: CapturedAudio, source: OriginalTranscript? = nil,
-                            gaps: [Gap]) -> OriginalTranscript {
-        let words = source?.words ?? []
-        let turns = source?.turns ?? []
-        let empty = words.isEmpty && turns.isEmpty
+                            gaps: [Gap], recover: Bool = false) -> OriginalTranscript {
+        var words = source?.words ?? []
+        var turns = source?.turns ?? []
+        var items = source?.reviewItems ?? []
+        let empty = !words.contains { Word.hasSpeech($0.text) }
+        if recover {
+            // A foreign finalizer may have reused IDs. Never resolve a voice
+            // through an ambiguous link. Rebuild from the ordered source words.
+            let disputed = Set(turns.filter { $0.wordReviewReasons.contains(.draftFinalDisagreement) }
+                .flatMap(\.wordIDs))
+            turns = words.enumerated().map { index, word in
+                Turn(id: "t\(index)", startMS: word.startMS, endMS: word.endMS,
+                     wordIDs: ["w\(index)"], text: word.text, status: .unresolved,
+                     wordReviewReasons: disputed.contains(word.id) ? [.draftFinalDisagreement] : [])
+            }
+            words = words.enumerated().map { index, word in
+                Word(id: "w\(index)", text: word.text, startMS: word.startMS,
+                     endMS: word.endMS, timingQuality: word.timingQuality)
+            }
+        }
+        if recover || empty {
+            items = items.enumerated().map { index, item in
+                TranscriptReviewItem(id: recover ? "review-\(index)" : item.id, category: item.category,
+                    recheckWindow: item.recheckWindow, draftReading: item.draftReading, finalReading: item.finalReading)
+            }
+        }
         let status: TerminalStatus = gaps.isEmpty ? (empty ? .empty : .complete) : .partial
         var stages = [StageTiming(stage: "capture", startMS: 0, endMS: capture.stopMS ?? capture.drainedMS)]
         if let stop = capture.stopMS {
@@ -237,8 +271,9 @@ public actor SessionEngine: SpeechSession {
             stages.append(StageTiming(stage: "delivery", startMS: start, endMS: max(start, elapsedMS)))
         }
         return OriginalTranscript(meetingID: capture.request.meetingID, status: status,
-                                  durationMS: capture.durationMS, words: words, turns: turns,
-                                  speakerIDs: empty ? [] : source?.speakerIDs ?? [], gaps: gaps,
-                                  configurationID: capture.request.configurationID, stageTimings: stages)
+                                  durationMS: capture.durationMS, words: empty ? [] : words, turns: empty ? [] : turns,
+                                  speakerIDs: empty || recover ? [] : source?.speakerIDs ?? [], gaps: gaps,
+                                  configurationID: capture.request.configurationID, stageTimings: stages,
+                                  reviewItems: items)
     }
 }
