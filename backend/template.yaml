@@ -1,0 +1,221 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Per-user offline checklist mutation endpoint
+Resources:
+  Actions:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: meeting-actions
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: itemKey
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+        - AttributeName: itemKey
+          KeyType: RANGE
+  Pool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: true
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 12
+          RequireUppercase: true
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+  Client:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref Pool
+      GenerateSecret: false
+      PreventUserExistenceErrors: ENABLED
+      ExplicitAuthFlows:
+        - ALLOW_USER_PASSWORD_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+  WriterRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: WriteChecklist
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: dynamodb:PutItem
+                Resource: !GetAtt Actions.Arn
+  Writer:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt WriterRole.Arn
+      Timeout: 20
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref Actions
+          CLIENT_ID: !Ref Client
+          ISSUER: !Sub 'https://cognito-idp.${AWS::Region}.${AWS::URLSuffix}/${Pool}'
+      Code:
+        ZipFile: |
+          import base64
+          import json
+          import os
+          import boto3
+
+          db = boto3.client("dynamodb")
+
+          def reply(status, **values):
+              return {"statusCode": status, "headers": {"content-type": "application/json"},
+                      "body": json.dumps(values)}
+
+          def principal(event):
+              # API Gateway's JWT authorizer verifies signature, issuer, audience and expiry.
+              # Never take userId or claims from the body or decode an unverified header.
+              claims = event["requestContext"]["authorizer"]["jwt"]["claims"]
+              sub = claims["sub"]
+              if (claims.get("token_use") != "id" or claims.get("aud") != os.environ["CLIENT_ID"]
+                      or claims.get("iss") != os.environ["ISSUER"]
+                      or not isinstance(sub, str) or not sub.strip() or len(sub) > 128):
+                  raise ValueError()
+              return sub
+
+          def identifier(value):
+              if not isinstance(value, str) or not value.strip() or not value.isprintable():
+                  raise ValueError()
+              return value
+
+          def prepare(user, item):
+              common = {"operation", "meetingId", "itemId", "updatedAt"}
+              op = item["operation"]
+              if op not in ("delete", "upsert"):
+                  raise ValueError()
+              if set(item) != (common if op == "delete" else common | {"kind", "text", "done"}):
+                  raise ValueError()
+              meeting = identifier(item["meetingId"])
+              key = meeting + "#" + identifier(item["itemId"])
+              stamp = item["updatedAt"]
+              if ("#" in meeting or len(key.encode()) > 1024 or type(stamp) is not int
+                      or not -(2**63) <= stamp < 2**63):
+                  raise ValueError()
+              row = {"userId": {"S": user}, "itemKey": {"S": key},
+                     "updatedAt": {"N": str(stamp)}, "deleted": {"BOOL": op == "delete"}}
+              if op == "upsert":
+                  text = item["text"]
+                  if (not isinstance(text, str) or not text.strip() or len(text.encode()) > 8192
+                          or item["kind"] not in ("task", "decision", "open") or type(item["done"]) is not bool):
+                      raise ValueError()
+                  row.update(text={"S": text}, kind={"S": item["kind"]}, done={"BOOL": item["done"]})
+              return row
+
+          def write(row):
+              # One atomic comparison per item. Equal timestamps preserve the
+              # first write, except a tombstone wins a tie with a live value.
+              condition = "attribute_not_exists(#v) OR #v < :v"
+              names = {"#v": "updatedAt"}
+              values = {":v": row["updatedAt"]}
+              if row["deleted"]["BOOL"]:
+                  condition += " OR (#v = :v AND #d = :live)"
+                  names["#d"] = "deleted"
+                  values[":live"] = {"BOOL": False}
+              try:
+                  db.put_item(TableName=os.environ["TABLE_NAME"], Item=row,
+                              ConditionExpression=condition, ExpressionAttributeNames=names,
+                              ExpressionAttributeValues=values, ReturnValuesOnConditionCheckFailure="ALL_OLD")
+                  return row["updatedAt"]["N"]
+              except db.exceptions.ConditionalCheckFailedException as conflict:
+                  return conflict.response["Item"]["updatedAt"]["N"]
+
+          def handler(event, context):
+              try:
+                  user = principal(event)
+              except (KeyError, TypeError, ValueError, AttributeError):
+                  return reply(401, error="unauthorized")
+              try:
+                  raw = event["body"]
+                  if not isinstance(raw, str) or len(raw) > 512000:
+                      raise ValueError()
+                  if event.get("isBase64Encoded"):
+                      raw = base64.b64decode(raw, validate=True)
+                  data = json.loads(raw)
+                  if not isinstance(data, dict) or set(data) != {"items"}:
+                      raise ValueError()
+                  items = data["items"]
+                  if not isinstance(items, list) or not 1 <= len(items) <= 25:
+                      raise ValueError()
+                  rows = [prepare(user, item) for item in items]
+              except (ValueError, TypeError, KeyError, RecursionError):
+                  return reply(400, error="invalid_batch")
+              try:
+                  versions = [write(row) for row in rows]
+              except Exception:
+                  # Transient errors may occur after partial application. Safe
+                  # to retry the whole batch without exposing request data.
+                  return reply(503, error="write_unavailable")
+              return reply(200, versions=versions)
+  Api:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: meeting-actions
+      ProtocolType: HTTP
+  Auth:
+    Type: AWS::ApiGatewayV2::Authorizer
+    Properties:
+      ApiId: !Ref Api
+      Name: CognitoID
+      AuthorizerType: JWT
+      IdentitySource:
+        - '$request.header.Authorization'
+      JwtConfiguration:
+        Audience:
+          - !Ref Client
+        Issuer: !Sub 'https://cognito-idp.${AWS::Region}.${AWS::URLSuffix}/${Pool}'
+  Integration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref Api
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt Writer.Arn
+      PayloadFormatVersion: '2.0'
+  Route:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Api
+      RouteKey: 'POST /items/batch'
+      AuthorizationType: JWT
+      AuthorizerId: !Ref Auth
+      Target: !Sub 'integrations/${Integration}'
+  Invoke:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref Writer
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${Api}/*/POST/items/batch'
+  Stage:
+    Type: AWS::ApiGatewayV2::Stage
+    DependsOn: Route
+    Properties:
+      ApiId: !Ref Api
+      StageName: '$default'
+      AutoDeploy: true
+Outputs:
+  ApiBase:
+    Value: !GetAtt Api.ApiEndpoint
+  UserPoolId:
+    Value: !Ref Pool
+  ClientId:
+    Value: !Ref Client
+  Region:
+    Value: !Ref AWS::Region
