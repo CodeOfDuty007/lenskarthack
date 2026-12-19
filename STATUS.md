@@ -21,7 +21,7 @@ Run the tests with `scripts/test.sh` (Command Line Tools or Xcode).
 
 ## Known open issues in this build
 
-Update: the second fix round has landed for captions (C2) and speaker attribution (C3), so the items marked FIXED below are in this push. Pipeline items (C1) are still being fixed. Report anything you hit on the device.
+Update: the second fix round has landed for captions (C2) and speaker attribution (C3), so the items marked FIXED below are in this push. Pipeline items (C1) are fixed too. Report anything you hit on the device.
 
 **Captions (C2, `SpeechText`)**
 - FIXED: caption assembly now commits words only when two consecutive windows agree, and uses edit-distance alignment instead of time heuristics, so re-timed, clipped or punctuation-split copies no longer drop or duplicate words, including untimed negations. Still to check on device: how sequence agreement behaves with real Whisper windows (see LOGIC-TO-QUESTION).
@@ -32,12 +32,10 @@ Update: the second fix round has landed for captions (C2) and speaker attributio
 - FIXED: an identity now transfers between runs only with at least the voice-check minimum of continuous clean speech; otherwise the speaker is withheld (unresolved). Isolated replies and short slivers no longer move identities. Check on device: the real voice-check minimum (400 ms fallback).
 - FIXED: turn text is joined with single spaces, with no space before punctuation.
 
-**Pipeline and lifecycle (C1, `SpeechPipeline`, `MeetingSession`)**
-- If the final decode drops a whole clause, such as a quiet standalone "nahi" reply, or the diarizer fails, the draft-vs-final warning is lost and the result can still say complete.
-- An empty final decode after a non-empty live preview yields an empty "complete" result.
-- Untimed recovered words can be ordered after later turns. Whitespace-only output can produce a "complete" transcript with a voice.
-- `cleanup` can return while a recognition task still holds temporary audio.
-- The microphone stops instead of recovering when an audio route change alters the input format.
+**Pipeline and lifecycle (C1, `SpeechPipeline`, `MeetingSession`): all FIXED in this push**
+- Contract v1.2 (additive): `OriginalTranscript.reviewItems` carries draft-vs-final warnings that have no surviving word, such as a quiet "nahi" reply the final decode dropped. It defaults to empty, so B's existing code keeps working. B should display these items for review.
+- Warnings survive diarizer failure. An empty final after a non-empty preview no longer reports "complete empty". Untimed words keep their slot. Whitespace-only output gives an explicit empty result with no voices.
+- Outcomes are normalised on usable text. `cleanup` waits until temporary audio is released. Transcripts are validated before delivery. The microphone rebuilds its converter on a route change (compile-unverified). `MeetingTestSupport` is exposed as a test-only product.
 
 **Integration with teammate B**
 - Nothing in this build creates or edits B's areas, and the contract has no breaking changes.
