@@ -1,8 +1,9 @@
+import MeetingContract
 import Testing
 @testable import SpeechText
 
-private func tokens(_ sentence: String) -> [TimedToken] {
-    sentence.split(separator: " ").map { TimedToken(String($0)) }
+private func tokens(_ sentence: String) -> [RecognizedToken] {
+    sentence.split(separator: " ").map { untimed(String($0)) }
 }
 
 struct ReconciliationTests {
@@ -24,19 +25,18 @@ struct ReconciliationTests {
             var captions = CaptionAssembler()
             captions.accept(sequence: 1, window: 0..<800, tokens: draft)
             captions.stop()
-            let evidence = captions.reconcile(final: final)
-            let dispute = try #require(evidence?.first)
-            #expect(evidence?.count == 1)
+            let evidence = RecognitionReview.disputes(draft: captions.words, final: final)
+            let dispute = try #require(evidence.first)
+            #expect(evidence.count == 1)
             #expect(dispute.draftRange == 1..<2)
             #expect(dispute.finalRange == 1..<2)
             #expect(dispute.draft == [draft[1]])
             #expect(dispute.final == [final[1]])
             #expect(dispute.audioSpan == 500..<750)
             #expect(dispute.kinds == [.negation, .time])
-            #expect(captions.words == final)
-            let second = captions.reconcile(final: draft)
-            #expect(second == nil)
-            #expect(captions.words == final)
+            let result = FinalTextBuilder.build(final: final, drafts: captions.words, captureDurationMS: 800)
+            #expect(result.words.map(\.text) == final.map(\.text))
+            #expect(captions.words == draft)
             #expect(RecognitionReview.disputes(draft: final, final: final).isEmpty)
         }
     }
@@ -46,9 +46,9 @@ struct ReconciliationTests {
             let draft = tokens("review the \(a) sheet")
             let final = tokens("review the \(b) sheet")
             let issue = try #require(RecognitionReview.disputes(draft: draft, final: final).first)
-            #expect(issue.kinds == [.content])
-            #expect(issue.draft == [TimedToken(a)])
-            #expect(issue.final == [TimedToken(b)])
+            #expect(issue.kinds == [.objectWord])
+            #expect(issue.draft == [untimed(a)])
+            #expect(issue.final == [untimed(b)])
             #expect(issue.audioSpan == nil)
             #expect(RecognitionReview.disputes(draft: final, final: final).isEmpty)
         }
@@ -65,7 +65,7 @@ struct ReconciliationTests {
             let addition = try #require(RecognitionReview.disputes(draft: positive, final: negative).first)
             #expect(addition.kinds == [.negation])
             #expect(addition.draftRange == 1..<1)
-            #expect(addition.final == [TimedToken(term)])
+            #expect(addition.final == [untimed(term)])
         }
     }
 
