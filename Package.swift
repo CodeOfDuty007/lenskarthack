@@ -17,6 +17,8 @@ let package = Package(
         .library(name: "SpeakerAttribution", targets: ["SpeakerAttribution"]),
         .library(name: "SpeechPipeline", targets: ["SpeechPipeline"]),
         .library(name: "SpeechEnginesIOS", targets: ["SpeechEnginesIOS"]),
+        .library(name: "ActionSync", targets: ["ActionSync"]),
+        .library(name: "ActionSyncIOS", targets: ["ActionSyncIOS"]),
     ],
     targets: [
         .executableTarget(name: "meeting-score", dependencies: ["MeetingContract", "SpeechPipeline",
@@ -39,5 +41,9 @@ let package = Package(
         .testTarget(name: "SpeakerAttributionTests", dependencies: ["SpeakerAttribution", "MeetingContract"]),
         .testTarget(name: "HandoffTests", dependencies: ["MeetingContract", "MeetingSession",
                                                         "SpeechText", "SpeakerAttribution", "MeetingTestSupport"]),
+        // Offline action checklist + outbox (core is Foundation-only; iOS connectors guarded).
+        .target(name: "ActionSync"),
+        .target(name: "ActionSyncIOS", dependencies: ["ActionSync"]),
+        .testTarget(name: "ActionSyncTests", dependencies: ["ActionSync"]),
     ]
 )

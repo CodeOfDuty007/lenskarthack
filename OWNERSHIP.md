@@ -25,3 +25,12 @@ Teammate B's areas (MeetingUI, Notes, MeetingStore, ProductTests) are out of sco
 
 Run tests with `scripts/test.sh --disable-sandbox` (works with Command Line Tools or Xcode).
 Keep iOS engine adapters guarded by `#if os(iOS)`. See INTEGRATION.md for native dependencies and unverified steps.
+
+## ActionSync feature (offline checklist + sync)
+| Path | Sole writer | Purpose |
+|---|---|---|
+| Sources/ActionSync/Core.swift | orchestrator (contract) | Shared ActionItem, OutboxEntry, ActionDestination |
+| Sources/ActionSync/ChecklistImporter.swift, DuePolicy.swift, ChecklistStore.swift; Sources/ActionSyncIOS/ChecklistView.swift | C2 | Import B's saved summaries, due parsing, local item store, checklist UI |
+| Sources/ActionSync/Outbox.swift, OutboxWorker.swift; Sources/ActionSyncIOS/ConnectivityMonitor.swift, BackgroundFlush.swift, AWSDestination.swift; backend/ | C1 | Outbox, flush worker, connectivity, background, AWS connector and stack |
+| Sources/ActionSync/Payloads.swift; Sources/ActionSyncIOS/EventKitDestination.swift, NotionDestination.swift, KeychainStore.swift | C3 | Payload mappers (privacy), EventKit and Notion connectors, Keychain |
+| Tests/ActionSyncTests/ | each owner writes only files prefixed with their ID (C1*, C2*, C3*) | Tests |
