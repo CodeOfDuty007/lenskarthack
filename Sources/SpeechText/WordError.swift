@@ -32,9 +32,11 @@ func lexicalWords(_ text: String) -> [String] {
 /// explicitly on both sides. No negation, weekday or task-specific aliases.
 /// Freeze this version before viewing output. Never render these keys.
 public enum WordErrorScorer {
+    /// Frozen worksheet equivalence map identifier.
     public static let version = "D2-v1"
 
-    static let cardinals: [String: Int] = {
+    /// Roman and Devanagari Hindi forms keyed by lowercase spelling.
+    public static let cardinals: [String: Int] = {
         let rows = [
             "shunya,shoonya,शून्य ek,एक do,दो teen,तीन chaar,चार paanch,panch,पाँच,पांच chhe,chhah,छह,छः saat,सात aath,आठ nau,नौ",
             "das,दस gyaarah,gyarah,ग्यारह baarah,barah,बारह terah,तेरह chaudah,चौदह pandrah,पंद्रह,पन्द्रह solah,सोलह satrah,सत्रह atharah,अठारह unnees,unnis,उन्नीस",
@@ -58,17 +60,20 @@ public enum WordErrorScorer {
         return result
     }()
 
-    static let scales = [
+    /// Scale words used alone or after a cardinal from 1 through 99.
+    public static let scales = [
         "sau": 100, "सौ": 100, "hazaar": 1000, "hazar": 1000, "hajaar": 1000, "hajar": 1000,
         "हजार": 1000, "हज़ार": 1000, "lakh": 100_000, "laakh": 100_000, "लाख": 100_000,
         "crore": 10_000_000, "karod": 10_000_000, "करोड़": 10_000_000
     ]
 
-    private static let spellings = [
+    /// Additional spelling aliases for scoring only.
+    public static let spellings = [
         "han": "haan", "हाँ": "haan", "हां": "haan",
         "hun": "hoon", "हूँ": "hoon", "हूं": "hoon", "हैं": "hain"
     ]
 
+    /// Minimum word edits and the original reference denominator.
     public struct Score: Equatable, Sendable {
         public let referenceWords: Int
         public let substitutions: Int

@@ -1,15 +1,20 @@
+import MeetingContract
 import Testing
 @testable import SpeechText
 
-func word(_ text: String, _ start: Int, _ end: Int) -> TimedToken {
-    TimedToken(text, startMS: start, endMS: end, quality: .word)
+func word(_ text: String, _ start: Int, _ end: Int) -> RecognizedToken {
+    RecognizedToken(text: text, startMS: start, endMS: end, timing: .word)
+}
+
+func untimed(_ text: String) -> RecognizedToken {
+    RecognizedToken(text: text, timing: .unknown)
 }
 
 struct CaptionAssemblerTests {
     @Test func unknownFragmentsStayWithTheirSourceAnchors() {
         var captions = CaptionAssembler()
-        let prefix = [TimedToken("जी"), word("yes", 10, 30)]
-        let tail = [word("soon", 60, 90), TimedToken("please")]
+        let prefix = [untimed("जी"), word("yes", 10, 30)]
+        let tail = [word("soon", 60, 90), untimed("please")]
         captions.accept(sequence: 1, window: 0..<100, tokens: prefix + [word("go", 30, 60)] + tail)
         captions.accept(sequence: 2, window: 30..<60, tokens: [word("leave", 30, 60)])
         #expect(captions.stable == prefix)
@@ -35,7 +40,7 @@ struct CaptionAssemblerTests {
 
     @Test func seamAndSharedSegmentDoNotMultiplyWords() {
         var captions = CaptionAssembler()
-        let segment = ["अब", "चलो"].map { TimedToken($0, startMS: 200, endMS: 600, quality: .segment) }
+        let segment = ["अब", "चलो"].map { RecognizedToken(text: $0, startMS: 200, endMS: 600, timing: .segment) }
         captions.accept(sequence: 0, window: 0..<600, tokens: [word("हाँ", 0, 200)] + segment)
         captions.accept(sequence: 1, window: 300..<800, tokens: segment + [word("yes", 600, 800)])
         #expect(captions.stable == [word("हाँ", 0, 200)])
@@ -46,7 +51,7 @@ struct CaptionAssemblerTests {
 
     @Test func untimedOverlapAndDisjointRepetition() {
         var captions = CaptionAssembler()
-        let a = TimedToken("here"), b = TimedToken("now")
+        let a = untimed("here"), b = untimed("now")
         captions.accept(sequence: 1, window: 0..<500, tokens: [a, b])
         captions.accept(sequence: 2, window: 300..<800, tokens: [b, a])
         captions.accept(sequence: 3, window: 300..<800, tokens: [b, a])
@@ -68,23 +73,21 @@ struct CaptionAssemblerTests {
         captions.accept(sequence: 6, window: 0..<120, tokens: [])
         #expect(captions.words == [early])
         let final = [early, word("Monday", 80, 119)]
-        captions.finalize(final)
+        let result = FinalTextBuilder.build(final: final, drafts: captions.words, captureDurationMS: 120)
         captions.accept(sequence: 7, window: 0..<120, tokens: [early])
-        captions.finalize([])
-        #expect(captions.words == final)
-        #expect(captions.draft.isEmpty)
-        #expect(captions.isFinal)
+        #expect(captions.words == [early])
+        #expect(result.words.map(\.text) == final.map(\.text))
         #expect(CaptionAssembler().words.isEmpty)
     }
 
     @Test func emptyAndInvalidWindows() {
         var captions = CaptionAssembler()
-        captions.accept(sequence: 1, window: 0..<0, tokens: [TimedToken("noise")])
+        captions.accept(sequence: 1, window: 0..<0, tokens: [untimed("noise")])
         #expect(captions.sequence == nil)
         captions.accept(sequence: 1, window: 0..<10, tokens: [word("outside", 10, 20)])
         #expect(captions.words.isEmpty)
-        captions.accept(sequence: 2, window: 0..<100, tokens: [TimedToken("draft")])
-        captions.finalize([])
-        #expect(captions.words.isEmpty)
+        captions.accept(sequence: 2, window: 0..<100, tokens: [untimed("draft")])
+        let result = FinalTextBuilder.build(final: [], drafts: captions.words, captureDurationMS: 100)
+        #expect(result.words.isEmpty)
     }
 }

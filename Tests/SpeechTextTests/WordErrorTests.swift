@@ -1,5 +1,5 @@
 import Testing
-@testable import SpeechText
+import SpeechText
 
 struct WordErrorTests {
     @Test func protectedCanonicalKeysCannotBeReachedFromOtherAliases() {
@@ -21,6 +21,8 @@ struct WordErrorTests {
         #expect(WordErrorScorer.score(reference: "50000", hypothesis: "पचास हज़ार").edits == 0)
         #expect(WordErrorScorer.score(reference: "pachaas hazaar", hypothesis: "").deletions == 2)
         #expect(WordErrorScorer.score(reference: "teen lakh", hypothesis: "3,00,000").edits == 0)
+        #expect(WordErrorScorer.scales["लाख"] == 100_000)
+        #expect(WordErrorScorer.spellings["हूँ"] == "hoon")
         #expect(Set(WordErrorScorer.cardinals.values) == Set(0...99))
     }
 

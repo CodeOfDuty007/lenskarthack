@@ -1,20 +1,16 @@
 import Foundation
+import MeetingContract
 
 /// Review evidence contains speech. Keep it in the meeting, out of diagnostics.
 /// Empty ranges mark insertion/deletion points in the corresponding token array.
-struct RecognitionDispute: Equatable, Sendable {
-    enum Kind: Hashable, Sendable {
-        case negation, weekday, time, number
-        /// A possible task object, name or other changed content. No fixed
-        /// object vocabulary or inference about which reading is correct.
-        case content
-    }
+struct RecognitionChange: Equatable, Sendable {
+    typealias Kind = RecognitionDispute.Category
 
     let kinds: Set<Kind>
     let draftRange: Range<Int>
     let finalRange: Range<Int>
-    let draft: [TimedToken]
-    let final: [TimedToken]
+    let draft: [RecognizedToken]
+    let final: [RecognizedToken]
 
     /// Union of available source intervals. If neither reading has timing,
     /// only the token ranges are known.
@@ -27,7 +23,7 @@ struct RecognitionDispute: Equatable, Sendable {
 }
 
 enum RecognitionReview {
-    private typealias Kind = RecognitionDispute.Kind
+    private typealias Kind = RecognitionChange.Kind
     private static let negatives: Set<String> = [
         "na", "nahi", "nahin", "nhi", "मत", "न", "ना", "नहीं", "नही", "no", "not", "dont", "never",
         "cant", "wont", "isnt", "didnt", "wouldnt", "couldnt", "shouldnt", "doesnt", "wasnt", "arent"
@@ -79,7 +75,7 @@ enum RecognitionReview {
                         result.insert(.time)
                     }
                 } else if !isTime(key) && !["uh", "um", "umm", "erm"].contains(word) {
-                    result.insert(.content)
+                    result.insert(.objectWord)
                 }
             }
         }
@@ -88,8 +84,8 @@ enum RecognitionReview {
 
     /// Align comparison keys only. Group adjacent edits so a multi-token
     /// amount or a split word is reviewed with both complete readings.
-    static func disputes(draft: [TimedToken], final: [TimedToken]) -> [RecognitionDispute] {
-        func keys(_ tokens: [TimedToken]) -> [String] {
+    static func disputes(draft: [RecognizedToken], final: [RecognizedToken]) -> [RecognitionChange] {
+        func keys(_ tokens: [RecognizedToken]) -> [String] {
             tokens.map { token in
                 let key = lexicalWords(token.text).joined(separator: " ")
                 guard key.contains(where: \.isNumber) else { return key }
@@ -118,19 +114,8 @@ enum RecognitionReview {
         return groups.compactMap { edit in
             let kinds = classify(before, in: edit.source).union(classify(after, in: edit.target))
             guard !kinds.isEmpty else { return nil }
-            return RecognitionDispute(kinds: kinds, draftRange: edit.source, finalRange: edit.target,
+            return RecognitionChange(kinds: kinds, draftRange: edit.source, finalRange: edit.target,
                                       draft: Array(draft[edit.source]), final: Array(final[edit.target]))
         }
-    }
-}
-
-extension CaptionAssembler {
-    /// Review the last complete preview once, then publish the unmodified
-    /// final decode. Nil means the session already received its final result.
-    mutating func reconcile(final: [TimedToken]) -> [RecognitionDispute]? {
-        guard !isFinal else { return nil }
-        let evidence = RecognitionReview.disputes(draft: words, final: final)
-        finalize(final)
-        return evidence
     }
 }
