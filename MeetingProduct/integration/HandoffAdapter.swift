@@ -77,12 +77,17 @@ final class HandoffAdapter {
         for gap in reported where !gaps.contains(gap) { gaps.append(gap) }
         var messages = gaps.map(Self.describe)
         if let failure, !messages.contains(Self.problem(failure)) { messages.append(Self.problem(failure)) }
-        guard source.status != .empty, source.turns.contains(where: { turn in
-            turn.text.contains { !$0.isWhitespace }
-        }) else {
-            // The recognizer handles any recoverable draft. Never promote an old caption here.
-            product.fail(id, reason: messages.isEmpty ? "No clear speech was found. Move closer and try again."
-                         : messages.joined(separator: " ") + " No speech could be recovered.")
+        guard source.status != .empty, source.turns.contains(where: { Self.hasSpeech($0.text) }) else {
+            // A preview can survive as private review evidence without any usable
+            // final words. Never interpolate readings into an error or a note.
+            if source.reviewItems.contains(where: { $0.category == .unconfirmedSpeech }) {
+                product.fail(id, reason: "Speech was detected, but the final transcript couldn’t be confirmed. Please record again.")
+            } else if let failure {
+                product.fail(id, reason: Self.problem(failure))
+            } else {
+                product.fail(id, reason: messages.first.map { $0 + ". No speech could be recovered." }
+                             ?? "No clear speech was found. Move closer and try again.")
+            }
             return
         }
         // OriginalTranscript creates unresolved turns for any uncovered words.
@@ -113,15 +118,32 @@ final class HandoffAdapter {
                               uncertainWords: unclearWords, reviewReason: reasons.isEmpty ? nil : reasons.joined(separator: " · "),
                               wordIDs: turn.wordIDs)
         }
-        if !rows.contains(where: { !$0.voiceUnclear && $0.text.contains { !$0.isWhitespace } }) && messages.isEmpty {
+        if !rows.contains(where: { !$0.voiceUnclear && Self.hasSpeech($0.text) }) && messages.isEmpty {
             messages.append("No speakers could be confirmed. Check the transcript.")
+        }
+        // These readings are separate from both the ordered turns and their
+        // attribution. Nearby IDs are navigation hints, never speaker evidence.
+        let turnIDs = Set(rows.map(\.id))
+        let reviews = source.reviewItems.map { item -> SpeechReview in
+            var seen = Set<String>()
+            let nearby = item.nearestTurnIDs.filter { turnIDs.contains($0) && seen.insert($0).inserted }
+            let window = item.recheckWindow.flatMap { $0.lowerBound >= 0 && !$0.isEmpty ? $0 : nil }
+            return SpeechReview(id: item.id, category: item.category.rawValue,
+                                startMS: window?.lowerBound, endMS: window?.upperBound,
+                                draft: item.draftReading, final: item.finalReading, nearby: nearby)
         }
         var measurements = source.stageTimings.compactMap(Self.measurement)
         if previewInterrupted { measurements.append("Live captions were interrupted during recording.") }
         product.present(id, rows: rows, duration: Double(source.durationMS) / 1_000,
                         partial: partial || source.status != .complete || !messages.isEmpty, gaps: messages,
                         configuration: source.configurationID, inputRevision: String(source.revision),
-                        measurements: measurements, knownSpeakerIDs: source.speakerIDs.map(\.rawValue))
+                        measurements: measurements, knownSpeakerIDs: source.speakerIDs.map(\.rawValue),
+                        reviewItems: reviews)
+    }
+
+    private static func hasSpeech(_ text: String) -> Bool {
+        // Matches MeetingContract.Word.hasSpeech, which is package-internal.
+        text.contains { $0.isLetter || $0.isNumber }
     }
 
     private static func measurement(_ stage: StageTiming) -> String? {

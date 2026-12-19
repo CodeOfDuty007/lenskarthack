@@ -1,5 +1,53 @@
 import Foundation
 
+/// Private disagreement evidence only. A reading is never a transcript turn
+/// or a source of speaker identity. The app stores it in the protected record.
+struct SpeechReview: Identifiable, Codable, Sendable, Equatable {
+    let id: String
+    let category: String
+    let startMS: Int?
+    let endMS: Int?
+    let draft: String
+    let final: String
+    let nearby: [String]
+
+    /// Navigation is never attribution. Only the existence of a dispute,
+    /// stable references and a usable recheck window affect uncertainty.
+    /// Neither private reading is consumed by the notes engine or search.
+    static func flagged(_ rows: [ReviewLine], pending: [SpeechReview]) -> [ReviewLine] {
+        guard !pending.isEmpty else { return rows }
+        let ids = Set(rows.map(\.id))
+        var held = Set<String>()
+        for item in pending {
+            var affected = ids.intersection(item.nearby)
+            if affected.isEmpty, let start = item.startMS, let end = item.endMS,
+               start >= 0, end > start {
+                affected = Set(rows.compactMap { row in
+                    guard row.timingKnown, row.start < Double(end)/1000,
+                          row.end > Double(start)/1000 else { return nil }
+                    return row.id
+                })
+            }
+            // Without a reliable location there is no defensible choice of
+            // speaker or sentence. Preserve every word but withhold certainty.
+            if affected.isEmpty { held = ids; break }
+            held.formUnion(affected)
+        }
+        return rows.map { original in
+            guard held.contains(original.id) else { return original }
+            var row = original
+            row.uncertainWords = true
+            if row.reviewReason?.isEmpty != false { row.reviewReason = "Check disputed wording" }
+            return row
+        }
+    }
+
+    static func validIDs(_ items: [SpeechReview]) -> Bool {
+        Set(items.map(\.id)).count == items.count &&
+            items.allSatisfy { !$0.id.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty }
+    }
+}
+
 /// A display row scoped to a single meeting. Source identifiers come from the injected session.
 /// All edits are overlays. An unresolved speaker never becomes a person by proximity.
 struct ReviewLine: Codable, Sendable, Equatable, Identifiable {
@@ -61,8 +109,10 @@ struct ReviewLine: Codable, Sendable, Equatable, Identifiable {
 
     static func turns(_ rows: [ReviewLine]) -> [LocalBrief.Turn] {
         rows.enumerated().map { i, row in
-            LocalBrief.Turn(id:i+1, speaker:row.voiceUnclear ? nil : row.person, text:row.text,
-                            uncertainSpeaker:row.voiceUnclear, uncertainWords:row.uncertainWords)
+            // Wording disputes block first-person commitment attribution
+            // without changing the transcript's original voice assignment.
+            LocalBrief.Turn(id:i+1, speaker:(row.voiceUnclear || row.uncertainWords) ? nil : row.person,
+                            text:row.text, uncertainSpeaker:row.voiceUnclear, uncertainWords:row.uncertainWords)
         }
     }
 }
@@ -85,6 +135,7 @@ struct ReviewRecord: Codable, Sendable {
         case alias(String, String)
         case turnVoice(String, String)
         case turnText(String, String)
+        case confirmReview(String)
         // Older records used immutable row positions. Continue reading those overlays.
         case speaker(Int, String)
         case wording(Int, String)
@@ -124,6 +175,16 @@ struct ReviewRecord: Codable, Sendable {
     // The last file this controller actually read or wrote. Every write gets
     // a new token, even when only the notes or a measurement have changed.
     var storageVersion: UUID?
+    /// Optional for JSON written before v1.2. Preserve original readings for undo.
+    var reviewItems: [SpeechReview]?
+
+    var pendingReviews: [SpeechReview] {
+        let confirmed = Set(changes.compactMap { change -> String? in
+            if case .confirmReview(let id) = change { return id }
+            return nil
+        })
+        return (reviewItems ?? []).filter { !confirmed.contains($0.id) }
+    }
 
     var sourceRevision: SourceRevision {
         SourceRevision(meeting:id, input:inputRevision, revision:revision)
@@ -215,17 +276,18 @@ struct ReviewRecord: Codable, Sendable {
             case let .alias(id,value): names[id] = value
             case let .turnVoice(id,value): assign(locations[id],value)
             case let .turnText(id,text): wording(locations[id],text)
+            case .confirmReview: break
             case let .speaker(i,value): assign(i,value)
             case let .wording(i,text): wording(i,text)
             }
         }
         let edited = Set(rows.indices.filter { rows[$0] != original[$0] }.map { $0+1 })
-        return (rows,names,edited)
+        return (SpeechReview.flagged(rows,pending:pendingReviews),names,edited)
     }
 
     /// A displayed card resolves to this meeting, transcript version and exact
     /// stable turn IDs. A review index alone never proves a source's identity.
-    var validated: MeetingSummary? {
+    private var linkedSummary: MeetingSummary? {
         guard !isPartial, gaps.isEmpty, !original.isEmpty, let summary,
               notesSource == sourceRevision, summaryRevision == revision,
               summary.items.count == summarySources.count,
@@ -239,11 +301,30 @@ struct ReviewRecord: Codable, Sendable {
         return summary
     }
 
+    /// A commitment can also cite a disputed question or a correction.
+    /// Keep the verified reconciliation for local replay. On every outward
+    /// surface, withhold the attribution and date of the entire affected card.
+    var validated: MeetingSummary? {
+        guard var result = linkedSummary else { return nil }
+        let disputed = Set(view.lines.enumerated().compactMap { $0.element.uncertainWords ? $0.offset + 1 : nil })
+        guard !disputed.isEmpty else { return result }
+        for i in result.items.indices where !disputed.isDisjoint(with:result.items[i].evidence) {
+            result.items[i].review = true
+            result.items[i].owner = nil
+            result.items[i].namedOwner = nil
+            if result.items[i].due != nil { result.items[i].dateNeedsReview = true }
+            result.items[i].due = nil
+            if result.items[i].category == "decision" { result.items[i].category = "review" }
+        }
+        return result
+    }
+
     /// Fail closed on corrupted evidence but preserve the original transcript.
     /// The update path performs the same semantic validation before publishing.
     mutating func checkStoredNotes() {
         if let baseline = originalNotes {
-            originalNotes = LocalBrief.validated(baseline, against:ReviewLine.turns(original))
+            let initial = SpeechReview.flagged(original,pending:reviewItems ?? [])
+            originalNotes = LocalBrief.validated(baseline, against:ReviewLine.turns(initial))
             if originalNotes == nil {
                 originalStatus = nil
                 visibleElapsed = nil
@@ -252,8 +333,8 @@ struct ReviewRecord: Codable, Sendable {
         guard summary != nil else { return }
         // Most reopened meetings still hold their initial machine output.
         // Its semantic check above also covers the unchanged current text.
-        if changes.isEmpty, let originalNotes, validated == originalNotes { return }
-        guard let linked = validated,
+        if changes.isEmpty, let originalNotes, linkedSummary == originalNotes { return }
+        guard let linked = linkedSummary,
               let reviewed = LocalBrief.validated(linked, against:ReviewLine.turns(view.lines)) else {
             discardCurrentNotes()
             notesState = "Notes unavailable. Retry on this device."
@@ -264,8 +345,9 @@ struct ReviewRecord: Codable, Sendable {
 
 }
 
-/// Only the local review record is serializable. PCM, voice features and transient
-/// drafts have no field in it. Files are replaced atomically and named by UUID.
+/// Only the local review record is serializable. PCM, voice features and the
+/// rolling preview are excluded. Private dispute excerpts live in this same
+/// protected file and disappear on deletion. Each file is replaced atomically.
 struct MeetingHistory {
     enum Conflict: Error { case deleted, changed }
     // Compare and replace, and deletion, are one operation across all
@@ -323,6 +405,7 @@ struct MeetingHistory {
         // Old JSON has no token. Such files still count as previously saved.
         if record.storageVersion == nil { record.storageVersion = id }
         guard record.id == id, !record.original.isEmpty, record.duration.isFinite, record.duration >= 0,
+              SpeechReview.validIDs(record.reviewItems ?? []),
               record.revision >= record.changes.count, record.revision < Int.max,
               !record.original.contains(where:{ $0.id.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty }),
               Set(record.original.map(\.id)).count == record.original.count else {

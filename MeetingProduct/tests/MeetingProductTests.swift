@@ -163,6 +163,7 @@ import Combine
         try await validation(store, rows:rows)
         try await recovery(store, rows:rows)
         try await sharedHistory(store, rows:rows)
+        try await speechReview(store)
         dueOrdering()
         try calendarSearch(store)
         try await discovery(store)
@@ -478,6 +479,20 @@ private extension ProductTests {
         try await settle(model)
         precondition(model.lines[5].uncertainWords && quote()?.dateNeedsReview == true && quote()?.due == nil)
         model.delete(other)
+        let bridge = stopped(model)
+        let question = SpeechReview(id:"bridge",category:"weekday",startMS:nil,endMS:nil,
+                                    draft:"privateAlternative",final:"",nearby:[rows[4].id])
+        model.present(bridge,rows:rows,duration:36,configuration:"typed",inputRevision:"bridge",reviewItems:[question])
+        try await settle(model)
+        precondition(quote()?.review == true && quote()?.owner == nil && quote()?.due == nil)
+        precondition(model.homeActions.map(\.turnIDs) == [[rows[2].id,rows[6].id]])
+        model.ready()
+        model.open(bridge)
+        precondition(quote()?.review == true && quote()?.owner == nil && quote()?.due == nil)
+        model.resolveReview("bridge")
+        try await settle(model)
+        precondition(quote()?.owner == voice["B"] && quote()?.due == "Monday")
+        model.delete(bridge)
         print("PASS · typed worksheet D, changed deadline, uncertain voice and words, stable revised evidence after reopen")
     }
 }
@@ -801,5 +816,112 @@ private extension ProductTests {
         for id in [m,s,literal,boundary,today,later] { model.delete(id) }
         precondition(model.homeActions.isEmpty && model.search("Monday",referenceDate:reference).isEmpty)
         print("PASS · date-aware ranking and filters, literal mentions, linked tasks, prior weekday, ISO, year boundary, India and DST clocks")
+    }
+}
+
+private extension ProductTests {
+    @MainActor static func speechReview(_ storage: MeetingHistory) async throws {
+        let rows = [
+            ReviewLine(id:"promise",start:0,end:2,text:"I will collect the lens samples on Monday.",person:"voiceA"),
+            ReviewLine(id:"control",start:3,end:5,text:"I will file the shipment report on Tuesday.",person:"voiceB"),
+            ReviewLine(id:"decision",start:6,end:8,text:"The board approved the Jaipur pilot.",person:"voiceA"),
+            ReviewLine(id:"independent",start:9,end:10,text:"I will mark the parcel on Friday.",person:"voiceC",uncertainWords:true)
+        ]
+        let items = [
+            SpeechReview(id:"v1",category:"weekday",startMS:200,endMS:1100,draft:"privateFirstReading",final:"privateSecondReading",nearby:["promise"]),
+            SpeechReview(id:"v2",category:"objectWord",startMS:nil,endMS:nil,draft:"privateObjectReading",final:"",nearby:["promise"]),
+            SpeechReview(id:"v3",category:"negation",startMS:6300,endMS:6800,draft:"privateNegation",final:"",nearby:[])
+        ]
+        let run: MeetingProduct.Generator = { input in
+            precondition(!input.contains { $0.text.contains("private") })
+            let draft = LocalBrief.Draft(overview:"The team discussed the shipment report.",evidence:[2],
+                decisions:[],open:[],tasks:[],dropped:[])
+            return LocalBrief.assemble(LocalBrief.cleanTurns(input), draft,reason:"Typed test")
+        }
+        let model = product(storage,generator:run)
+        var marks = [String]()
+        model.onScreenUpdate = { _,stage in marks.append(stage) }
+        model.start()
+        let id = model.meetingID!
+        model.recordingBegan(id)
+        model.display(id,sequence:1,seconds:0.8,level:0.4,caption:"live caption")
+        model.viewUpdated("draft")
+        model.viewUpdated("draft")
+        model.stop()
+        model.present(id,rows:rows,duration:10,configuration:"typed",inputRevision:"raw",reviewItems:items)
+        model.viewUpdated("transcript")
+        try await settle(model)
+        model.viewUpdated("notes")
+        model.viewUpdated("notes")
+        precondition(marks == ["draft","transcript","notes"])
+        precondition(model.reviewItems == items && model.record?.original == rows && model.editedRows.isEmpty)
+        precondition(model.lines.map(\.text) == rows.map(\.text) && model.lines.map(\.person) == rows.map(\.person))
+        precondition(model.lines.map(\.uncertainWords) == [true,false,true,true])
+        precondition(model.homeActions.map(\.turnIDs) == [["control"]])
+        precondition(model.notesPanel?.items.contains { $0.evidence == [1] && $0.review && $0.owner == nil && $0.due == nil } == true)
+        precondition(model.notesPanel?.items.contains { $0.category == "decision" } == false)
+        precondition(model.search("private").isEmpty && !model.details.joined().contains("private"))
+        model.resolveReview("unknown")
+        model.resolveReview("v1")
+        model.resolveReview("v1")
+        precondition(model.record?.revision == 1 && model.reviewItems == Array(items.dropFirst()))
+        try await settle(model)
+        precondition(model.lines[0].uncertainWords)
+        model.ready()
+        precondition(model.reviewItems.isEmpty)
+        let reopened = product(storage,generator:run)
+        reopened.open(id)
+        precondition(reopened.record?.reviewItems == items && reopened.reviewItems.map(\.id) == ["v2","v3"])
+        precondition(reopened.notesPanel != nil && reopened.homeActions.map(\.turnIDs) == [["control"]])
+        reopened.resolveReview("v2")
+        reopened.resolveReview("v3")
+        try await settle(reopened)
+        precondition(reopened.reviewItems.isEmpty && reopened.lines == rows && reopened.record?.original == rows)
+        precondition(reopened.homeActions.contains { $0.turnIDs == ["promise"] })
+        precondition(reopened.notesPanel?.items.contains { $0.category == "decision" && $0.evidence == [3] } == true)
+        reopened.undo()
+        try await settle(reopened)
+        precondition(reopened.reviewItems.map(\.id) == ["v3"] && reopened.lines[2].uncertainWords)
+        precondition(reopened.notesPanel?.items.contains { $0.category == "decision" } == false)
+        model.open(id)
+        precondition(model.reviewItems.count == 1 && model.search("private").isEmpty)
+        let file = storage.directory.appendingPathComponent(id.uuidString+".json")
+        let blocked = AsyncStream<Void>.makeStream()
+        var drains = [UUID]()
+        reopened.beforeDelete = { requested in
+            drains.append(requested)
+            for await _ in blocked.stream { break }
+        }
+        reopened.delete(id)
+        reopened.delete(id)
+        reopened.ready()
+        reopened.resolveReview("v3")
+        reopened.regenerateNotes()
+        for _ in 0..<50 where drains.isEmpty { try await Task.sleep(for:.milliseconds(4)) }
+        precondition(drains == [id] && reopened.deletingID == id && !reopened.notesBusy)
+        precondition(FileManager.default.fileExists(atPath:file.path) && reopened.reviewItems.count == 1)
+        blocked.continuation.finish()
+        for _ in 0..<50 where reopened.deletingID != nil { try await Task.sleep(for:.milliseconds(4)) }
+        precondition(reopened.deletingID == nil && !FileManager.default.fileExists(atPath:file.path))
+        precondition(reopened.reviewItems.isEmpty && reopened.record == nil && model.record == nil && model.reviewItems.isEmpty)
+        let broad = stopped(model)
+        let unanchored = SpeechReview(id:"missing",category:"negation",startMS:nil,endMS:nil,draft:"privateMissing",final:"",nearby:[])
+        model.present(broad,rows:rows,duration:10,configuration:"typed",inputRevision:"b",reviewItems:[unanchored])
+        try await settle(model)
+        precondition(model.lines.allSatisfy(\.uncertainWords) && model.lines.map(\.text) == rows.map(\.text))
+        precondition(model.homeActions.isEmpty && model.search("private").isEmpty)
+        model.resolveReview("missing")
+        try await settle(model)
+        precondition(model.lines == rows && !model.homeActions.isEmpty)
+        model.delete(broad)
+        let duplicate = stopped(model)
+        model.present(duplicate,rows:rows,duration:10,configuration:"typed",inputRevision:"bad",reviewItems:[items[0],items[0]])
+        precondition(model.phase == .failed && model.history.isEmpty)
+        model.ready()
+        let noSpeech = stopped(model)
+        model.present(noSpeech,rows:[],duration:4,partial:true,configuration:"typed",inputRevision:"empty",reviewItems:[unanchored])
+        precondition(model.phase == .failed && model.reviewItems.isEmpty && !model.subtitle.contains("private"))
+        precondition(model.history.isEmpty)
+        print("PASS · private disputes, independent control, confirmation and undo, protected reopening, screen marks, awaited deletion")
     }
 }

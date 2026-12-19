@@ -1,14 +1,19 @@
 // Standalone Mac test only. Uses typed speech events and temporary history. Pass --model to run the local Apple model.
 import Foundation
 import MeetingContract
+import MeetingTestSupport
 
 @main enum AdapterTests {
     @MainActor static func main() async throws {
         let root = URL(fileURLWithPath: "adapter-test", isDirectory: true).appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let storage = MeetingHistory(directory: root)
+        let privateMarker = "private-review-only"
         let product = MeetingProduct(storage: storage, engine: "Test", availability: "Test", generator: { turns in
-            LocalBrief.assemble(LocalBrief.cleanTurns(turns), nil, reason: "Test excerpts")
+            precondition(!turns.contains { $0.text.contains(privateMarker) }, "Review readings reached the notes generator")
+            let draft = LocalBrief.Draft(overview: "The team discussed lens samples.", evidence: [1],
+                                         decisions: [], open: [], tasks: [], dropped: [])
+            return LocalBrief.assemble(LocalBrief.cleanTurns(turns), draft, reason: "Test excerpts")
         })
         let bridge = HandoffAdapter(product: product)
         let config = "fictional-test-2"
@@ -39,12 +44,14 @@ import MeetingContract
         let confirmed = Turn(id: "source-nine", startMS: 240, endMS: 1_590, wordIDs: [word.id],
                              text: text, speakerID: owner, status: .resolved)
         func record(_ id: UUID, status: TerminalStatus = .complete, revision: Int = 1, configuration: String? = nil,
-                    words: [Word]? = nil, rows: [Turn]? = nil, gaps: [Gap] = []) -> OriginalTranscript {
+                    words: [Word]? = nil, rows: [Turn]? = nil, gaps: [Gap] = [],
+                    reviews: [TranscriptReviewItem] = []) -> OriginalTranscript {
             OriginalTranscript(meetingID: key(id), revision: revision, status: status, durationMS: 4_350,
                                words: words ?? [word], turns: rows ?? [confirmed], speakerIDs: [owner, other],
                                gaps: gaps, configurationID: configuration ?? config,
                                stageTimings: [.init(stage: "captureEnd", startMS: 4_300, endMS: 4_350),
-                                              .init(stage: "finalASR", startMS: 4_350, endMS: 4_470)])
+                                              .init(stage: "finalASR", startMS: 4_350, endMS: 4_470)],
+                               reviewItems: reviews)
         }
 
         let one = start()
@@ -79,6 +86,7 @@ import MeetingContract
         precondition(product.details.contains { $0.contains("4300–4350") } && product.details.contains { $0.contains("interrupted") })
         for _ in 0..<100 where product.notesBusy { try await Task.sleep(for: .milliseconds(15)) }
         precondition(!product.notesBusy && product.record?.summarySources.contains(["source-nine"]) == true)
+        precondition(product.notesPanel?.items.contains { $0.category == "task" && !$0.review && $0.owner == owner.rawValue } == true)
         let saved = try storage.load(one)
         precondition(saved.original == product.lines && saved.inputRevision == "1" && saved.summarySources.contains(["source-nine"]))
         print("PASS 1. Caption replacement, Stop, stale IDs, timing, immutable revision, speaker vs word uncertainty and saved citations")
@@ -135,6 +143,132 @@ import MeetingContract
         precondition(product.history.count == 4)
         print("PASS 3. Failure, empty, cancelled, foreign source, wrong revision or configuration and duplicate evidence IDs")
 
+        // Subscribe before acknowledging capture, as in the app. Each take gets
+        // a fresh provider, a fresh meeting ID and exactly one terminal event.
+        @discardableResult func scripted(_ outcome: (UUID) -> TerminalOutcome) async throws -> UUID {
+            if product.phase != .idle { product.ready() }
+            product.start()
+            let id = product.meetingID!
+            let request = SessionStart(meetingID: key(id), localStart: Date(), timeZoneID: "Asia/Kolkata",
+                                       configurationID: config)
+            let session: any SpeechSession = ScriptedSpeechSession(snapshots: [
+                .init(meetingID: key(id), sequence: 1, elapsedMS: 300, micLevel: 0.2, stableText: "", draftText: "First"),
+                .init(meetingID: key(id), sequence: 3, elapsedMS: 900, micLevel: 0.3, stableText: "New ", draftText: privateMarker),
+                .init(meetingID: key(id), sequence: 2, elapsedMS: 700, micLevel: 0.0, stableText: "", draftText: "Stale")
+            ], afterStop: [
+                .terminal(meetingID: key(one), outcome: .cancelled),
+                .progress(meetingID: key(id), stage: "finalising"),
+                .terminal(meetingID: key(id), outcome: outcome(id)),
+                .terminal(meetingID: key(id), outcome: .cancelled)
+            ])
+            let readiness = await session.readiness()
+            precondition(readiness == .ready)
+            var iterator = session.events.makeAsyncIterator()
+            try await session.start(request)
+            product.recordingBegan(id)
+            for expected in ["First", "New " + privateMarker] {
+                guard let event = await iterator.next() else { throw CheckFailure.unexpectedEvidence }
+                bridge.receive(event, id: id)
+                precondition(product.draft == expected)
+            }
+            product.stop()
+            await session.requestStop()
+            var terminals = 0
+            while let event = await iterator.next() {
+                if case .terminal = event { terminals += 1 }
+                bridge.receive(event, id: id)
+            }
+            await session.cleanup(key(id))
+            precondition(terminals == 1 && product.draft.isEmpty)
+            return id
+        }
+
+        let categories: [TranscriptReviewItem.Category] = [.negation, .weekday, .time, .number, .objectWord]
+        let privateDraft = "  \(privateMarker) शुक्रवार नहीं\n"
+        let privateFinal = "\t\(privateMarker) ७:३० "
+        let reviews = categories.enumerated().map { index, category in
+            TranscriptReviewItem(id: "issue-\(index)", category: category,
+                recheckWindow: index == 0 ? 97..<1_073 : nil, draftReading: privateDraft,
+                finalReading: index == 0 ? privateFinal : "",
+                nearestTurnIDs: index == 0 ? [confirmed.id, "foreign-id", confirmed.id, uncertain.id] : ["unknown-id"])
+        }
+        let reviewed = try await scripted { id in
+            .complete(record(id, rows: [confirmed, uncertain], reviews: reviews))
+        }
+        for _ in 0..<100 where product.notesBusy { try await Task.sleep(for: .milliseconds(15)) }
+        precondition(product.phase == .done && !product.isPartial && product.gaps.isEmpty && !product.notesBusy)
+        let evidence = try storage.load(reviewed)
+        guard let preserved = evidence.reviewItems, preserved.count == reviews.count else { throw CheckFailure.unexpectedEvidence }
+        precondition(preserved.map(\.id) == reviews.map(\.id) && preserved.map(\.category) == categories.map(\.rawValue))
+        precondition(preserved[0].startMS == 97 && preserved[0].endMS == 1_073)
+        precondition(preserved[0].nearby == [confirmed.id, uncertain.id])
+        precondition(preserved.dropFirst().allSatisfy { $0.nearby.isEmpty && $0.startMS == nil && $0.endMS == nil })
+        precondition(preserved.map(\.draft) == reviews.map(\.draftReading) && preserved.map(\.final) == reviews.map(\.finalReading))
+        precondition(evidence.original.map(\.text) == [confirmed.text, uncertain.text])
+        precondition(evidence.original.map(\.person) == [owner.rawValue, other.rawValue])
+        precondition(!evidence.original[0].uncertainWords && evidence.original[1].uncertainWords)
+        precondition(product.lines.map(\.text) == evidence.original.map(\.text))
+        precondition(product.lines.map(\.person) == evidence.original.map(\.person))
+        precondition(!product.details.contains { $0.contains(privateMarker) })
+        precondition(!product.subtitle.contains(privateMarker) && product.search(privateMarker).isEmpty)
+        precondition(product.notesPanel?.items.contains(where: { !$0.review && $0.category == "task" }) != true)
+        product.ready()
+        product.open(reviewed)
+        precondition(product.reviewItems.map(\.id) == reviews.map(\.id) && !product.isPartial)
+        precondition(!product.homeActions.contains { $0.meeting.id == reviewed })
+        product.resolveReview(reviews[0].id)
+        precondition(product.reviewItems.count == reviews.count - 1 && product.record?.reviewItems == preserved)
+        product.undo()
+        precondition(product.reviewItems == preserved && product.record?.original == evidence.original)
+
+        // A localized omission should spare an unrelated promise in the same
+        // complete recording. The nearby speaker remains a display label only.
+        let packing = Turn(id: "packing", startMS: 2_100, endMS: 3_300, text: "I will check the packing slips Friday.",
+                           speakerID: other, status: .resolved)
+        let localized = TranscriptReviewItem(id: "localized", category: .negation, recheckWindow: 2_000..<3_400,
+                                           draftReading: privateDraft, finalReading: "", nearestTurnIDs: [packing.id])
+        let isolated = try await scripted { id in
+            .complete(record(id, rows: [confirmed, packing], reviews: [localized]))
+        }
+        for _ in 0..<100 where product.notesBusy { try await Task.sleep(for: .milliseconds(15)) }
+        precondition(!product.isPartial && !product.lines[0].uncertainWords && product.lines[1].uncertainWords)
+        precondition(product.lines[1].person == other.rawValue && product.lines[1].text == packing.text)
+        let active = product.homeActions.filter { $0.meeting.id == isolated }
+        precondition(active.count == 1 && active[0].turnIDs == [confirmed.id])
+        print("PASS 4. Scripted complete session, separate readings, stable navigation, unchanged turns, hidden draft and reopen")
+
+        try await scripted { id in
+            .partial(record(id, status: .partial, gaps: [lost], reviews: [reviews[0]]), gaps: [lost])
+        }
+        precondition(product.isPartial && product.gaps.count == 1 && product.reviewItems.count == 1)
+        precondition(product.reviewItems.first?.nearby == [confirmed.id] && product.notesPanel == nil && !product.notesBusy)
+        let historyCount = product.history.count
+        let unconfirmed = TranscriptReviewItem(id: "preview", category: .unconfirmedSpeech,
+                                               draftReading: privateDraft, finalReading: "")
+        try await scripted { id in
+            .failed(.recognitionFailed, partial: record(id, status: .partial, words: [], rows: [],
+                                                        gaps: [recognition], reviews: [unconfirmed]))
+        }
+        precondition(product.phase == .failed && !product.subtitle.isEmpty && !product.subtitle.contains(privateMarker))
+        precondition(product.reviewItems.isEmpty && product.lines.isEmpty && product.record == nil && product.notesPanel == nil)
+        try await scripted { id in .complete(record(id, status: .empty, words: [], rows: [])) }
+        precondition(product.phase == .failed && product.record == nil && !product.subtitle.contains(privateMarker))
+        try await scripted { id in
+            .complete(record(id, words: [], rows: [.init(id: "punctuation", text: "…!", speakerID: owner, status: .resolved)]))
+        }
+        precondition(product.phase == .failed && product.record == nil)
+        try await scripted { id in .complete(record(id, reviews: [reviews[0], reviews[0]])) }
+        precondition(product.phase == .failed && product.record == nil && !product.subtitle.contains(privateMarker))
+        try await scripted { _ in .cancelled }
+        precondition(product.phase == .idle && product.history.count == historyCount)
+        // Revision 1 JSON written before v1.2 has no reviewItems key.
+        let encoded = try JSONEncoder().encode(record(one))
+        var old = try JSONSerialization.jsonObject(with: encoded) as! [String: Any]
+        old.removeValue(forKey: "reviewItems")
+        let legacy = try JSONDecoder().decode(OriginalTranscript.self, from: JSONSerialization.data(withJSONObject: old))
+        precondition(legacy.reviewItems.isEmpty && legacy.revision == 1)
+        print("PASS 5. Scripted partial, failed without final words, empty, punctuation, cancellation, and v1.1 decoding")
+
         if CommandLine.arguments.contains("--model") {
             let model = MeetingProduct(storage: storage)
             let adapter = HandoffAdapter(product: model)
@@ -177,7 +311,7 @@ import MeetingContract
             guard model.aliases["v.31"] == nil else { throw CheckFailure.undo }
             model.delete(id)
             guard !model.history.contains(where:{ $0.id == id }) else { throw CheckFailure.delete }
-            print("PASS 4. Typed events through local Apple notes, opaque speaker IDs, source links, rename, reopen, undo and deletion")
+            print("PASS 6. Typed events through local Apple notes, opaque speaker IDs, source links, rename, reopen, undo and deletion")
             print("Typed handoff to validated notes in seconds on Mac",delta)
         }
     }

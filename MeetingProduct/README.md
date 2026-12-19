@@ -44,6 +44,16 @@ Run these checks from this directory in the merged checkout. The second command 
 
 The app needs an iPhone target and both native recognition and speaker libraries. Verify that the guarded Whisper and Sherpa implementations are present. The app must bundle all four local speech models including the segmentation model. A build and typed tests do not measure microphone quality.
 
+## Missing words and review
+
+With version 1.2 of the speech contract, a live caption can contain a word missing from the final pass. The product keeps those private readings separately. Open **Check wording** to compare them and navigate to the relevant turns. Edit the current words if needed. Confirm only the wording you checked. Undo restores the warning. A draft is never inserted as a final turn or attributed to a nearby speaker. Affected claims stay under review. If there is no reliable location, all claims stay under review.
+
+Use a single consumer. If the app already owns the stream via a different bridge, integrate the adapter at that consumer or retain the existing path. Do not feed the same events through both. The structured comparison view requires the adapter or equivalent `SpeechReview` values in `present`. Pass actual interruptions as gaps. Converting a wording dispute into a recording gap would suppress otherwise supported notes.
+
+Set `product.beforeDelete` to await the active speech cleanup task for the given UUID before deleting its history. In a measurement build, `onScreenUpdate` receives application stages. The summary and actions events require that the relevant original rows have each become at least half visible in the scroll area. Scroll through all results and verify them independently. Missing measurements stay unverified. No private text goes into these callbacks.
+
+The handoff check now links the real `MeetingTestSupport` fixture in a temporary Mac executable. Keep this product, all fixture files and the Mac scorer out of the phone target.
+
 ## Product API for a different host
 
 Keep a single long-lived `@StateObject` instance of `MeetingProduct` and display `MeetingScreen(model: product)`. Call the following on the main actor. These are presentation methods. Keep the app’s own event and speech types.

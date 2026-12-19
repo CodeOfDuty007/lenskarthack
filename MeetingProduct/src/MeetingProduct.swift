@@ -17,6 +17,10 @@ final class MeetingProduct: ObservableObject {
     @Published private(set) var subtitle = ""
     @Published private(set) var draft = ""
     @Published private(set) var lines: [ReviewLine] = []
+    @Published private(set) var reviewItems: [SpeechReview] = []
+    @Published private(set) var deletingID: UUID?
+    var beforeDelete: ((UUID) async -> Void)?
+    var onScreenUpdate: ((UUID,String) -> Void)?
     /// Only the original diagnostic reader accepts a fixed count.
     @Published var count = 2
     @Published private(set) var usesLegacyCount = false
@@ -105,6 +109,14 @@ final class MeetingProduct: ObservableObject {
                   change.directory == self.storage.directory.standardizedFileURL else { return }
             self.catalog[change.id] = change.index
             self.rebuildLists()
+            // A second scene can delete a meeting while its private readings
+            // are still visible here. Invalidate the local state immediately.
+            if change.index == nil, self.meetingID == change.id, self.deletingID == nil {
+                self.deleted.insert(change.id)
+                self.clearDisplay()
+                self.phase = .idle
+                self.releaseCapture?(change.id)
+            }
         }
     }
 
@@ -196,7 +208,7 @@ final class MeetingProduct: ObservableObject {
     }
 
     func start() {
-        guard phase == .idle, canRecord, let startCapture else { return }
+        guard deletingID == nil, phase == .idle, canRecord, let startCapture else { return }
         clearDisplay()
         let id = UUID()
         meetingID = id
@@ -228,10 +240,11 @@ final class MeetingProduct: ObservableObject {
     /// SwiftUI delivery is an observable upper boundary on model computation.
     /// It cannot certify when pixels were drawn or individual phrases were spoken.
     func viewUpdated(_ stage: String) {
-        guard !reviewing, let id = meetingID, !observedStages.contains(stage) else { return }
+        guard deletingID == nil, !reviewing, let id = meetingID, !observedStages.contains(stage) else { return }
         if stage == "draft", let began, phase == .recording, !draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty {
             firstUIUpdate = max(0, Self.clock-began)
             observedStages.insert(stage)
+            onScreenUpdate?(id,stage)
             return
         }
         guard phase == .done, let stopped, id == record?.id, record?.revision == 0,
@@ -249,6 +262,7 @@ final class MeetingProduct: ObservableObject {
         guard persistChanges() else { return }
         visibleElapsed = record?.visibleElapsed
         details.append(item)
+        onScreenUpdate?(id,stage)
     }
     func stop() {
         guard phase == .recording, let id = meetingID else { return }
@@ -292,7 +306,7 @@ final class MeetingProduct: ObservableObject {
     func present(_ id: UUID, rows: [ReviewLine], duration: Double, partial: Bool = false,
                  gaps: [String] = [], configuration: String, inputRevision: String,
                  measurements: [String] = [], firstDraft: Double? = nil, hostGenerating: Bool = false,
-                 knownSpeakerIDs: [String] = []) {
+                 knownSpeakerIDs: [String] = [], reviewItems: [SpeechReview] = []) {
         guard id == meetingID, !deleted.contains(id), [.processing,.recording].contains(phase) else { return }
         let time = Self.clock
         guard duration.isFinite, duration >= 0, !rows.isEmpty,
@@ -301,6 +315,7 @@ final class MeetingProduct: ObservableObject {
             return
         }
         guard !inputRevision.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
+              SpeechReview.validIDs(reviewItems),
               Set(rows.map(\.id)).count == rows.count,
               !rows.contains(where: { $0.id.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty }) else {
             fail(id,reason:"Transcript references were incomplete. Retry the recording.")
@@ -322,7 +337,8 @@ final class MeetingProduct: ObservableObject {
             expected:usesLegacyCount ? count : 0, original:ordered, isPartial:isPartial, gaps:visibleGaps,
             configuration:configuration, inputRevision:inputRevision, measurements:measurements,
             firstDraft:realTime, labelled:elapsed,
-            knownSpeakerIDs:knownSpeakerIDs.compactMap(ReviewLine.identity) + legacyIDs)
+            knownSpeakerIDs:knownSpeakerIDs.compactMap(ReviewLine.identity) + legacyIDs,
+            reviewItems:reviewItems.isEmpty ? nil : reviewItems)
         if let firstUIUpdate {
             record?.measurements.append(String(format:"First draft UI update · %.2f s",firstUIUpdate))
         }
@@ -356,6 +372,7 @@ final class MeetingProduct: ObservableObject {
         guard let record else { return }
         let view = record.view
         lines = view.lines
+        reviewItems = record.pendingReviews
         aliases = view.names
         editedRows = view.edited
         canUndo = !record.changes.isEmpty
@@ -372,7 +389,7 @@ final class MeetingProduct: ObservableObject {
     /// Publish only if this controller still owns the current snapshot.
     /// Ordinary write failures preserve the unsaved transcript for retry.
     private func persistChanges() -> Bool {
-        guard var snapshot = record, !deleted.contains(snapshot.id), snapshot.id == meetingID else { return false }
+        guard deletingID == nil, var snapshot = record, !deleted.contains(snapshot.id), snapshot.id == meetingID else { return false }
         do {
             try storage.save(&snapshot)
             record = snapshot
@@ -458,11 +475,16 @@ final class MeetingProduct: ObservableObject {
         guard !same || row.uncertainWords else { return }
         change(.turnText(row.id,same ? row.text : text))
     }
+    func resolveReview(_ id: String) {
+        guard phase == .done, reviewItems.contains(where: { $0.id == id }) else { return }
+        change(.confirmReview(id))
+    }
     func undo() {
-        guard phase == .done, let change = record?.changes.popLast() else { return }
+        guard deletingID == nil, phase == .done, let change = record?.changes.popLast() else { return }
         apply(change)
     }
     private func change(_ change: ReviewRecord.Change) {
+        guard deletingID == nil else { return }
         record?.changes.append(change)
         apply(change)
     }
@@ -515,7 +537,7 @@ final class MeetingProduct: ObservableObject {
     }
 
     private func writeNotes(initial: Bool, debounce: Bool = false) {
-        guard phase == .done, !isPartial, let id = meetingID, let revision = record?.revision, !lines.isEmpty else { return }
+        guard deletingID == nil, phase == .done, !isPartial, let id = meetingID, let revision = record?.revision, !lines.isEmpty else { return }
         cancelNotes()
         let token = generationID
         let input = ReviewLine.turns(lines)
@@ -537,7 +559,7 @@ final class MeetingProduct: ObservableObject {
         }
     }
     private func finishNotes(_ summary: MeetingSummary?, initial: Bool, started: Double?) {
-        guard phase == .done, let id = meetingID, id == record?.id, !deleted.contains(id),
+        guard deletingID == nil, phase == .done, let id = meetingID, id == record?.id, !deleted.contains(id),
               !isPartial, let source = record?.sourceRevision else { return }
         watchdog?.cancel()
         watchdog = nil
@@ -599,7 +621,7 @@ final class MeetingProduct: ObservableObject {
     func open(_ id: UUID, turnIDs: [String]) { open(id,turnIDs:turnIDs,result:nil) }
 
     private func open(_ id: UUID, turnIDs: [String], result: MeetingSearchHit?) {
-        guard phase == .idle, !deleted.contains(id) else { return }
+        guard deletingID == nil, phase == .idle, !deleted.contains(id) else { return }
         do {
             let stored = try storage.load(id)
             let wanted = Set(turnIDs)
@@ -636,9 +658,23 @@ final class MeetingProduct: ObservableObject {
     }
     /// Called only after the UI's destructive confirmation.
     func delete(_ id: UUID) {
-        guard !deleted.contains(id), (phase == .idle && history.contains(where: { $0.id == id })) ||
+        guard deletingID == nil, !deleted.contains(id), (phase == .idle && history.contains(where: { $0.id == id })) ||
                 (phase == .done && meetingID == id && record?.id == id) else { return }
+        deletingID = id
         if meetingID == id { cancelNotes() }
+        if let beforeDelete {
+            Task { [self] in
+                await beforeDelete(id)
+                completeDeletion(id)
+            }
+        } else {
+            completeDeletion(id)
+        }
+    }
+
+    private func completeDeletion(_ id: UUID) {
+        guard deletingID == id else { return }
+        defer { deletingID = nil }
         do {
             try storage.remove(id)
             deleted.insert(id)
@@ -648,7 +684,7 @@ final class MeetingProduct: ObservableObject {
         } catch { alertText = "This meeting couldn’t be removed. Please try again." }
     }
     func ready() {
-        guard phase == .done || phase == .failed else { return }
+        guard deletingID == nil, phase == .done || phase == .failed else { return }
         if unsaved { guard persistChanges(), !unsaved else { return } }
         let id = meetingID
         clearDisplay()
@@ -668,6 +704,7 @@ final class MeetingProduct: ObservableObject {
         meter = 0
         draft = ""
         lines = []
+        reviewItems = []
         focusedRows = []
         voices = 0
         realTime = nil
