@@ -95,7 +95,7 @@ private extension WordEvidence.Decision {
         let reasons = issues.map { issue -> ReviewReason in
             switch issue {
             case .missingTiming, .invalidTiming, .invalidActivity: return .invalidTiming
-            case .noActivity, .segmentOnly, .invalidThresholds: return .insufficientEvidence
+            case .noActivity, .segmentOnly, .invalidThresholds, .shortSpeakerSwitch: return .insufficientEvidence
             case .simultaneousSpeech: return .overlap
             case .insufficientCoverage: return .lowCoverage
             case .insufficientLead, .tie: return .narrowLead

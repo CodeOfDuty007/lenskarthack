@@ -21,7 +21,8 @@ public struct CoverageThresholds: Sendable, Equatable {
     public let minCoverage: Double
     public let minLead: Double
     /// Supply the model's minimum to flag short solo runs. Nil skips this
-    /// eligibility check. No embedding model is run by the attributor.
+    /// eligibility check. Conflicting voices still trigger the short-word
+    /// safeguard. No embedding model is run by the attributor.
     public let voiceCheckMinimumMS: Int?
 
     public init(minCoverage: Double = 0.60, minLead: Double = 0.20, voiceCheckMinimumMS: Int? = nil) {
@@ -35,7 +36,7 @@ struct WordEvidence: Equatable {
     enum Issue: Hashable {
         case missingTiming, invalidTiming, segmentOnly, invalidActivity
         case noActivity, simultaneousSpeech, tie, insufficientCoverage, insufficientLead
-        case invalidThresholds
+        case invalidThresholds, shortSpeakerSwitch
         case identityReview(IdentityMatch.Issue)
     }
 
@@ -93,6 +94,13 @@ extension SpeakerTimeline {
         // Subtract integer durations first so 60/40 passes exactly at a 20-point lead.
         if Double(best.value - second) / Double(span.count) < thresholds.minLead {
             issues.insert(.insufficientLead)
+        }
+        // Two consecutive voices preclude a continuous solo sample.
+        // Withhold before grouping so a neighbour cannot absorb this word.
+        // Without a supplied model minimum use a conservative 400 ms cutoff
+        // for competing voices only. Clean short replies remain eligible.
+        if issues.isEmpty, second > 0, span.count < (thresholds.voiceCheckMinimumMS ?? 400) {
+            issues.insert(.shortSpeakerSwitch)
         }
         return WordEvidence(
             word: word, coveredMS: measured, overlap: overlap,
