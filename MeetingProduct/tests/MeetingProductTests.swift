@@ -164,6 +164,7 @@ import Combine
         try await recovery(store, rows:rows)
         try await sharedHistory(store, rows:rows)
         dueOrdering()
+        try calendarSearch(store)
         try await discovery(store)
         #if WORKSHEET_TESTS
         try await worksheet(store)
@@ -425,10 +426,15 @@ private extension ProductTests {
         if var fallback = model.record {
             fallback.summary = nil
             let tile = fallback.item
+            precondition(tile.title.contains("vendor quote?"))
+            let old = [LocalBrief.Turn(id:1,speaker:"B",text:"Can you send it by Friday?",uncertainSpeaker:false)]
+            precondition(LocalBrief.cardQuestion(old) == nil)
             precondition(!(tile.title+" "+tile.preview).lowercased().contains("friday"))
         } else { preconditionFailure("Missing meeting after summary") }
         precondition(!model.search("friday",filter:.transcript).isEmpty)
-        precondition(model.search("friday",filter:.meetings).isEmpty)
+        // Use a remote reference date to isolate lexical matches even if
+        // this test happens to be executed on a Friday.
+        precondition(model.search("friday",filter:.meetings,referenceDate:Date(timeIntervalSince1970:0)).isEmpty)
         precondition(model.history.first?.title.contains("Jaipur") == true)
         precondition(first.owner == voice["B"] && first.due == "Monday" && !first.review &&
                      first.evidence == [2,5,6] && !first.text.contains("Friday"))
@@ -584,6 +590,11 @@ private extension ProductTests {
         precondition(due("Monday 10 am") == iso.date(from:"2026-12-21T04:30:00Z"))
         precondition(due("सोमवार 10 am") == due("Monday 10 am"))
         precondition(due("Monday 16:25") == iso.date(from:"2026-12-21T10:55:00Z"))
+        precondition(due("Thursday at ten") == due("Thursday"))
+        precondition(due("Thursday at ten o’clock") == due("Thursday"))
+        precondition(due("Thursday at ten am") == due("Thursday 10 am"))
+        precondition(due("Thursday at ten pm") == due("Thursday 10 pm"))
+        precondition(due("Monday at ten locations") == nil)
         precondition(due("2026-12-21") == due("Monday"))
         precondition(due("Friday night") == due("Friday"))
         precondition(due("Monday",review:true) == nil && due("Monday",dispute:true) == nil)
@@ -617,6 +628,8 @@ private extension ProductTests {
         ],duration:20,configuration:"typed",inputRevision:"source-D")
         try await settle(model)
         model.rename("A",to:"Speaker 2")
+        model.rename("A",to:"Unidentified")
+        model.rename("A",to:"SPEAKER   UNCONFIRMED")
         precondition(model.aliases.isEmpty)
         model.rename("A",to:"Zoë")
         model.rename("masked-key",to:"Hidden")
@@ -669,6 +682,8 @@ private extension ProductTests {
         precondition(reopened.actionGroups.map(\.id) == [earlier,first,undated])
         precondition(reopened.actionGroups[0].actions.map(\.turnIDs) == [["source-2"],["source-1"],["source-3"]])
         precondition(reopened.actionGroups[2].nearestDue == nil)
+        precondition(reopened.homeActions.prefix(3).map(\.meeting.id) == [earlier,earlier,first])
+        precondition(reopened.homeActions.dropFirst(3).allSatisfy { $0.dueDate == nil })
         precondition(reopened.search("lens",filter:.meetings).count == 3)
         precondition(reopened.search("lens",filter:.notes).count == 3)
         precondition(reopened.search("lens",filter:.actions).count == 3)
@@ -692,7 +707,99 @@ private extension ProductTests {
         precondition(reopened.phase == .idle && reopened.focusedRows.isEmpty)
         reopened.delete(earlier)
         reopened.delete(undated)
-        precondition(observer.history.isEmpty && observer.search("").isEmpty && observer.actionGroups.isEmpty)
+        precondition(observer.history.isEmpty && observer.search("").isEmpty && observer.actionGroups.isEmpty && observer.homeActions.isEmpty)
         print("PASS · five search filters, best match, aliases, private uncertainty, stable focus, grouped actions, live delete")
+    }
+}
+
+private extension ProductTests {
+    @MainActor static func calendarSearch(_ storage: MeetingHistory) throws {
+        let iso = ISO8601DateFormatter()
+        func instant(_ raw: String) -> Date { iso.date(from:raw)! }
+        let india = "Asia/Kolkata", eastern = "America/New_York"
+        let reference = instant("2026-12-16T10:00:00Z")
+        func precision(_ wording:String, zone:String = "Asia/Kolkata") -> MeetingDue.Precision {
+            let card = SummaryEntry(category:"task",text:"Check prints",owner:"seat",due:wording,
+                                    evidence:[1],review:false)
+            return MeetingDue.precision(for:card,anchor:reference,timeZone:zone)
+        }
+        precondition(precision("Thursday at ten") == .day(instant("2026-12-16T18:30:00Z")))
+        precondition(precision("Thursday at ten am") == .clock(instant("2026-12-17T04:30:00Z")))
+        precondition(precision("Thursday at ten pm") == .clock(instant("2026-12-17T16:30:00Z")))
+        precondition(precision("Thursday at ten a.m.") == precision("Thursday at ten am"))
+        precondition(precision("Thursday at 1 2 pm") == .unknown)
+        precondition(precision("Thursday at 1.0 pm") == .unknown)
+        precondition(precision("Thursday at 10") == precision("Thursday"))
+        precondition(precision("Thursday at 10:15") == precision("Thursday"))
+        precondition(precision("Thursday 16:25") == .clock(instant("2026-12-17T10:55:00Z")))
+        precondition(precision("2027-03-14 2:30 am",zone:eastern) == .unknown)
+        precondition(precision("2027-11-07 1:30 am",zone:eastern) == .unknown)
+        precondition(precision("2027-03-14 3:30 am",zone:eastern) == .clock(instant("2027-03-14T07:30:00Z")))
+        precondition(precision("next week") == .unknown)
+        precondition(MeetingDateQuery("12/11") == nil && MeetingDateQuery("11-12-2026") == nil)
+        precondition(MeetingDateQuery("31 Feb")?.interval(reference:reference,timeZone:india) == nil)
+        precondition(MeetingDateQuery("2026-02-29")?.interval(reference:reference,timeZone:india) == nil)
+        precondition(MeetingDateQuery("2027-03-14")?.interval(reference:reference,timeZone:eastern)?.duration == 23*3600)
+        precondition(MeetingDateQuery("2027-11-07")?.interval(reference:reference,timeZone:eastern)?.duration == 25*3600)
+
+        func add(_ stamp:String, _ zone:String, _ words:String, notes:Bool = false) throws -> UUID {
+            let id = UUID()
+            let line = ReviewLine(id:"same-source",start:0,end:2,text:words,person:"seat")
+            var saved = ReviewRecord(id:id,date:instant(stamp),timeZone:zone,duration:2,expected:0,
+                original:[line],isPartial:false,gaps:[],configuration:"date-test",inputRevision:"raw",measurements:[])
+            if notes {
+                let draft = LocalBrief.Draft(overview:"The team discussed lens samples.",evidence:[1],
+                    decisions:[],open:[],tasks:[],dropped:[])
+                let summary = LocalBrief.assemble(ReviewLine.turns([line]),draft,reason:"Typed fixture")
+                precondition(summary.citedRows == [1] && summary.items.count == 1 && !summary.items[0].review)
+                saved.summary = summary
+                saved.summaryRevision = 0
+                saved.notesSource = saved.sourceRevision
+                saved.summarySources = [[line.id]]
+                saved.overviewSources = [line.id]
+            }
+            try storage.save(&saved)
+            return id
+        }
+        // At this instant it is Monday in India and still Sunday in New York.
+        let m = try add("2026-12-13T19:00:00Z",india,"I will collect the lens samples tomorrow at 4 pm.",notes:true)
+        let s = try add("2026-12-13T19:00:00Z",eastern,"I will collect the lens samples tomorrow at 9 am.",notes:true)
+        let literal = try add("2026-12-12T11:00:00Z",india,"Monday was the earlier suggestion.")
+        let boundary = try add("2026-12-14T18:30:00Z",india,"A quiet team meeting.")
+        let today = try add("2026-12-16T01:00:00Z",india,"A separate meeting.")
+        let later = try add("2026-12-21T01:00:00Z",india,"The latest meeting.")
+        let model = product(storage)
+        let hits = model.search("MoNDaY",referenceDate:reference)
+        precondition(hits.map(\.meeting.id) == [m,s,literal])
+        precondition(hits.map(\.kind) == [.meetings,.actions,.transcript])
+        precondition(hits[0].dateMatch == .recorded(instant("2026-12-13T19:00:00Z")))
+        precondition(hits[1].dateMatch == .due(instant("2026-12-14T14:00:00Z")))
+        precondition(hits[0].dateMatchLabel?.contains("14 Dec") == true && hits[1].dateMatchLabel?.hasPrefix("Due") == true)
+        precondition(hits[2].dateMatch == nil && hits[2].dateMatchLabel == nil)
+        precondition(model.search("Monday",filter:.people,referenceDate:reference).isEmpty)
+        precondition(model.search("Monday",filter:.actions,referenceDate:reference).map(\.meeting.id) == [s])
+        precondition(model.search("Monday",filter:.transcript,referenceDate:reference).map(\.meeting.id) == [literal])
+        func meetings(_ query:String, on day:Date) -> [UUID] {
+            model.search(query,filter:.meetings,referenceDate:day).filter { $0.dateMatch != nil }.map(\.meeting.id)
+        }
+        let onMonday = instant("2026-12-21T14:00:00Z")
+        precondition(meetings("Monday",on:onMonday) == [later])
+        precondition(meetings("last Monday",on:onMonday) == [m])
+        precondition(meetings("Mon",on:reference) == [m])
+        precondition(meetings("सोमवार",on:reference) == [m])
+        precondition(meetings("today",on:reference) == [today])
+        precondition(meetings("yesterday",on:reference) == [boundary])
+        precondition(meetings("2026-12-14",on:reference) == [m])
+        precondition(meetings("Dec 13, 2026",on:reference) == [s])
+        precondition(meetings("12 Dec",on:instant("2027-01-03T10:00:00Z")) == [literal])
+        precondition(meetings("21 December",on:reference).isEmpty)
+        precondition(meetings("21 December 2026",on:reference) == [later])
+        precondition(model.homeActions.map(\.meeting.id) == [s,m])
+        model.open(hits[1])
+        precondition(model.meetingID == s && model.focusedRows == [1])
+        model.ready()
+        for id in [m,s,literal,boundary,today,later] { model.delete(id) }
+        precondition(model.homeActions.isEmpty && model.search("Monday",referenceDate:reference).isEmpty)
+        print("PASS · date-aware ranking and filters, literal mentions, linked tasks, prior weekday, ISO, year boundary, India and DST clocks")
     }
 }

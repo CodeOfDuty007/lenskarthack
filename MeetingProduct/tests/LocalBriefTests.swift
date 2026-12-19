@@ -1,5 +1,6 @@
 #if LOCAL_BRIEF_TESTS
 import Foundation
+import FoundationModels
 
 // Stand-alone local runner. Compile without app sources that declare these two DTOs.
 struct SummaryEntry: Codable, Sendable {
@@ -307,6 +308,55 @@ enum BriefTests {
         print("PASS reconstruction · correction, precise time, speaker conflict, interrupted date, literal night, changed object and budget, explicit approval, request vs acceptance")
     }
 
+    // Test-only fictional exchanges. No expected claims enter either model prompt.
+    private static func shortCommitments(useModel: Bool) async throws {
+        let revised = dialogue([
+            ("One","Can you send the supplier quote?"),
+            ("Two","Yes, I’ll send the supplier quote by Friday."),
+            ("One","I’ll review the cost sheet on Thursday at ten."),
+            ("Two","Actually, I’ll send the supplier quote on Monday instead.")
+        ])
+        let distinct = dialogue([
+            ("West","Could you print the visitor badges?"),
+            ("East","I will print the visitor badges on Saturday at eleven."),
+            ("West","I will inspect the fire exits tomorrow morning.")
+        ])
+        for (index, turns) in [revised, distinct].enumerated() {
+            let fallback = LocalBrief.assemble(turns,nil,reason:"On-device model unavailable")
+            precondition(fallback.overview.hasPrefix("On-device model unavailable") && fallback.items.allSatisfy(\.review))
+            let result: MeetingSummary
+            if useModel {
+                let start = Date()
+                result = try await LocalBrief.extract(turns)
+                let generated = result.overview.hasSuffix("]")
+                print("Short meeting",index+1,"seconds",Date().timeIntervalSince(start),"generated",generated)
+                if SystemLanguageModel.default.isAvailable {
+                    precondition(generated && result.items.allSatisfy { !$0.review })
+                } else { precondition(!generated && result.items.allSatisfy(\.review)) }
+            } else { result = fallback }
+            precondition(LocalBrief.validated(result,against:turns) != nil)
+            precondition(result.items.count == 2 && result.items.allSatisfy { $0.category == "task" })
+            if index == 0 {
+                precondition(result.items.contains { $0.owner == "Two" && $0.due == "Monday" &&
+                    $0.evidence == [2,4] && !$0.text.contains("Friday") })
+                precondition(result.items.contains { $0.owner == "One" && $0.due == "Thursday at ten" && $0.evidence == [3] })
+            } else {
+                precondition(result.items.contains { $0.owner == "East" && $0.due == "Saturday at eleven" && $0.evidence == [2] })
+                precondition(result.items.contains { $0.owner == "West" && $0.due == "tomorrow morning" && $0.evidence == [3] })
+            }
+        }
+        let quantity = dialogue([("Q","I will inspect the booths on Monday at ten locations.")])
+        precondition(LocalBrief.assemble(quantity,nil,reason:"Rules").items.first?.due == "Monday")
+        for claim in ["Supplier quote delivery confirmed with revised timeline for project.",
+                      "The team discussed the supplier sheet.", "The team approved the supplier quote.",
+                      "The team discussed the cost sheet on Thursday."] {
+            let draft = LocalBrief.Draft(overview:claim,evidence:[2,3,4],decisions:[],open:[],tasks:[],dropped:[])
+            let blocked = LocalBrief.assemble(revised,draft,reason:"Rejected",focus:Array(revised.dropFirst()))
+            precondition(blocked.overview.hasPrefix("Rejected") && blocked.items.allSatisfy(\.review))
+        }
+        print("PASS short meetings · revised task, literal hours, different work, rejected claims and fallback")
+    }
+
     static func run() async throws {
         if CommandLine.arguments.contains("--five-minutes") {
             try await fiveMinutes()
@@ -316,6 +366,9 @@ enum BriefTests {
             try await fixtures(Array(CommandLine.arguments.dropFirst(i + 1)))
             return
         }
+        let short = CommandLine.arguments.contains("--short")
+        try await shortCommitments(useModel:short)
+        if short { return }
         try await handoffCases(useModel: false)
         if CommandLine.arguments.contains("--handoff") {
             try await handoffCases(useModel: true)

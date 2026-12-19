@@ -21,7 +21,9 @@ The main screen opens in dark mode. Use the top-right control to switch between 
 
 Use the bottom menu for the summary, tasks or transcript. Tap a result to see the original evidence. Numbered speakers represent distinct voices inside one meeting. Unidentified means attribution is unresolved. Use the review banner, check the words and change one line or rename a speaker throughout that meeting. Undo and reopen to confirm.
 
-The search control finds meetings, tasks, notes, people and transcript lines on this device. The action list groups confirmed tasks by meeting. Groups with the nearest deadline come first. The original wording stays visible. Only unambiguous local dates affect ordering. No external task or event is created. Search results are rebuilt from saved meetings and are removed when the meeting is deleted.
+The search control finds meetings, tasks, notes, people and transcript lines on this device. The action list groups confirmed tasks by meeting. Groups with the nearest deadline come first. Tap a short task title to see the original wording. Only unambiguous local dates affect ordering. No external task or event is created. Search results are rebuilt from saved meetings and are removed when the meeting is deleted.
+
+Up next surfaces two confirmed actions. Search a weekday, last Monday, yesterday, day and month, or a YYYY-MM-DD date. A weekday includes today if it matches. Each meeting uses its own recorded time zone. Results distinguish meeting dates, deadlines and literal mentions. The live display takes the actual microphone level and the sequence of caption snapshots. Speaker tags use the final turn data.
 
 ## Connect the speech session
 
