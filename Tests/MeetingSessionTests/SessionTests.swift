@@ -265,3 +265,115 @@ private func collected(_ session: SessionEngine) async -> [SpeechEvent] {
     #expect(partial.words.isEmpty && partial.turns.isEmpty)
     #expect(partial.gaps == [Gap(startMS: 0, reason: .interruption)])
 }
+
+private func deliver(_ make: @escaping @Sendable (SessionStart) -> TerminalOutcome) async throws -> TerminalOutcome {
+    let clock = Clock()
+    let request = startRequest()
+    let engine = SessionEngine(readiness: .ready, sampleRate: 1_000, nowMS: { clock.now() }) {
+        make($0.request)
+    }
+    try await engine.start(request)
+    await engine.accept(CaptureBuffer(startSample: 0, samples: Array(repeating: 0.1, count: 100)),
+                        meetingID: request.meetingID)
+    clock.advance(98)
+    await engine.requestStop()
+    let events = await collected(engine)
+    let outcomes = events.compactMap { event -> TerminalOutcome? in
+        guard case .terminal(request.meetingID, let outcome) = event else { return nil }
+        return outcome
+    }
+    #expect(outcomes.count == 1)
+    return try #require(outcomes.first)
+}
+
+@Test("H-C1-1") func H_C1_1_uncoveredWord() async throws {
+    let word = Word(id: "w", text: "हाँ", startMS: 10, endMS: 60, timingQuality: .word)
+    let outcome = try await deliver {
+        .complete(OriginalTranscript(meetingID: $0.meetingID, status: .complete, durationMS: 100,
+                                     words: [word], turns: [], speakerIDs: [], configurationID: $0.configurationID))
+    }
+    guard case .complete(let result) = outcome else {
+        Issue.record("Expected explicit unresolved turn")
+        return
+    }
+    let turn = try #require(result.turns.first)
+    #expect(turn.wordIDs == [word.id])
+    #expect(turn.text == word.text)
+    #expect(turn.startMS == word.startMS && turn.endMS == word.endMS)
+    #expect(turn.status == .unresolved && turn.speakerID == nil)
+    #expect(turn.speakerReviewReasons == [.insufficientEvidence])
+}
+
+@Test("H-C1-2") func H_C1_2_failedWithoutWords() async throws {
+    let gaps = [Gap(startMS: 20, endMS: 90, reason: .recognitionFailed)]
+    let outcome = try await deliver {
+        let evidence = OriginalTranscript(meetingID: $0.meetingID, status: .partial, durationMS: 100,
+            words: [], turns: [], speakerIDs: [], gaps: gaps, configurationID: $0.configurationID)
+        return .failed(.recognitionFailed, partial: evidence)
+    }
+    guard case .failed(.recognitionFailed, let evidence?) = outcome else {
+        Issue.record("Missing specific failure with gap evidence")
+        return
+    }
+    #expect(evidence.gaps == gaps)
+    #expect(evidence.words.isEmpty && evidence.turns.isEmpty)
+}
+
+@Test("H-C1-3") func H_C1_3_authoritativeCapture() async throws {
+    let stages = [StageTiming(stage: "capture", startMS: 0, endMS: 98),
+                  StageTiming(stage: "ASR", startMS: 98, endMS: 120)]
+    let outcome = try await deliver {
+        let source = transcript($0)
+        return .complete(OriginalTranscript(meetingID: $0.meetingID, status: .complete, durationMS: 100,
+            words: source.words, turns: source.turns, speakerIDs: [], configurationID: $0.configurationID,
+            stageTimings: stages))
+    }
+    guard case .complete(let result) = outcome else {
+        Issue.record("Unexpected failure")
+        return
+    }
+    #expect(result.durationMS == 100)
+    #expect(result.stageTimings == stages)
+}
+
+@Test("H-C1-4", arguments: [AttributionStatus.overlap, .unresolved])
+func H_C1_4_decodeSpeaker(_ status: AttributionStatus) throws {
+    let turn = Turn(id: "t", text: "no", speakerID: SpeakerID(rawValue: "voice"), status: .resolved)
+    let data = try JSONEncoder().encode(turn)
+    var json = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    json["status"] = status.rawValue
+    let decoded = try JSONDecoder().decode(Turn.self, from: JSONSerialization.data(withJSONObject: json))
+    #expect(decoded.status == status)
+    #expect(decoded.speakerID == nil)
+    #expect(decoded.overlap == (status == .overlap))
+    #expect(decoded.speakerReviewReasons == (status == .overlap ? [.overlap] : [.insufficientEvidence]))
+}
+
+@Test("H-C1-5") func H_C1_5_stableTimeline() async throws {
+    let ids = ["late", "u", "z", "a"]
+    let expected = ["z", "u", "a", "late"]
+    let words = zip(ids, [80, nil, 0, 0]).map { Word(id: $0, text: $0, startMS: $1) }
+    let turns = words.map { Turn(id: $0.id, startMS: $0.startMS, wordIDs: [$0.id],
+                                 text: $0.text, status: .unresolved) }
+    let outcome = try await deliver {
+        .complete(OriginalTranscript(meetingID: $0.meetingID, status: .complete, durationMS: 100,
+            words: words, turns: turns, speakerIDs: [], configurationID: $0.configurationID))
+    }
+    guard case .complete(let result) = outcome else {
+        Issue.record("Unexpected failure")
+        return
+    }
+    #expect(result.words.map(\.id) == expected)
+    #expect(result.turns.flatMap(\.wordIDs) == expected)
+
+    let data = try JSONEncoder().encode(result)
+    var json = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    let emitted = try JSONEncoder().encode(turns)
+    var raw = try #require(JSONSerialization.jsonObject(with: emitted) as? [[String: Any]])
+    raw[0]["startMS"] = 200
+    json["turns"] = raw
+    json["words"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(words))
+    let decoded = try JSONDecoder().decode(OriginalTranscript.self, from: JSONSerialization.data(withJSONObject: json))
+    #expect(decoded.turns.map(\.id) == expected)
+    #expect(decoded.words.map(\.id) == expected)
+}

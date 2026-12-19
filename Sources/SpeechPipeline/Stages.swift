@@ -40,6 +40,12 @@ public protocol SpeakerDiarizer: Sendable {
 public protocol CaptionStage: Sendable {
     func snapshot(meetingID: MeetingID, sequence: Int, window: Range<Int>,
                   micLevel: Double, tokens: [RecognizedToken]) async -> LiveSnapshot?
+    func freeze() async
+}
+
+public extension CaptionStage {
+    /// Stateless caption stages need no stop hook.
+    func freeze() async {}
 }
 
 /// Turn carries separate word and speaker review reasons.
@@ -50,7 +56,7 @@ public struct TranscriptParts: Sendable {
 
     public init(words: [Word], turns: [Turn], speakerIDs: [SpeakerID]) {
         self.words = words
-        self.turns = turns
+        self.turns = Turn.covering(words, with: turns)
         self.speakerIDs = speakerIDs
     }
 }
@@ -58,6 +64,15 @@ public struct TranscriptParts: Sendable {
 public protocol TranscriptStage: Sendable {
     func assemble(meetingID: MeetingID, tokens: [RecognizedToken],
                   segments: [DiarizationSegment]) async throws -> TranscriptParts
+    func assemble(meetingID: MeetingID, tokens: [RecognizedToken],
+                  segments: [DiarizationSegment], captureDurationMS: Int) async throws -> TranscriptParts
+}
+
+public extension TranscriptStage {
+    func assemble(meetingID: MeetingID, tokens: [RecognizedToken],
+                  segments: [DiarizationSegment], captureDurationMS: Int) async throws -> TranscriptParts {
+        try await assemble(meetingID: meetingID, tokens: tokens, segments: segments)
+    }
 }
 
 /// Only preinstalled, local file URLs. Never fetch or repair a missing model.

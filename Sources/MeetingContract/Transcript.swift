@@ -71,14 +71,46 @@ public struct Turn: Sendable, Codable, Equatable {
         }
     }
 
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(id: c.decode(TurnID.self, forKey: .id),
+                      startMS: c.decodeIfPresent(Int.self, forKey: .startMS),
+                      endMS: c.decodeIfPresent(Int.self, forKey: .endMS),
+                      wordIDs: c.decode([WordID].self, forKey: .wordIDs),
+                      text: c.decode(String.self, forKey: .text),
+                      speakerID: c.decodeIfPresent(SpeakerID.self, forKey: .speakerID),
+                      status: c.decode(AttributionStatus.self, forKey: .status),
+                      overlap: c.decode(Bool.self, forKey: .overlap),
+                      wordReviewReasons: c.decode([ReviewReason].self, forKey: .wordReviewReasons),
+                      speakerReviewReasons: c.decode([ReviewReason].self, forKey: .speakerReviewReasons))
+    }
+
     /// Stable sort of known starts only. Untimed fragments keep their original slots.
     public static func ordered(_ source: [Turn]) -> [Turn] {
-        let timed = source.indices.filter { source[$0].startMS != nil }
-        var result = source
-        let sorted = timed.sorted { source[$0].startMS! < source[$1].startMS! }
-        for (slot, index) in zip(timed, sorted) { result[slot] = source[index] }
-        return result
+        orderedByStart(source, \.startMS)
     }
+
+    package static func covering(_ words: [Word], with turns: [Turn]) -> [Turn] {
+        var covered = Set(turns.flatMap(\.wordIDs))
+        var ids = Set(turns.map(\.id))
+        var result = turns
+        for word in words where covered.insert(word.id).inserted {
+            var id = "unresolved-\(word.id)"
+            while !ids.insert(id).inserted { id += "-" }
+            result.append(Turn(id: id, startMS: word.startMS, endMS: word.endMS,
+                               wordIDs: [word.id], text: word.text, status: .unresolved,
+                               speakerReviewReasons: [.insufficientEvidence]))
+        }
+        return ordered(result)
+    }
+}
+
+private func orderedByStart<T>(_ source: [T], _ start: KeyPath<T, Int?>) -> [T] {
+    let timed = source.indices.filter { source[$0][keyPath: start] != nil }
+    var result = source
+    let sorted = timed.sorted { source[$0][keyPath: start]! < source[$1][keyPath: start]! }
+    for (slot, index) in zip(timed, sorted) { result[slot] = source[index] }
+    return result
 }
 
 public enum GapReason: String, Sendable, Codable, Equatable {
@@ -114,6 +146,9 @@ public enum TerminalStatus: String, Sendable, Codable, Equatable {
     case complete, empty, partial
 }
 
+/// Construction and decoding order words and turns by known start, preserving
+/// emission order for ties and the slots of untimed items. Each uncovered word
+/// gets its own unresolved turn with no speaker and insufficientEvidence.
 public struct OriginalTranscript: Sendable, Codable, Equatable {
     public let meetingID: MeetingID
     public let revision: Int
@@ -133,11 +168,25 @@ public struct OriginalTranscript: Sendable, Codable, Equatable {
         self.revision = revision
         self.status = status
         self.durationMS = durationMS
-        self.words = words
-        self.turns = Turn.ordered(turns)
+        self.words = orderedByStart(words, \.startMS)
+        self.turns = Turn.covering(words, with: turns)
         self.speakerIDs = speakerIDs
         self.gaps = gaps
         self.configurationID = configurationID
         self.stageTimings = stageTimings
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(meetingID: c.decode(MeetingID.self, forKey: .meetingID),
+                      revision: c.decode(Int.self, forKey: .revision),
+                      status: c.decode(TerminalStatus.self, forKey: .status),
+                      durationMS: c.decode(Int.self, forKey: .durationMS),
+                      words: c.decode([Word].self, forKey: .words),
+                      turns: c.decode([Turn].self, forKey: .turns),
+                      speakerIDs: c.decode([SpeakerID].self, forKey: .speakerIDs),
+                      gaps: c.decode([Gap].self, forKey: .gaps),
+                      configurationID: c.decode(String.self, forKey: .configurationID),
+                      stageTimings: c.decode([StageTiming].self, forKey: .stageTimings))
     }
 }
