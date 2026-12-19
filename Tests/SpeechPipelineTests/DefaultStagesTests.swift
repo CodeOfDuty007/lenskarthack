@@ -80,26 +80,30 @@ func defaultExchange(ambiguous: Bool) async throws {
         Issue.record("Expected labelled transcript")
         return
     }
-    #expect(result.speakerIDs.count == 3)
+    #expect(result.speakerIDs.count == (ambiguous ? 2 : 3))
     #expect(result.words.map(\.text) == source.tokens(correction: "नहीं").map(\.text))
     #expect(result.turns.flatMap(\.wordIDs) == result.words.map(\.id))
     let disputed = result.turns.filter { $0.wordReviewReasons.contains(.draftFinalDisagreement) }
     let correction = try #require(disputed.first)
     #expect(disputed.count == 1)
-    #expect(correction.wordIDs == [result.words[1].id])
-    #expect(correction.text == "नहीं")
-    let returning = try #require(result.turns.last?.speakerID)
+    #expect(correction.status == .resolved)
     if ambiguous {
-        #expect(correction.status == .unresolved && correction.speakerID == nil)
-        #expect(!correction.speakerReviewReasons.isEmpty)
+        // Both 50/50 ties take the first covering segment. The two-word
+        // C island between A turns then folds into the first turn.
+        #expect(result.turns.map(\.text) == ["Proceed? नहीं Later. Wait. Fine.", "Okay."])
+        #expect(correction.wordIDs == result.words.prefix(5).map(\.id))
+        #expect(correction.speakerID == result.speakerIDs.first)
+        #expect(correction.overlap)
     } else {
-        #expect(correction.status == .resolved && correction.speakerID == returning)
+        #expect(result.turns.map(\.text) == ["Proceed?", "नहीं", "Later. Wait.", "Fine.", "Okay."])
+        #expect(correction.wordIDs == [result.words[1].id])
+        #expect(correction.speakerID == result.turns.last?.speakerID)
         #expect(correction.speakerID != result.turns.first?.speakerID)
     }
     let overlap = try #require(result.turns.first { $0.wordIDs.contains(result.words[3].id) })
-    #expect(overlap.overlap && overlap.status == .overlap)
-    #expect(overlap.speakerID == nil)
-    #expect(overlap.speakerReviewReasons.contains(.overlap))
+    #expect(overlap.overlap && overlap.status == .resolved)
+    #expect(overlap.speakerID != nil)
+    #expect(overlap.speakerReviewReasons == [.overlap])
     #expect(result.stageTimings.filter { $0.stage == "capture" }.count == 1)
 }
 
@@ -157,7 +161,10 @@ private final class TraceClock: @unchecked Sendable {
     #expect(report.counts?.overlap == 1)
     #expect(report.counts?.words == 6)
     #expect(report.counts?.speakers == 3)
-    #expect(report.minCoverage == 0.6 && report.stepMS == 300)
+    #expect(report.stepMS == 300)
+    #expect(report.maxIslandWords == 2 && report.maxIslandMS == 1000)
+    #expect(report.minCoverage == nil && report.minLead == nil)
+    #expect(report.voiceCheckMinimumMS == nil && report.competingVoiceCutoffMS == nil)
     #if DEBUG || DEVICE_KIT
     let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
         .deletingLastPathComponent().appendingPathComponent(".build/\(UUID().uuidString).json")

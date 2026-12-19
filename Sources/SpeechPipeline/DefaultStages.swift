@@ -40,7 +40,7 @@ public struct DefaultTranscriptStage: TranscriptStage {
     private let captions: DefaultCaptionStage
 
     private let trace: RunTrace?
-    let attributor = TranscriptAttributor()
+    let simple = SimpleAttributor()
 
     public init(captions: DefaultCaptionStage, trace: RunTrace? = nil) {
         self.captions = captions
@@ -65,10 +65,10 @@ public struct DefaultTranscriptStage: TranscriptStage {
     func assemble(_ reviewed: ReviewedText, segments: [DiarizationSegment]) -> TranscriptParts {
         guard reviewed.hasWords else { return reviewed.noWords() }
         let text = reviewed.text
-        let labels = attributor.attribute(words: text.words, segments: segments,
-                                          disputedWordIDs: text.disputedWordIDs)
-        return TranscriptParts(words: text.words, turns: labels.turns, speakerIDs: labels.speakerIDs,
-                               reviewItems: reviewed.reviews(near: labels.turns))
+        let result = simple.attribute(words: text.words, segments: segments,
+                                      disputedWordIDs: text.disputedWordIDs)
+        return TranscriptParts(words: text.words, turns: result.turns, speakerIDs: result.speakerIDs,
+                               reviewItems: reviewed.reviews(near: result.turns))
     }
 }
 
