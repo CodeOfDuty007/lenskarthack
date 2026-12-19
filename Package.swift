@@ -18,10 +18,13 @@ let package = Package(
         .target(name: "MeetingSession", dependencies: ["MeetingContract"]),
         .target(name: "SpeechText", dependencies: ["MeetingContract"]),
         .target(name: "SpeakerAttribution", dependencies: ["MeetingContract"]),
+        .target(name: "MeetingTestSupport", dependencies: ["MeetingContract"],
+                path: "Tests/MeetingTestSupport"),
         .testTarget(name: "MeetingContractTests", dependencies: ["MeetingContract"]),
         .testTarget(name: "MeetingSessionTests", dependencies: ["MeetingSession", "MeetingContract"]),
         .testTarget(name: "SpeechTextTests", dependencies: ["SpeechText", "MeetingContract"]),
         .testTarget(name: "SpeakerAttributionTests", dependencies: ["SpeakerAttribution", "MeetingContract"]),
-        .testTarget(name: "HandoffTests", dependencies: ["MeetingContract", "MeetingSession", "SpeechText", "SpeakerAttribution"]),
+        .testTarget(name: "HandoffTests", dependencies: ["MeetingContract", "MeetingSession",
+                                                        "SpeechText", "SpeakerAttribution", "MeetingTestSupport"]),
     ]
 )

@@ -1,0 +1,91 @@
+import Foundation
+
+/// Created by the caller for one meeting. Never recycle an ID after deletion.
+public struct MeetingID: RawRepresentable, Hashable, Sendable, Codable {
+    public let rawValue: String
+    public init(rawValue: String) { self.rawValue = rawValue }
+    public init() { self.init(rawValue: UUID().uuidString) }
+}
+
+public struct SessionStart: Sendable, Codable, Equatable {
+    public let meetingID: MeetingID
+    public let localStart: Date
+    public let timeZoneID: String
+    public let configurationID: String
+
+    public init(meetingID: MeetingID, localStart: Date, timeZoneID: String, configurationID: String) {
+        self.meetingID = meetingID
+        self.localStart = localStart
+        self.timeZoneID = timeZoneID
+        self.configurationID = configurationID
+    }
+}
+
+public enum SpeechAsset: String, Sendable, Codable, Equatable {
+    case liveRecognition, finalRecognition, segmentation, embedding
+}
+
+/// Local categories only. Never attach raw model errors, paths or speech.
+public enum SpeechFailure: Error, Sendable, Codable, Equatable {
+    case microphonePermissionRequired, microphoneDenied, microphoneUnavailable
+    case missingAsset(SpeechAsset), invalidAsset(SpeechAsset)
+    case captureFailed, recognitionFailed, attributionFailed, duplicateStart
+}
+
+public enum SpeechReadiness: Sendable, Codable, Equatable {
+    /// Both the microphone and all local assets are available.
+    case ready
+    case unavailable(SpeechFailure)
+}
+
+/// Replace the entire previous display. Sequence strictly increases within a meeting.
+public struct LiveSnapshot: Sendable, Codable, Equatable {
+    public let meetingID: MeetingID
+    public let sequence: Int
+    public let elapsedMS: Int
+    public let micLevel: Double
+    public let stableText: String
+    public let draftText: String
+
+    public init(meetingID: MeetingID, sequence: Int, elapsedMS: Int, micLevel: Double,
+                stableText: String, draftText: String) {
+        self.meetingID = meetingID
+        self.sequence = sequence
+        self.elapsedMS = elapsedMS
+        self.micLevel = micLevel
+        self.stableText = stableText
+        self.draftText = draftText
+    }
+}
+
+public enum TerminalOutcome: Sendable, Codable, Equatable {
+    /// Includes explicit no-speech results (transcript.status == .empty).
+    case complete(OriginalTranscript)
+    case partial(OriginalTranscript, gaps: [Gap])
+    case cancelled
+    case failed(SpeechFailure, partial: OriginalTranscript?)
+}
+
+public enum SpeechEvent: Sendable, Codable, Equatable {
+    case snapshot(LiveSnapshot)
+    case progress(meetingID: MeetingID, stage: String)
+    case terminal(meetingID: MeetingID, outcome: TerminalOutcome)
+
+    public var meetingID: MeetingID {
+        switch self {
+        case .snapshot(let snapshot): return snapshot.meetingID
+        case .progress(let id, _), .terminal(let id, _): return id
+        }
+    }
+}
+
+/// A successful start acknowledges the supplied ID. One consumer replaces live
+/// snapshots until Stop and receives exactly one terminal per accepted start.
+public protocol SpeechSession: Sendable {
+    var events: AsyncStream<SpeechEvent> { get }
+    func readiness() async -> SpeechReadiness
+    func start(_ request: SessionStart) async throws
+    func requestStop() async
+    func cancel() async
+    func cleanup(_ meetingID: MeetingID) async
+}
