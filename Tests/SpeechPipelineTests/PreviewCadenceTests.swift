@@ -95,6 +95,47 @@ struct PreviewCadenceTests {
         #expect(await source.finalAudio == [Float](repeating:0.2,count:9*rate))
     }
 
+    @Test func resumeUsesCurrentPreviewPeriod() async throws {
+        for (previous, current) in [(4, 1), (1, 4), (3, 2), (2, 3), (2, 0), (1, Int.max)] {
+            try await checkResume(previous: previous, current: current)
+        }
+    }
+
+    private func checkResume(previous: Int, current: Int) async throws {
+        let source = CadenceSource()
+        let session = LocalSpeechSession.make(capture: source, assets: source, live: source,
+                                              final: source, diarizer: source, stepMS: previous * 1_000,
+                                              liveStepMS: { current == Int.max ? current : current * 1_000 })
+        try await session.start(SessionStart(meetingID: MeetingID(), localStart: Date(timeIntervalSince1970: 0),
+                                             timeZoneID: "UTC", configurationID: "power-resume"))
+        await session.setPreviewVisible(false, revision: 2)
+        await session.setPreviewVisible(true, revision: 4)
+        await session.setPreviewVisible(false, revision: 3)
+        var events = session.events.makeAsyncIterator()
+        let expected = (1...8).contains(current) ? current : previous
+        let count = max(previous, expected)
+        let frames = [Float](repeating: 0.003, count: rate)
+        // Separate taps distinguish an early wake from the correct first update.
+        // Feed through both possible deadlines so a regression cannot stall the test.
+        for second in 0..<count {
+            source.input.yield(.samples(startSample: second * rate, samples: frames))
+        }
+        guard case .snapshot(let first) = await events.next() else {
+            Issue.record("Missing resumed preview")
+            return
+        }
+        #expect(first.sequence == 1)
+        #expect(first.elapsedMS == expected * 1_000)
+        #expect(first.micLevel == Double(frames[0]))
+        await session.requestStop()
+        var finished = false
+        while let event = await events.next() {
+            if case .terminal(_, .complete) = event { finished = true }
+        }
+        #expect(finished)
+        #expect(await source.finalAudio == [Float](repeating: 0.003, count: count * rate))
+    }
+
     @Test func meterAndCaptureContinueThroughASilentPause() async throws {
         let source = CadenceSource()
         let session = try await start(source)

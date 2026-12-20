@@ -20,6 +20,10 @@ struct PersonalTaskDraft: Identifiable, Sendable {
     fileprivate let hit: MeetingSearchHit
     fileprivate let version: UUID
     fileprivate let inMeeting: Bool
+
+    func keepsSavedClock(_ choice:Date?) -> Bool {
+        isEditing && includeTime && due != nil && due == choice && hit.duePrecision == .unknown
+    }
 }
 
 /// Presentation state. The host maps its actual speech service into these UI actions.
@@ -883,8 +887,71 @@ final class MeetingProduct: ObservableObject {
     }
 
     func personalTaskIsCurrent(_ hit:MeetingSearchHit) -> Bool {
-        guard hit.entry?.personalID != nil else { return false }
-        return deletingID != hit.meeting.id && catalog[hit.meeting.id]?.personalTasks.contains(hit) == true
+        hit.entry?.personalID != nil && taskIsCurrent(hit)
+    }
+
+    // A destination or status callback can outlive its card in another
+    // window. A personal title edit keeps both its receipt and status key.
+    func taskIsCurrent(_ hit:MeetingSearchHit) -> Bool {
+        guard hit.kind == .actions, deletingID != hit.meeting.id,
+              let index = catalog[hit.meeting.id] else { return false }
+        // A date search decorates the hit without changing the task.
+        var task = hit
+        task.dateMatch = nil
+        return task.entry?.personalID == nil
+            ? index.group?.actions.contains(task) == true
+            : index.personalTasks.contains(task)
+    }
+
+    /// Search only this saved meeting. The immutable index and transcript
+    /// share their storage. A search result holds only offsets and times.
+    struct TranscriptSources: Identifiable, Sendable {
+        enum Purpose: Sendable { case find, task }
+        let purpose: Purpose
+        let id: UUID
+        let index: MeetingSearchIndex
+        let lines: [ReviewLine]
+
+        struct Match: Identifiable, Sendable {
+            let id: Int
+            let start: Double?
+        }
+
+        func matching(_ query:String) throws -> [Match] {
+            try Task.checkCancellation()
+            let phrase = MeetingSearchIndex.normalize(String(query.prefix(160)))
+            let terms = phrase.split(separator:" ").map(String.init)
+            if phrase.isEmpty && !query.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty { return [] }
+            var times = [String:Double]()
+            for (i,line) in lines.enumerated() {
+                if i.isMultiple(of:128) { try Task.checkCancellation() }
+                if line.timingKnown { times[line.id] = line.start }
+            }
+            var matches = [Match]()
+            for (i,doc) in index.documents.enumerated() {
+                if i.isMultiple(of:32) { try Task.checkCancellation() }
+                guard doc.hit.kind == .transcript, let turn = doc.hit.turnIDs.first,
+                      doc.score(phrase,terms:terms) != nil else { continue }
+                matches.append(Match(id:i,start:times[turn]))
+            }
+            return matches
+        }
+    }
+
+    func transcriptSources(for purpose:TranscriptSources.Purpose) -> TranscriptSources? {
+        guard phase == .done, deletingID == nil, !lines.isEmpty, let index = currentIndex,
+              meetingID == index.meeting.id, let version = index.storageVersion else { return nil }
+        if purpose == .task && (isPartial || !gaps.isEmpty || index.meeting.isPartial) { return nil }
+        return TranscriptSources(purpose:purpose,id:version,index:index,lines:lines)
+    }
+
+    /// Search and navigation may outlive an edit or a meeting switch.
+    func currentTranscriptRow(_ hit: MeetingSearchHit) -> Int? {
+        guard phase == .done, deletingID == nil, hit.kind == .transcript,
+              meetingID == hit.meeting.id, let index = currentIndex, index.contains(hit),
+              let id = hit.turnIDs.first, let position = lines.firstIndex(where:{ $0.id == id })
+        else { return nil }
+        return position + 1
     }
 
     func personalDraft(turnID:String) -> PersonalTaskDraft? {
@@ -912,10 +979,11 @@ final class MeetingProduct: ObservableObject {
             if source.count == min(3,selected.count) { break }
         }
         guard !source.isEmpty else { return nil }
+        let saved = editing.flatMap { index.unresolvedPersonalClocks[$0] }
         let timed: Bool
-        if case .clock = hit.duePrecision { timed = true } else { timed = false }
+        if case .clock = hit.duePrecision { timed = true } else { timed = saved != nil }
         return PersonalTaskDraft(id:editing ?? UUID(),title:editing == nil ? "" : hit.title,
-            due:editing == nil ? nil : hit.dueDate,includeTime:editing != nil && timed,
+            due:editing == nil ? nil : (hit.dueDate ?? saved),includeTime:editing != nil && timed,
             isEditing:editing != nil,sourceText:source.joined(separator:"\n"),
             otherTitles:index.personalTasks.filter {
                 $0.entry?.personalID != editing && Set($0.turnIDs) == selected
@@ -928,13 +996,14 @@ final class MeetingProduct: ObservableObject {
         guard let clean = ReviewRecord.PersonalTask.cleanTitle(title) else { return false }
         var calendar = Calendar(identifier:.gregorian)
         calendar.timeZone = draft.zone
-        let chosen = due.flatMap { day in
+        let keepClock = includeTime && draft.keepsSavedClock(due)
+        let chosen = keepClock ? due : due.flatMap { day in
             includeTime ? calendar.dateInterval(of:.minute,for:day)?.start : calendar.startOfDay(for:day)
         }
         guard due == nil || chosen != nil else { return false }
         let task = ReviewRecord.PersonalTask(id:draft.id,title:clean,turnIDs:draft.hit.turnIDs,
             due:chosen,includeTime:includeTime && chosen != nil)
-        return await commitPersonalTask(draft,replacingWith:task)
+        return await commitPersonalTask(draft,replacingWith:task,keepClock:keepClock)
     }
 
     func removePersonalTask(_ draft:PersonalTaskDraft) async -> Bool {
@@ -942,7 +1011,8 @@ final class MeetingProduct: ObservableObject {
         return await commitPersonalTask(draft,replacingWith:nil)
     }
 
-    private func commitPersonalTask(_ draft:PersonalTaskDraft, replacingWith next:ReviewRecord.PersonalTask?) async -> Bool {
+    private func commitPersonalTask(_ draft:PersonalTaskDraft, replacingWith next:ReviewRecord.PersonalTask?,
+                                    keepClock:Bool = false) async -> Bool {
         let hit = draft.hit
         guard reviewIsCurrent(hit,version:draft.version,inMeeting:draft.inMeeting),
               let original = catalog[hit.meeting.id], original.contains(hit) else { return false }
@@ -955,6 +1025,11 @@ final class MeetingProduct: ObservableObject {
             var rows = copy.personalTasks ?? []
             let position = rows.firstIndex(where:{ $0.id == draft.id })
             guard draft.isEditing == (position != nil) else { return nil }
+            // Compare the exact persisted instant before accepting a title-only edit.
+            if keepClock {
+                guard let position, let next, next.includeTime, rows[position].includeTime,
+                      rows[position].due == next.due else { return nil }
+            }
             let sourceIDs = Set(hit.turnIDs)
             if let position {
                 guard rows[position].turnIDs == hit.turnIDs else { return nil }
@@ -972,7 +1047,7 @@ final class MeetingProduct: ObservableObject {
             var updated = original
             updated.updatePersonalTasks(copy,lines:copy.snapshot.view.lines)
             guard updated.personalTasks.count == rows.count else { return nil }
-            if let next, let due = next.due {
+            if !keepClock, let next, let due = next.due {
                 guard let hit = updated.personalTasks.first(where:{ $0.entry?.personalID == next.id }),
                       hit.dueDate == due else { return nil }
             }

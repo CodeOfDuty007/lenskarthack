@@ -32,7 +32,8 @@ import Foundation
         var ledger: BetaTaskState { BetaTaskState(directory:root.appending(path:"status")) }
         var receipts: BetaActionReceipts { BetaActionReceipts(directory:root.appending(path:"receipts")) }
 
-        init(_ root: URL, partial: Bool = false) throws {
+        init(_ root: URL, partial: Bool = false, timeZone:String = "Asia/Kolkata",
+             personalTasks:[ReviewRecord.PersonalTask]? = nil) throws {
             self.root = root
             store = MeetingHistory(directory:root.appending(path:"records"),localNotes:true,
                                    validationFile:root.appending(path:"validation"))
@@ -42,9 +43,10 @@ import Foundation
                 ReviewLine(id:"plans",start:5,end:9,text:"I will deliver the blueprints by Friday.",person:"B"),
                 ReviewLine(id:"map",start:10,end:14,text:"The gallery map hangs beside the willow arch.",person:"A")
             ]
-            var file = ReviewRecord(id:id,date:Date(timeIntervalSince1970:1797654600),timeZone:"Asia/Kolkata",
+            var file = ReviewRecord(id:id,date:Date(timeIntervalSince1970:1797654600),timeZone:timeZone,
                 duration:15,expected:2,original:lines,isPartial:partial,gaps:partial ? ["Missing interval"] : [],
-                configuration:"Synthetic",inputRevision:"one",measurements:[],knownSpeakerIDs:["A","B"])
+                configuration:"Synthetic",inputRevision:"one",measurements:[],knownSpeakerIDs:["A","B"],
+                personalTasks:personalTasks)
             if !partial {
                 try PersonalTaskTests.check(file.prepareLocalNotes(),"Missing fixture notes")
                 file.originalNotes = file.summary
@@ -274,6 +276,13 @@ import Foundation
         let hit = try personal(second,draft.id)
         try check(second.personalTaskIsCurrent(hit) && second.currentMeetingActions.count == 1 &&
                   second.currentMeetingSuggestions.count == 1,"Another window lost its original meeting rows")
+        let spoken = try need(second.currentMeetingActions.first,"Missing spoken task")
+        var recorded = hit
+        recorded.dateMatch = .recorded(hit.meeting.date)
+        var due = spoken
+        due.dateMatch = .due(try need(spoken.dueDate,"Missing spoken deadline"))
+        try check(first.taskIsCurrent(recorded) && second.taskIsCurrent(due),
+                  "Date search decoration blocked an unchanged task")
         let inbox = f.ledger.inbox(second.localActionGroups)
         try check(inbox.sections(filter:.active,byDate:false,query:title).flatMap(\.rows).map(\.id) == [hit.id],
                   "A weekday within an undated personal task hid its literal title")
@@ -294,6 +303,8 @@ import Foundation
         let held = try f.store.prepareReplacement(f.store.load(f.id))
         try check(await second.savePersonalTask(latest,title:"Print the new handouts",due:nil),"Reschedule failed")
         try check(!first.personalTaskIsCurrent(hit) && !second.personalTaskIsCurrent(hit),"An old editor still appeared current")
+        try check(!first.taskIsCurrent(recorded) && !second.taskIsCurrent(hit) && first.taskIsCurrent(due),
+                  "A status or destination action targeted a changed title or blocked an unrelated spoken task")
         try check(!(await first.removePersonalTask(old)),"Old window deleted the new task")
         do {
             _ = try f.store.commit(held)
@@ -303,9 +314,74 @@ import Foundation
         try check(current.title == "Print the new handouts","Another window's display stayed stale")
         let remove = try need(first.personalDraft(current),"Missing removal draft after second edit")
         try check(await first.removePersonalTask(remove),"Fresh removal failed")
+        try check(!second.taskIsCurrent(current) && second.taskIsCurrent(spoken),
+                  "A removed personal task stayed actionable or hid a spoken task")
         try check(second.currentPersonalTasks.isEmpty && second.currentMeetingActions.count == 1 &&
                   !second.personalTaskIsCurrent(current) && second.search("handouts").isEmpty,
                   "A removed task remains available in a sibling window")
+    }
+
+    private static func chooseSource(_ f:Fixture) async throws {
+        let model = try await f.open()
+        let source = try need(model.transcriptSources(for:.task),"Missing task picker for a saved transcript")
+        let before = try Data(contentsOf:f.file)
+        let initial = try source.matching("")
+        let rows = initial.map { source.index.documents[$0.id].hit }
+        try check(rows.map(\.turnIDs) == [["forms"],["plans"],["map"]] && initial.map(\.start) == [0,5,10],
+                  "Only transcript rows in chronological order should appear in the picker")
+        try check(model.currentTranscriptRow(rows[1]) == 2 && model.transcriptSources(for:.find) != nil,
+                  "Find in transcript lost the original position")
+        try check(rows[0].detail.contains("Check wording"),"Lost uncertainty in source list")
+        let search = try source.matching(" ＷＩＬＬＯＷ   gallery ")
+        try check(search.count == 1 && search[0].id == initial[2].id,
+                  "Folded multiword search lost the quote")
+        let person = try source.matching(rows[1].detail)
+        try check(person.map(\.id) == [initial[1].id],"Wrong speaker filter")
+        try check(try source.matching("unmentioned").isEmpty,"Unrelated quote matched")
+        try check(try source.matching("?!").isEmpty,"Punctuation returned the whole meeting")
+        let cancelled = Task { @MainActor in try source.matching("map") }
+        cancelled.cancel()
+        do {
+            _ = try await cancelled.value
+            throw Failure(description:"A cancelled quote search returned stale rows")
+        } catch is CancellationError {}
+        let draft = try need(model.personalDraft(source.index.documents[search[0].id].hit),"Picker lost its source link")
+        try check(draft.title.isEmpty && draft.due == nil && draft.sourceText.contains("willow"),
+                  "A source was treated as a personal assignment")
+        try check(try Data(contentsOf:f.file) == before,"Browsing quotes wrote to the meeting")
+        try check(await model.savePersonalTask(draft,title:"Bring spare passes",due:nil),"Couldn't save the extra follow-up")
+        let fresh = try need(model.transcriptSources(for:.task),"Picker did not refresh")
+        let matches = try fresh.matching("spare passes")
+        try check(fresh.id != source.id && matches.isEmpty,"A task was returned as spoken text")
+        try check(model.currentPersonalTasks.first?.turnIDs == ["map"],"Saved link missed the selected quote")
+    }
+
+    private static func repeatedClock(_ root:URL) async throws {
+        // 01:45 occurs twice, thirty minutes apart. Save only the title of
+        // the old card. A newly chosen copy of either clock must fail.
+        let iso = ISO8601DateFormatter()
+        let first = iso.date(from:"2026-04-04T14:45:00Z")!
+        let second = iso.date(from:"2026-04-04T15:15:00Z")!
+        for (index,pair) in [(first,second),(second,first)].enumerated() {
+            let row = ReviewRecord.PersonalTask(id:UUID(),title:"Map",turnIDs:["map"],due:pair.0,includeTime:true)
+            let fixture = try Fixture(root.appending(path:String(index)),timeZone:"Australia/Lord_Howe",
+                                      personalTasks:[row])
+            let model = try await fixture.open()
+            let old = try personal(model,row.id)
+            try check(old.duePrecision == .unknown && old.dueDate == nil,"An ambiguous time became schedulable")
+            let draft = try need(model.personalDraft(old),"No edit for older card")
+            try check(draft.due == pair.0 && draft.includeTime,"Lost the exact saved time")
+            try check(!(await model.savePersonalTask(draft,title:"Wrong",due:pair.1,includeTime:true)),
+                      "Changed to a different occurrence of the repeated time")
+            try check(await model.savePersonalTask(draft,title:"Handouts",due:draft.due,includeTime:true),
+                      "A title edit rejected an unchanged time")
+            let saved = try need(fixture.store.load(fixture.id).personalTasks?.first,"Lost personal card")
+            try check(saved.id == row.id && saved.turnIDs == row.turnIDs && saved.title == "Handouts" &&
+                      saved.includeTime && saved.due == pair.0,"A title edit replaced the saved time or evidence")
+            let fresh = try need(model.personalDraft(turnID:"map"),"No new draft")
+            try check(!(await model.savePersonalTask(fresh,title:"New map",due:pair.0,includeTime:true)),
+                      "Created a new task at an ambiguous minute")
+        }
     }
 
     static func main() async throws {
@@ -315,10 +391,20 @@ import Foundation
         try await editing(Fixture(root.appending(path:"edits")))
         try await rollback(Fixture(root.appending(path:"rollback")))
         try await twoWindows(Fixture(root.appending(path:"windows")))
+        try await chooseSource(Fixture(root.appending(path:"picker")))
+        try await repeatedClock(root.appending(path:"repeated"))
         let partial = try Fixture(root.appending(path:"partial"),partial:true)
         let model = try await partial.open()
-        try check(model.personalDraft(turnID:"map") == nil && model.currentPersonalTasks.isEmpty &&
+        try check(model.transcriptSources(for:.task) == nil && model.personalDraft(turnID:"map") == nil && model.currentPersonalTasks.isEmpty &&
                   model.localActionGroups.isEmpty,"Partial meeting offered a personal task")
+        let readable = try need(model.transcriptSources(for:.find),"Partial transcript is still searchable")
+        let match = try need(try readable.matching("willow").first,"Missing visible turn in partial meeting")
+        let found = readable.index.documents[match.id].hit
+        try check(model.currentTranscriptRow(found) != nil && model.personalDraft(found) == nil,
+                  "Finding a line in a partial meeting must never create a task")
+        model.ready()
+        try check(model.currentTranscriptRow(found) == nil && model.transcriptSources(for:.find) == nil,
+                  "A closed transcript still accepted a previous search result")
         print("PASS · personal task identity, projection, review, search, reopen, rollback and partial meetings")
     }
 }

@@ -174,10 +174,7 @@ struct BetaTaskFlow {
             // hour was selected. Never move an alert silently by an hour.
             if self == .timed {
                 guard let hour = components.hour, let minute = components.minute,
-                      let first = gregorian.date(bySettingHour:hour,minute:minute,second:0,of:choice,
-                                                 matchingPolicy:.strict,repeatedTimePolicy:.first),
-                      first == gregorian.date(bySettingHour:hour,minute:minute,second:0,of:choice,
-                                              matchingPolicy:.strict,repeatedTimePolicy:.last),
+                      let first = MeetingDue.uniqueMinute(hour:hour,minute:minute,on:choice,in:gregorian),
                       (0..<60).contains(choice.timeIntervalSince(first)) else { return nil }
             }
             return components
@@ -474,7 +471,7 @@ struct BetaActionMenu: View {
 
     @State private var ticket: UUID?
 
-    init(note: SummaryEntry, meeting: MeetingListItem, sourceCurrent: @escaping () -> Bool = { true }) {
+    init(note: SummaryEntry, meeting: MeetingListItem, sourceCurrent: @escaping () -> Bool) {
         self.sourceCurrent = sourceCurrent
         let precision = MeetingDue.precision(for:note,anchor:meeting.date,timeZone:meeting.timeZone)
         title = BetaTaskFlow.taskTitle(note,meeting:meeting,precision:precision) ?? ""
@@ -967,7 +964,7 @@ private struct BetaReminderReview: View {
 }
 #else
 struct BetaActionMenu: View {
-    init(note: SummaryEntry, meeting: MeetingListItem) {}
+    init(note: SummaryEntry, meeting: MeetingListItem, sourceCurrent: @escaping () -> Bool) {}
     var body: some View { EmptyView() }
 }
 #endif

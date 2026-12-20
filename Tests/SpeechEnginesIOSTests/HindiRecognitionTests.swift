@@ -195,6 +195,58 @@ struct HindiRecognitionTests {
         }
     }
 
+    @Test func invalidMixedClockCanRetryOnEitherSideOfAnActualPause() async throws {
+        let duration = 18 * Self.rate + 19
+        let speech = [Float](repeating: 0.12, count:duration)
+        // Quiet gaps at the edges make both samples non-dense, but only
+        // the first recording has a pause safe to cut through in the middle.
+        for hasPause in [true,false] {
+            var audio = speech
+            for i in 0..<(2 * Self.rate) { audio[i] = 0 }
+            if hasPause {
+                for i in 9 * Self.rate-3_200..<9 * Self.rate+3_200 { audio[i] = 0 }
+            }
+            let calls = Calls()
+            let recognized = try await HindiRecognition.finish(audio, offsetMS:1_234, language:.hinglish) { pcm, start, mode, checking in
+                #expect(!checking)
+                if mode == .hinglish { throw HindiRecognition.InvalidClock() }
+                #expect(mode == .automatic && start == 1_234 + pcm.startIndex / 16)
+                await calls.append(pcm.indices)
+                return [Self.word("ok", start, start+100)]
+            }
+            let spans = await calls.ranges
+            #expect(spans.count == (hasPause ? 2 : 1))
+            #expect(recognized.count == spans.count)
+            #expect(spans.first?.lowerBound == 0 && spans.last?.upperBound == duration)
+            if let second = spans.dropFirst().first {
+                #expect(spans.first?.upperBound == second.lowerBound)
+                #expect(abs(second.lowerBound-9 * Self.rate) < 3_200)
+                #expect(second.lowerBound.isMultiple(of: 16))
+            }
+        }
+    }
+
+    @Test func mixedTimeRecoveryKeepsOnlyEvidenceFromSuccessfulSpans() async throws {
+        var samples = [Float](repeating: 0.2, count:16 * Self.rate)
+        for i in 7 * Self.rate..<9 * Self.rate { samples[i] = 0 }
+        let calls = Calls()
+        do {
+            _ = try await HindiRecognition.finish(samples, offsetMS:500, language:.hinglish) { pcm, start, mode, _ in
+                if mode == .hinglish { throw HindiRecognition.InvalidClock() }
+                await calls.append(pcm.indices)
+                if pcm.startIndex > 0 { throw SpeechFailure.recognitionFailed }
+                return [Self.word("ready", start, start+500)]
+            }
+            Issue.record("A failed retry cannot establish a complete meeting")
+        } catch let failure as PartialRecognitionFailure {
+            let spans = await calls.ranges
+            #expect(spans.count == 2)
+            let cut = try #require(spans.first?.upperBound)
+            #expect(failure.tokens.map(\.text) == ["ready"])
+            #expect(failure.missingMS == [(500 + cut / 16)..<16_500])
+        }
+    }
+
     @Test func failedMixedWindowUsesOnlyOneLanguageRetry() async throws {
         let calls = Calls()
         let audio = Self.pause(modulated: false)

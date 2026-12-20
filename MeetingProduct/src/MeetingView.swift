@@ -401,6 +401,7 @@ struct MeetingScreen: View {
     @State private var reviewOnly = false
     @State private var editing: EditRequest?
     @State private var personalDraft: PersonalTaskDraft?
+    @State private var sourceSelection: MeetingProduct.TranscriptSources?
     @State private var sourceChanged = false
     @State private var choosingSpeaker: TurnSelection?
     @State private var evidenceIDs: [String] = []
@@ -502,6 +503,9 @@ struct MeetingScreen: View {
         .sheet(isPresented: $settingsShown) {
             BetaSettingsView(model: model).preferredColorScheme(.dark)
         }
+        .sheet(item:$sourceSelection) { source in
+            TranscriptPicker(model:model,source:source) { row in showSources([row], from:nil) }
+        }
         .sheet(item:$personalDraft) { draft in
             PersonalTaskEditor(model:model,draft:draft)
         }
@@ -575,6 +579,7 @@ struct MeetingScreen: View {
                 reviewOnly = false
                 editing = nil
                 personalDraft = nil
+                sourceSelection = nil
                 sourceChanged = false
                 choosingSpeaker = nil
                 comparingReadings = false
@@ -764,7 +769,7 @@ struct MeetingScreen: View {
                     if let task = hit.entry {
                         if next.first?.id != hit.id { Divider() }
                         taskRow(task, responsible: hit.ownerName, eligible: true,
-                                link: sourceCount(hit.turnIDs.count), compact: true, meeting: hit.meeting) {
+                                link: sourceCount(hit.turnIDs.count), compact: true, hit: hit) {
                             model.open(hit)
                         }
                     }
@@ -1092,7 +1097,7 @@ struct MeetingScreen: View {
                 .foregroundStyle(muted)
             if hit.kind == .actions, let task = hit.entry {
                 taskRow(task, responsible: hit.ownerName, eligible: true,
-                        link: sourceCount(hit.turnIDs.count), compact: true, meeting: hit.meeting) {
+                        link: sourceCount(hit.turnIDs.count), compact: true, hit: hit) {
                     searching = false
                     searchAnchor = hit.id
                     model.open(hit)
@@ -1309,6 +1314,9 @@ struct MeetingScreen: View {
                 }
             }
             Menu {
+                if let source = model.transcriptSources(for:.find) {
+                    Button("Find in transcript",systemImage:"magnifyingglass") { sourceSelection = source }
+                }
                 if let item = currentMeeting {
                     Button("Rename meeting",systemImage:"pencil") {
                         editing = EditRequest(meeting:item.id,target:.title(custom:model.record?.customTitle != nil),
@@ -1535,16 +1543,33 @@ struct MeetingScreen: View {
 
     private func tasksHeading(_ tasks: [MeetingSearchHit]) -> some View {
         let completed = tasks.filter { taskState.isCompleted($0) }.count
-        return HStack(alignment: .firstTextBaseline, spacing: 12) {
-            Text(page.rawValue)
-                .font(.title.bold()).tracking(-0.7)
-                .accessibilityAddTraits(.isHeader)
-            if !tasks.isEmpty {
-                Spacer(minLength: 0)
-                Text("\(completed) of \(tasks.count) done")
-                    .font(.subheadline.weight(.medium)).monospacedDigit()
-                    .foregroundStyle(muted)
-                    .fixedSize(horizontal: false, vertical: true)
+        let layout = roomy ? AnyLayout(VStackLayout(alignment:.leading,spacing:4))
+                           : AnyLayout(HStackLayout(alignment:.firstTextBaseline,spacing:12))
+        return HStack(alignment:.center,spacing:10) {
+            layout {
+                Text(page.rawValue)
+                    .font(.title.bold()).tracking(-0.7)
+                    .accessibilityAddTraits(.isHeader)
+                if !tasks.isEmpty {
+                    if !roomy { Spacer(minLength:0) }
+                    Text("\(completed) of \(tasks.count) done")
+                        .font(.subheadline.weight(.medium)).monospacedDigit()
+                        .foregroundStyle(muted)
+                        .fixedSize(horizontal:false,vertical:true)
+                }
+            }
+            .frame(maxWidth:.infinity,alignment:.leading)
+            if let source = model.transcriptSources(for:.task) {
+                Button { sourceSelection = source } label: {
+                    Image(systemName:"plus").font(.body.weight(.semibold))
+                        .frame(width:38,height:38)
+                        .background(.white.opacity(0.11),in:Circle())
+                        .frame(width:44,height:44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("New task from transcript")
+                .accessibilityHint("Choose a line from this meeting to link to your task.")
             }
         }
     }
@@ -1566,13 +1591,13 @@ struct MeetingScreen: View {
                 // The summary still opens the evidence and the native editors.
                 // The dedicated task page owns the full status menu.
                 taskRow(note, responsible: hit.ownerName, eligible: true,
-                        link: sourceLabel(ids), meeting: hit.meeting) { showSources(ids, from: index) }
+                        link: sourceLabel(ids), hit: hit) { showSources(ids, from: index) }
             } else {
                 BetaTaskRow(model:model, hit: hit, note: note, stacked: roomy) { showSources(ids, from: index) }
             }
         } else {
             taskRow(note, responsible: owner(note), eligible: false,
-                    link: sourceLabel(ids), meeting: nil) { showSources(ids, from: index) }
+                    link: sourceLabel(ids)) { showSources(ids, from: index) }
         }
     }
 
@@ -1713,7 +1738,10 @@ struct MeetingScreen: View {
         let pending = model.currentMeetingSuggestions
         if page == .tasks && (groups[.actions] ?? []).isEmpty && (groups[.open] ?? []).isEmpty &&
             pending.isEmpty && model.currentPersonalTasks.isEmpty {
-            Text("To add a task, press and hold a line in the transcript.").font(.body).foregroundStyle(muted)
+            Text(model.transcriptSources(for:.task) == nil
+                 ? "No tasks yet."
+                 : "Tap + to turn a line from this meeting into a task.")
+                .font(.body).foregroundStyle(muted)
                 .onScrollVisibilityChange(threshold: 0.5) { visible in
                     if visible { observedTask(nil, required: expectedTasks) }
                 }
@@ -1832,8 +1860,9 @@ struct MeetingScreen: View {
     }
 
     private func taskRow(_ note: SummaryEntry, responsible: String?, eligible: Bool,
-                         link: String, compact: Bool = false, meeting: MeetingListItem? = nil,
+                         link: String, compact: Bool = false, hit: MeetingSearchHit? = nil,
                          open: @escaping () -> Void) -> some View {
+        let meeting = hit?.meeting
         let isTask = Display.taskLike(note)
         let metadata = Display.taskInfo(note, owner: responsible)
         let owner = responsible ?? (note.category.lowercased() == "open" ? "Unassigned" : "Owner needs review")
@@ -1847,8 +1876,8 @@ struct MeetingScreen: View {
         let arrangement = roomy ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
                                 : AnyLayout(HStackLayout(alignment: .center, spacing: 10))
         return arrangement {
-            if eligible, let meeting {
-                BetaTaskCheck(note: note, meeting: meeting)
+            if eligible, let hit {
+                BetaTaskCheck(note: note, meeting: hit.meeting) { model.taskIsCurrent(hit) }
             }
             Button(action: open) {
                 VStack(alignment: .leading, spacing: 5) {
@@ -1891,8 +1920,8 @@ struct MeetingScreen: View {
             .buttonStyle(.plain)
             .accessibilityValue(link)
             .accessibilityHint("Open all supporting turns.")
-            if eligible, let meeting {
-                BetaActionMenu(note: note, meeting: meeting)
+            if eligible, let hit {
+                BetaActionMenu(note: note, meeting: hit.meeting) { model.taskIsCurrent(hit) }
             }
         }
         .padding(.vertical, compact ? 9 : 13)

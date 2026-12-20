@@ -1251,13 +1251,32 @@ enum MeetingDue {
         }
         // Match strictly within the named day. Neither side of a repeated
         // clock nor a nonexistent DST hour can establish one precise instant.
-        guard let result = cal.date(bySettingHour:hour,minute:minute,second:0,of:day,
-                                    matchingPolicy:.strict,repeatedTimePolicy:.first),
-              cal.isDate(result,inSameDayAs:day),
-              result == cal.date(bySettingHour:hour,minute:minute,second:0,of:day,
-                                 matchingPolicy:.strict,repeatedTimePolicy:.last)
-        else { return .unknown }
+        guard let result = uniqueMinute(hour:hour,minute:minute,on:day,in:cal) else { return .unknown }
         return .clock(result)
+    }
+
+    /// Foundation can return the same first and last match for a repeated
+    /// minute when the rollback is half an hour or starts off the hour.
+    static func uniqueMinute(hour:Int, minute:Int, on day:Date, in cal:Calendar) -> Date? {
+        var wanted = cal.dateComponents([.year,.month,.day],from:day)
+        wanted.hour = hour
+        wanted.minute = minute
+        wanted.second = 0
+        // A nonexistent minute may be normalized into a different hour.
+        guard let result = cal.date(from:wanted),
+              cal.dateComponents([.year,.month,.day,.hour,.minute,.second],from:result) == wanted
+        else { return nil }
+        // A different offset represents this exact wall time only if it
+        // actually applies at the corresponding alternate instant.
+        let zone = cal.timeZone
+        let offset = zone.secondsFromGMT(for:result)
+        for seconds in [-86_400.0, 86_400.0] {
+            let other = zone.secondsFromGMT(for:result.addingTimeInterval(seconds))
+            if other == offset { continue }
+            let alternate = result.addingTimeInterval(TimeInterval(offset - other))
+            if zone.secondsFromGMT(for:alternate) == other { return nil }
+        }
+        return result
     }
 }
 
@@ -1309,6 +1328,9 @@ struct MeetingSearchIndex: Sendable {
     let meeting: MeetingListItem
     private(set) var documents: [Document]
     private(set) var personalTasks: [MeetingSearchHit] = []
+    // Preserve exact instants from older personal cards only for editing.
+    // An unresolved clock must never suggest a new appointment.
+    private(set) var unresolvedPersonalClocks: [UUID:Date] = [:]
     let group: MeetingActionGroup?
     // Reuse only on the matching saved meeting screen. These are the source
     // excerpts, including ones that may still need review. Only clear evidence
@@ -1484,6 +1506,7 @@ struct MeetingSearchIndex: Sendable {
         if !personalTasks.isEmpty {
             documents.removeLast(personalTasks.count)
             personalTasks.removeAll(keepingCapacity:true)
+            unresolvedPersonalClocks.removeAll(keepingCapacity:true)
         }
         guard meeting.id == record.id, !record.isPartial, record.gaps.isEmpty,
               let additions = record.personalTasks, !additions.isEmpty else { return }
@@ -1505,6 +1528,9 @@ struct MeetingSearchIndex: Sendable {
                 entry:entry,ownerName:"You",dueDate:nil,source:source)
             let key = Self.normalize(task.title)
             documents.append(Document(hit:hit,title:key,body:key+" "+Self.normalize(detail)))
+            if task.includeTime, let saved = task.due, hit.duePrecision == .unknown {
+                unresolvedPersonalClocks[task.id] = saved
+            }
             personalTasks.append(hit)
         }
     }

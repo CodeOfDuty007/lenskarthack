@@ -178,6 +178,18 @@ I tested a wider analysis stride on three additional AMI meetings totaling about
 
 A clock with an explicit time zone or an alternative time now needs review, including a short qualifier split into the next turn. A date in a title like “Friday’s report” does not override an actual deadline. None of the Mac measurements establishes phone battery life or thermal performance.
 
+## Finding a quote, timing and recovery in build 31
+
+**The last line of a mixed-language recording.** A decoder segment on a short Hinglish recording could extend well beyond the actual audio. On two clear scripted clips, the original retry returned a partial result of 38 words and lost the speaker labels. For this error the retry can now split around a measured quiet interval, retaining at least four seconds of audio on each side. There is no extra retry per sample. Cancellation and setup failures still propagate.
+
+Of 22 paired native recognition checks, 20 gave identical words, timings and completion status. Both affected clips completed with 43 word records. A separate full run with two synthetic voices produced four alternating turns in each of eight clips. The last weekday was heard in the two repaired clips, with imperfect spelling. **All four overlapping examples still lost the last weekday.** Alternating labels and completion do not establish word accuracy. A proposed extra reduction in quiet-room caption calls also dropped a day-change warning at Stop and was discarded.
+
+**What the app can miss.** In a separate experiment on the AMI development material, 102 transcripts contained 44,785 turns and 185 human action references with source links. Confirmed candidates overlapped the sources of 20 references, and the review list reached four more. This is a source overlap check, not a semantic or ownership score. It uses a different partition from the 71-reference test above. Two proposed rules for indirect requests found extra examples in the first 70 meetings, none in the 32 reserved meetings. Even the narrower rule proposed work on 12 of 18 hypothetical or withdrawn examples. Neither rule ships. A user can now search for the original quote and write a linked personal follow-up from Tasks.
+
+**Time and stale edits.** Native Foundation checks sampled 444 zone identifiers over 2020–2033. The updated resolver rejected 5,988 repeated local minutes, including 113 previously accepted, and 1,999 missing minutes. It accepted all 8,434 ordinary and adjacent controls, recovering 31 missed cases. Renaming preserved all 18 previously stored exact deadlines in an edit test. A second test replayed 24 old system-editor callbacks across six stale states. Previously 18 could proceed. Now all are blocked, with current tasks and date search still usable. These checks used controlled fixtures. The system editors and actual calendar writes require a physical device.
+
+**Resuming captions.** A returning preview consults the current power and thermal setting immediately. A native replay matched 276 snapshots and all 248 decoding calls while retaining the complete audio. This checks scheduling, not energy consumption.
+
 ## Device checks before release
 
 1. On an existing installation, preserve the library and compare meeting IDs, titles, transcript counts and confirmed tasks before and after an in-place update. Confirm a manual rename and a corrected deadline survive relaunch.

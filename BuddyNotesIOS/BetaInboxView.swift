@@ -2,6 +2,103 @@
 import SwiftUI
 import UIKit
 
+/// Select evidence before writing. Browsing or searching never creates a task.
+@MainActor
+struct TranscriptPicker: View {
+    let model: MeetingProduct
+    let source: MeetingProduct.TranscriptSources
+    let openLine: (Int) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+    @State private var result: (query:String,rows:[MeetingProduct.TranscriptSources.Match])?
+    @State private var selected: PersonalTaskDraft?
+    @State private var stale = false
+
+    var body: some View {
+        if let selected {
+            PersonalTaskEditor(model:model,draft:selected)
+        } else {
+            NavigationStack {
+                Group {
+                    if let result {
+                        if result.rows.isEmpty {
+                            ContentUnavailableView.search(text:query)
+                        } else {
+                            List(result.rows) { row in
+                                let hit = source.index.documents[row.id].hit
+                                Button {
+                                    guard result.query == query else { return }
+                                    switch source.purpose {
+                                    case .find:
+                                        guard let row = model.currentTranscriptRow(hit) else { stale = true; return }
+                                        openLine(row)
+                                        dismiss()
+                                    case .task:
+                                        guard let draft = model.personalDraft(hit) else { stale = true; return }
+                                        selected = draft
+                                    }
+                                } label: {
+                                    VStack(alignment:.leading,spacing:6) {
+                                        HStack(alignment:.firstTextBaseline,spacing:12) {
+                                            Text(verbatim:hit.detail)
+                                            Spacer(minLength:0)
+                                            if let time = row.start {
+                                                Text(MeetingPresentation.clock(time))
+                                                    .monospacedDigit().layoutPriority(1)
+                                            }
+                                        }
+                                        .font(.subheadline.weight(.medium)).foregroundStyle(Color(white:0.69))
+                                        Text(verbatim:hit.title)
+                                            .font(.body).lineSpacing(3)
+                                            .fixedSize(horizontal:false,vertical:true)
+                                    }
+                                    .multilineTextAlignment(.leading)
+                                    .padding(.vertical,9)
+                                    .frame(maxWidth:.infinity,minHeight:44,alignment:.leading)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityHint(source.purpose == .task
+                                    ? "Use this line as the source of a new task." : "Open this part of the transcript.")
+                            }
+                            .listStyle(.plain)
+                            .scrollDismissesKeyboard(.immediately)
+                        }
+                    } else {
+                        ProgressView().accessibilityLabel("Finding transcript lines")
+                    }
+                }
+                .navigationTitle(source.purpose == .task ? "Choose a line" : "Find in transcript")
+                .navigationBarTitleDisplayMode(.inline)
+                .searchable(text:$query,placement:.navigationBarDrawer(displayMode:.always),
+                            prompt:"Search words or speakers")
+                .toolbar {
+                    ToolbarItem(placement:.cancellationAction) { Button("Cancel") { dismiss() } }
+                }
+                .alert("This line has changed",isPresented:$stale) {
+                    Button("Close") { dismiss() }
+                } message: { Text("Open the updated meeting to choose a line.") }
+                .task(id:query) {
+                    let needle = query
+                    if !needle.isEmpty, source.index.documents.count > 300 {
+                        try? await Task.sleep(for:.milliseconds(75))
+                    }
+                    guard !Task.isCancelled else { return }
+                    let source = source
+                    let search = Task.detached(priority:.userInitiated) { try source.matching(needle) }
+                    let rows = await withTaskCancellationHandler {
+                        try? await search.value
+                    } onCancel: { search.cancel() }
+                    guard !Task.isCancelled, needle == query, let rows else { return }
+                    result = (needle, rows)
+                }
+            }
+            .preferredColorScheme(.dark)
+            .tint(.white)
+        }
+    }
+}
+
 /// A separate, explicitly written follow-up. The excerpt stays a source link
 /// and never enters the title field or either system editor automatically.
 @MainActor
@@ -34,6 +131,9 @@ struct PersonalTaskEditor: View {
     }
 
     private var clean: String? { ReviewRecord.PersonalTask.cleanTitle(title) }
+    private var keepingClock: Bool {
+        scheduled && timed && draft.keepsSavedClock(date)
+    }
     private var ambiguousTime: Bool {
         scheduled && timed && BetaTaskFlow.Schedule.timed.components(for:date,zone:draft.zone) == nil
     }
@@ -74,8 +174,10 @@ struct PersonalTaskEditor: View {
                         }
                     }
                 } footer: {
-                    if ambiguousTime {
-                        Text("This time occurs twice when the clocks change. Pick a different time or turn off Time.")
+                    if keepingClock {
+                        Text("Editing the title keeps the original time. Choose a different time to reschedule.")
+                    } else if ambiguousTime {
+                        Text("This time is unclear when the clocks change. Pick a different time or turn off Time.")
                     } else if scheduled && draft.zone.identifier != TimeZone.current.identifier {
                         Text("Dates use the meeting’s time zone (\(draft.zone.identifier)).")
                     }
@@ -111,7 +213,7 @@ struct PersonalTaskEditor: View {
                     if saving { ProgressView() }
                     else {
                         Button("Save") { commit(remove:false) }
-                            .disabled(clean == nil || duplicate || ambiguousTime)
+                            .disabled(clean == nil || duplicate || (ambiguousTime && !keepingClock))
                     }
                 }
             }
@@ -180,7 +282,7 @@ struct BetaTaskRow: View {
         let actions = stacked ? AnyLayout(VStackLayout(alignment:.leading,spacing:2)) :
             AnyLayout(HStackLayout(alignment:.center,spacing:8))
         HStack(alignment:.top,spacing:5) {
-            BetaTaskCheck(note:note,meeting:hit.meeting)
+            BetaTaskCheck(note:note,meeting:hit.meeting) { model.taskIsCurrent(hit) }
             VStack(alignment:.leading,spacing:3) {
                 Button(action:open) {
                     HStack(alignment:.firstTextBaseline,spacing:9) {
@@ -208,8 +310,8 @@ struct BetaTaskRow: View {
                 actions {
                     Menu {
                         BetaTaskStatusChoices(status:state.status) { next in
-                            statusFailed = !tasks.setStatus(next,note:note,meeting:hit.meeting,
-                                                            expectedVersion:state.version)
+                            statusFailed = !model.taskIsCurrent(hit) || !tasks.setStatus(
+                                next,note:note,meeting:hit.meeting,expectedVersion:state.version)
                         }
                     } label: {
                         HStack(spacing:5) {
@@ -238,9 +340,7 @@ struct BetaTaskRow: View {
                             .buttonStyle(.plain)
                             .accessibilityLabel("Edit task, \(note.text)")
                         }
-                        BetaActionMenu(note:note,meeting:hit.meeting) {
-                            note.personalID == nil || model.personalTaskIsCurrent(hit)
-                        }
+                        BetaActionMenu(note:note,meeting:hit.meeting) { model.taskIsCurrent(hit) }
                     }
                 }.padding(.top,3)
             }

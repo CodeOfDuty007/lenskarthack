@@ -138,6 +138,7 @@ import Foundation
             return
         }
         clocks()
+        CalendarClockRegressions.run()
         let root = FileManager.default.temporaryDirectory.appending(path:"TaskPolish-\(UUID())")
         try FileManager.default.createDirectory(at:root,withIntermediateDirectories:false)
         defer { try? FileManager.default.removeItem(at:root) }
@@ -152,5 +153,50 @@ import Foundation
             run.waitUntilExit()
             check(run.terminationStatus == 0,phase)
         }
+    }
+}
+
+@MainActor private enum CalendarClockRegressions {
+    static func run() {
+        func instant(_ text:String) -> Date { ISO8601DateFormatter().date(from:text)! }
+        func check(_ civil:String, in name:String, exact utc:String?, repeated:[String] = [],
+                   line:UInt = #line) {
+            let zone = TimeZone(identifier:name)!
+            let meeting = MeetingListItem(id:UUID(),date:instant("2026-01-01T00:00:00Z"),
+                duration:60,title:"Sample",isPartial:false,timeZone:name)
+            let note = SummaryEntry(category:"task",text:"I will send the map.",owner:"A",
+                                    due:civil,evidence:[1],review:false)
+            let result = MeetingDue.precision(for:note,anchor:meeting.date,timeZone:name)
+            let event = BetaTaskFlow.Suggestion(note:note,meeting:meeting)
+            let away = TimeZone(identifier:"Pacific/Honolulu")!
+            if let utc {
+                let date = instant(utc)
+                precondition(result == .clock(date), civil, line:line)
+                precondition(event.eventRange(in:away)?.start == date, civil, line:line)
+                precondition(event.eventRange(in:away)?.end == date.addingTimeInterval(1800), civil, line:line)
+                let reminder = BetaTaskFlow.Schedule.timed.components(for:date.addingTimeInterval(15),zone:zone)
+                precondition(reminder?.date == date && reminder?.timeZone == zone, civil, line:line)
+                return
+            }
+            precondition(result == .unknown && event.schedule == .unscheduled, civil, line:line)
+            for text in repeated {
+                let date = instant(text)
+                let personal = ReviewRecord.PersonalTask(id:UUID(),title:"Check map",turnIDs:["t1"],
+                                                        due:date,includeTime:true)
+                precondition(personal.dueText(in:name) == civil, civil, line:line)
+                precondition(BetaTaskFlow.Schedule.timed.components(for:date,zone:zone) == nil, civil, line:line)
+                precondition(BetaTaskFlow.Schedule.day.components(for:date,zone:zone)?.hour == nil, civil, line:line)
+            }
+        }
+        check("2026-04-05 1:45 am", in:"Australia/Lord_Howe",exact:nil,
+              repeated:["2026-04-04T14:45:00Z","2026-04-04T15:15:00Z"])
+        check("2026-04-05 1:29 am",in:"Australia/Lord_Howe",exact:"2026-04-04T14:29:00Z")
+        check("2026-04-05 2:00 am",in:"Australia/Lord_Howe",exact:"2026-04-04T15:30:00Z")
+        check("2026-10-04 2:15 am",in:"Australia/Lord_Howe",exact:nil)
+        check("2026-10-04 2:30 am",in:"Australia/Lord_Howe",exact:"2026-10-03T15:30:00Z")
+        check("2026-11-01 1:30 am",in:"America/New_York",exact:nil,
+              repeated:["2026-11-01T05:30:00Z","2026-11-01T06:30:00Z"])
+        check("2026-03-08 2:30 am",in:"America/New_York",exact:nil)
+        check("2026-03-08 2:30 am",in:"Asia/Kolkata",exact:"2026-03-07T21:00:00Z")
     }
 }

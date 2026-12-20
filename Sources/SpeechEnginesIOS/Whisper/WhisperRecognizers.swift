@@ -300,6 +300,9 @@ private actor WhisperDecoder {
                     let start = whisper_full_get_segment_t0(context, segment)
                     let end = whisper_full_get_segment_t1(context, segment)
                     guard start >= 0, end > start, end <= samples.count / 160 + 100 else {
+                        if language == .hinglish, !checkGap, flag.sampleCount > 0, result.isEmpty {
+                            throw HindiRecognition.InvalidClock()
+                        }
                         throw SpeechFailure.recognitionFailed
                     }
                 }
@@ -424,11 +427,20 @@ struct HindiRecognition {
         return best
     }
 
-    func split(_ window: Range<Int>) -> [Range<Int>] {
-        guard dense, window.count >= 4 * 16_000 else { return [window] }
+    func split(_ window: Range<Int>, invalidClock: Bool = false) -> [Range<Int>] {
+        // A mixed-language segment can run past the original audio.
+        // In that case keep the single retry, but allow a real pause
+        // to separate two independently timed spans of at least 4 s.
+        guard dense || invalidClock,
+              window.count >= (dense ? 4 : 12) * 16_000 else { return [window] }
         let center = (window.lowerBound + window.count / 2) / Self.frame
         let radius = window.count / Self.frame / 6
-        let cut = valley((center - radius)...(center + radius)) * Self.frame
+        let boundary = valley((center - radius)...(center + radius))
+        if !dense {
+            guard high > 0, let peak = levels[boundary-5...boundary+5].max(),
+                  peak <= high / 20 else { return [window] }
+        }
+        let cut = boundary * Self.frame
         return [window.lowerBound..<cut, cut..<window.upperBound]
     }
 
@@ -506,12 +518,13 @@ struct HindiRecognition {
 
 extension HindiRecognition {
     struct Repetition: Error {}
+    struct InvalidClock: Error {}
     typealias Decode = @Sendable (ArraySlice<Float>, Int, WhisperLanguage, Bool) async throws -> [RecognizedToken]
 
     /// Never interpret a cancelled operation or a setup failure as a bad decode.
     private static func checkRecoverable(_ error: Error) throws {
         try Task.checkCancellation()
-        guard error is Repetition || error is PartialRecognitionFailure ||
+        guard error is Repetition || error is InvalidClock || error is PartialRecognitionFailure ||
               (error as? SpeechFailure) == .recognitionFailed else { throw error }
     }
 
@@ -583,7 +596,7 @@ extension HindiRecognition {
                     // rapid Hindi or local language detection for mixed speech.
                     let prefix = (error as? PartialRecognitionFailure)?.tokens ?? []
                     let original = repeated(prefix) ? [] : prefix
-                    for span in plan.split(window) {
+                    for span in plan.split(window, invalidClock: error is InvalidClock) {
                         do {
                             let retry = try await read(span, plan.dense ? .hindi : .automatic)
                             guard !retry.isEmpty else { throw SpeechFailure.recognitionFailed }

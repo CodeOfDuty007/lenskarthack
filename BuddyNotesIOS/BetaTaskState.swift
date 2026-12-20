@@ -333,9 +333,12 @@ struct BetaTaskCheck: View {
     @ObservedObject private var state = BetaTaskState.shared
     @State private var failed = false
 
-    init(note: SummaryEntry, meeting: MeetingListItem) {
+    private let sourceCurrent: () -> Bool
+
+    init(note: SummaryEntry, meeting: MeetingListItem, sourceCurrent: @escaping () -> Bool) {
         self.note = note
         self.meeting = meeting
+        self.sourceCurrent = sourceCurrent
     }
 
     var body: some View {
@@ -346,7 +349,7 @@ struct BetaTaskCheck: View {
             let status = snapshot.status
             let done = status == "done"
             Button {
-                failed = !state.toggle(note:note,meeting:meeting,expectedVersion:snapshot.version)
+                failed = !sourceCurrent() || !state.toggle(note:note,meeting:meeting,expectedVersion:snapshot.version)
             } label: {
                 Image(systemName: done ? "checkmark.circle.fill" :
                     (status == "in_progress" ? "circle.lefthalf.filled" :
@@ -360,7 +363,7 @@ struct BetaTaskCheck: View {
             .sensoryFeedback(.selection,trigger:status)
             .contextMenu {
                 BetaTaskStatusChoices(status:status) { next in
-                    failed = !state.setStatus(next,note:note,meeting:meeting,expectedVersion:snapshot.version)
+                    failed = !sourceCurrent() || !state.setStatus(next,note:note,meeting:meeting,expectedVersion:snapshot.version)
                 }
             }
             .accessibilityLabel(status == "unavailable" ? label : (done ? "Reopen \(label)" : "Complete \(label)"))
@@ -370,7 +373,7 @@ struct BetaTaskCheck: View {
                 if status != "unavailable" {
                     let next = status == "in_progress" ? "open" : "in_progress"
                     Button(next == "open" ? "Mark open" : "Mark in progress") {
-                        failed = !state.setStatus(next,note:note,meeting:meeting,expectedVersion:snapshot.version)
+                        failed = !sourceCurrent() || !state.setStatus(next,note:note,meeting:meeting,expectedVersion:snapshot.version)
                     }
                 }
             }

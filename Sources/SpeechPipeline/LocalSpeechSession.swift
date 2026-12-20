@@ -127,6 +127,9 @@ public actor LocalSpeechSession: SpeechSession {
         rolling.reset()
         cadence = PreviewCadence()
         if visible {
+            // Heat or power mode may have changed while previews were off.
+            // Anchor the first update on fresh audio at the current rate.
+            refreshPreviewStep()
             nextStep = endSample + stepSamples
         } else {
             preview?.cancel()
@@ -209,14 +212,16 @@ public actor LocalSpeechSession: SpeechSession {
             // Recheck power and heat at most once per preview interval. A
             // transition must never cause a burst of catch-up calls. Always
             // retain the uninterrupted capture for the final pass.
-            if let liveStepMS {
-                let requested = liveStepMS()
-                if requested > 0 && requested <= windowMS { stepSamples = requested * 16 }
-            }
+            refreshPreviewStep()
             nextStep += ((endSample - nextStep) / stepSamples + 1) * stepSamples
             pending = true
             schedulePreview(meetingID)
         }
+    }
+
+    private func refreshPreviewStep() {
+        guard let requested = liveStepMS?(), requested > 0, requested <= windowMS else { return }
+        stepSamples = requested * 16
     }
 
     private enum PreviewUpdate {
