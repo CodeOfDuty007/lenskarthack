@@ -1,4 +1,4 @@
-# Buddy Notes
+# Ledger
 
 ![A speech waveform resolves into speaker turns and a follow-up linked to its source](docs/meeting.svg)
 
@@ -12,7 +12,7 @@ Record a conversation on iPhone, search the transcript and turn a quote into a t
 2. Stop the recording and let the phone finish saving. Check the speaker labels and correct any misattributed turns.
 3. Choose **Make task** on the corrected line. Open the saved task's source to confirm you can get back to the conversation.
 
-Recording, file import, speech recognition, speaker labels, notes and search can run on the phone. Review overlapping speech, names and dates before relying on them. **Ask Buddy** and the optional MCP connector have separate network and data-sharing requirements.
+Recording, file import, speech recognition, speaker labels, notes and search can run on the phone. Review overlapping speech, names and dates before relying on them. **Ask Ledger** and the optional MCP connector have separate network and data-sharing requirements.
 
 ## Two ways to get started
 
@@ -31,7 +31,7 @@ bash BuddyNotesIOS/setup-voice.sh
 open BuddyNotesIOS/VisionProbe.xcodeproj
 ```
 
-Select the **VisionProbe** scheme in Xcode. The installed app is called **Buddy Notes**.
+Select the **VisionProbe** scheme in Xcode. The installed app is called **Ledger**.
 
 ## Source map
 

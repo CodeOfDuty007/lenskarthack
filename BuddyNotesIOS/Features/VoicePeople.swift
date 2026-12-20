@@ -237,7 +237,7 @@ private struct VoicePersonEditor: View {
                 case .existing:
                     Text("This name is already saved. Naming this speaker won’t replace the remembered voice.")
                 case .eligible:
-                    Text("Ask the speaker first. Buddy saves a voice profile on this iPhone for future suggestions. It doesn’t save audio.")
+                    Text("Ask the speaker first. Ledger saves a voice profile on this iPhone for future suggestions. It doesn’t save audio.")
                 case .unavailable:
                     Text("Remembered voices are unavailable. You can still name this speaker for this meeting.")
                 case .noSample:

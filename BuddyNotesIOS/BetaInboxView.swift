@@ -260,7 +260,7 @@ struct PersonalTaskEditor: View {
                             .confirmationDialog("Delete this task?",isPresented:$confirmRemoval,titleVisibility:.visible) {
                                 Button("Delete task",role:.destructive) { commit(remove:true) }
                                 Button("Cancel",role:.cancel) {}
-                            } message: { Text("Your transcript will stay in Buddy.") }
+                            } message: { Text("Your transcript will stay in Ledger.") }
                     } footer: {
                         Text("Edits here won’t change calendar events or reminders you already saved.")
                     }

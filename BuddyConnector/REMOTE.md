@@ -1,4 +1,4 @@
-# Connect Buddy Notes to an MCP app
+# Connect Ledger to an MCP app
 
 The iPhone supplies a copy of all saved meetings, including future meetings. The Mac serves the most recent successful sync. The phone receives approved status edits the next time it syncs. Audio stays out of the connector. Titles, summaries, action text, speaker labels and transcripts can contain private speech. Only connect a client you trust with the fields you choose.
 
@@ -31,7 +31,7 @@ uv run --frozen --offline python -B remote.py --origin "$origin" --pair-file "$s
 
 ## Pair the phone once
 
-1. The new private JSON file at `$stage` contains `server` and a one-time `code`. Use the phone’s private pairing import or enter those values in Buddy Notes. Keep the file and any pairing QR private. The QR payload format is `buddynotes://connect?server=<encoded-origin>&code=<one-use-code>`. A code expires in ten minutes and can pair just one device. Starting with a new staging filename before pairing invalidates the previous code.
+1. The new private JSON file at `$stage` contains `server` and a one-time `code`. Use the phone’s private pairing import or enter those values in Ledger. Keep the file and any pairing QR private. The QR payload format is `buddynotes://connect?server=<encoded-origin>&code=<one-use-code>`. A code expires in ten minutes and can pair just one device. Starting with a new staging filename before pairing invalidates the previous code.
 2. Approve library sync on the phone. Its device credential is separate from every OAuth token. Never paste a device credential, pairing link or approval code into an AI chat.
 3. After pairing, restart the service without `--pair-file`. The same database retains the phone and client grants.
 
@@ -44,7 +44,7 @@ uv run --frozen --offline python -B remote.py --origin "$origin"
 1. In an app supporting remote MCP, use **Streamable HTTP** with `https://YOUR-HOST/mcp` and OAuth. The client discovers the authorization server and registers itself. Registration alone gives no access.
 2. In the consent window check the exact callback address. An app supplies its own display name. All grants include meeting IDs, titles, dates, search within permitted fields and an update feed.
 3. Choose which fields it may read. Leave **Change action statuses** unchecked for read-only use. For all eight tools, allow summaries, transcripts and actions, then explicitly check **Change action statuses**. Editing also requires permission to read actions.
-4. Request a fresh eight-digit code on your paired phone. Enter it on the Buddy Notes consent page and choose **Allow selected access**. The code expires after five minutes or five wrong attempts. A newer code cancels the previous one.
+4. Request a fresh eight-digit code on your paired phone. Enter it on the Ledger consent page and choose **Allow selected access**. The code expires after five minutes or five wrong attempts. A newer code cancels the previous one.
 5. Try asking “List my saved meetings. Find the launch decision and cite the original transcript lines.” To test an edit, ask the client to list actions first and change one confirmed item by ID. Check the next sync on the phone.
 
 **Muse compatibility target.** The default HTTPS callback is exactly `https://agent.meta.ai/api/hatch/oauth/callback`. The service supports public DCR clients with `token_endpoint_auth_method=none`, PKCE S256 and the `mcp` scope. The callback and scope follow [a community integration report](https://github.com/koala73/worldmonitor/issues/9527) and [its related change](https://github.com/koala73/worldmonitor/pull/9532). Tests simulate that request shape locally. They do not establish that a particular Muse or WhatsApp account offers the connector or that Meta completed a live connection.

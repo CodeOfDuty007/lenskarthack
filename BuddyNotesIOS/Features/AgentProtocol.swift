@@ -55,7 +55,7 @@ enum AgentProtocol {
             case .conflict: return "A task changed in two places. Review the task on your phone before resolving the conflict."
             case .busy: return "Please try again shortly."
             case .unavailable: return "The connector is unavailable. Check its address and try again."
-            case .connection: return "Can’t reach the connector. Your notes are saved here. Sync will retry when Buddy Notes is open."
+            case .connection: return "Can’t reach the connector. Your notes are saved here. Sync will retry when Ledger is open."
             case .record: return "Some meetings could not be read. Unlock the phone and sync again."
             case .storage: return "Couldn’t access the saved connection. Unlock the phone and try again."
             case .oversized: return "Your library exceeds the connector’s size limit. Newer changes are still on your phone."

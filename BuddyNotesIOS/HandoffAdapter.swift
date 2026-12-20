@@ -112,8 +112,8 @@ final class HandoffAdapter {
             } else {
                 product.fail(id, reason: messages.first.map { $0 + ". No speech could be recovered." }
                              ?? (source.configurationID.contains("-file-")
-                                ? "No clear speech was found in this file. Check Buddy’s Settings → Language, then import again or choose another recording."
-                                : "No clear speech was found. Check Buddy’s Settings → Language and try recording closer to the microphone."))
+                                ? "No clear speech was found in this file. Check Ledger’s Settings → Language, then import again or choose another recording."
+                                : "No clear speech was found. Check Ledger’s Settings → Language and try recording closer to the microphone."))
             }
             return
         }
@@ -260,7 +260,7 @@ final class HandoffAdapter {
         switch failure {
         case .microphonePermissionRequired, .microphoneDenied: return "Allow microphone access in Settings to record."
         case .microphoneUnavailable, .captureFailed: return "The microphone stopped recording."
-        case .missingAsset, .invalidAsset: return "A required speech model couldn’t load. Update Buddy without deleting the app."
+        case .missingAsset, .invalidAsset: return "A required speech model couldn’t load. Update Ledger without deleting the app."
         case .recognitionFailed: return "Final transcription failed."
         case .attributionFailed: return "Speaker identification failed."
         case .duplicateStart: return "A recording is already in progress."

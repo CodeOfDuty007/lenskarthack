@@ -1,4 +1,4 @@
-"""Opt-in Buddy Notes phone and OAuth MCP service. Listens only on 127.0.0.1."""
+"""Opt-in Ledger phone and OAuth MCP service. Listens only on 127.0.0.1."""
 from __future__ import annotations
 
 import argparse
@@ -236,7 +236,7 @@ def build_app(service: Service, redirects=(), *, registration_enabled=True):
 def main():
     import uvicorn
     os.umask(0o077)
-    parser = argparse.ArgumentParser(description="Buddy Notes phone sync and OAuth MCP on IPv4 loopback only")
+    parser = argparse.ArgumentParser(description="Ledger phone sync and OAuth MCP on IPv4 loopback only")
     parser.add_argument("--origin", required=True, help="Public HTTPS origin, or HTTP loopback for tests")
     parser.add_argument("--port", type=int, default=8766, help="127.0.0.1 listener port")
     parser.add_argument("--db", type=Path, default=DEFAULT_DB, help="Private dedicated service database")

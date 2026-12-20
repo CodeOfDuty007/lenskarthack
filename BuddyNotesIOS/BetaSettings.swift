@@ -281,7 +281,7 @@ struct BetaSettingsView: View {
                     NavigationLink {
                         BetaExternal(model:model)
                     } label: {
-                        Label("Ask Buddy",systemImage:"bubble.left.and.text.bubble.right")
+                        Label("Ask Ledger",systemImage:"bubble.left.and.text.bubble.right")
                     }.accessibilityIdentifier("buddy.ask")
                     NavigationLink { AgentSettingsView(model:model) } label: {
                         Label("Connected apps", systemImage:"point.3.connected.trianglepath.dotted")
@@ -290,7 +290,7 @@ struct BetaSettingsView: View {
                         Label("ChatGPT",systemImage:"person.crop.circle")
                     }
                 } header: { Text("Meeting assistant") } footer: {
-                    Text("Ask Buddy searches your meetings with a connected ChatGPT account. Recording and notes work offline.")
+                    Text("Ask Ledger searches your meetings with a connected ChatGPT account. Recording and notes work offline.")
                 }.listRowBackground(settingsSurface)
                 Section {
                     VoiceSettingsLink()

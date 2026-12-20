@@ -186,7 +186,7 @@ def transaction(path: Path, *, create=False, writing=False):
         else:
             db.execute("BEGIN IMMEDIATE" if writing else "BEGIN")
             if db.execute("PRAGMA application_id").fetchone()[0] != APP_ID or db.execute("PRAGMA user_version").fetchone()[0] != 2:
-                raise Rejected("This file is not a supported Buddy Notes connector database.")
+                raise Rejected("This file is not a supported Ledger connector database.")
         yield db
         db.commit()
     finally:

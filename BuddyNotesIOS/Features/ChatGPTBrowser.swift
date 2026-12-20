@@ -97,7 +97,7 @@ final class PlanBrowser: NSObject, ASWebAuthenticationPresentationContextProvidi
                 do {
                     let paired = try attempt.callback(String(parts[1]))
                     let result = Result(client:paired.client, code:paired.code, attempt:attempt)
-                    let page = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\nReturn to Buddy Notes to finish signing in."
+                    let page = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\nReturn to Ledger to finish signing in."
                     connection.send(content:Data(page.utf8),completion:.contentProcessed { [weak self] _ in
                         Task { @MainActor in self?.end(.success(result)) }
                     })
@@ -153,7 +153,7 @@ struct PlanConnectView: View {
                     }
                     Link("Manage usage",destination:PlanFlow.usage)
                 } header: { Text("Using ChatGPT plan") } footer: {
-                    Text("Ask Buddy sends your question and relevant meeting text to OpenAI. Recordings and automatic notes run on your iPhone.")
+                    Text("Ask Ledger sends your question and relevant meeting text to OpenAI. Recordings and automatic notes run on your iPhone.")
                 }
             }
             Section {
@@ -187,7 +187,7 @@ struct PlanConnectView: View {
             } header: { Text(account.current == nil ? "Use your ChatGPT plan" : "Accounts") }
             footer: {
                 if account.current == nil {
-                    Text("Use your ChatGPT plan or available credits for eligible Ask Buddy questions. Sign-in is optional. Buddy doesn’t read your ChatGPT conversations.")
+                    Text("Use your ChatGPT plan or available credits for eligible Ask Ledger questions. Sign-in is optional. Ledger doesn’t read your ChatGPT conversations.")
                 }
             }
             if let issue = account.problem {
@@ -203,7 +203,7 @@ struct PlanConnectView: View {
         .alert("You’re using your ChatGPT plan",isPresented:$account.welcome) {
             Button("Got it") { account.acknowledge() }
         } message: {
-            Text("Eligible Ask Buddy requests use your ChatGPT plan. You can manage usage in ChatGPT settings.")
+            Text("Eligible Ask Ledger requests use your ChatGPT plan. You can manage usage in ChatGPT settings.")
         }
         .tint(.primary).preferredColorScheme(.dark)
     }

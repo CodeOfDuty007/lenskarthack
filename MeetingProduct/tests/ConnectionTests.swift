@@ -218,7 +218,7 @@ import CryptoKit
         check(url.scheme == "https" && url.host == "auth.openai.com" && url.path == "/api/accounts/authorize" &&
               fields["redirect_uri"] == "http://127.0.0.1:32100/auth/callback" && fields["resource"] == PlanFlow.resource,
               "Authorization origin and loopback callback")
-        check(fields["client_id"] == PlanFlow.firstClient && fields["agent_name_hint"] == "Buddy Notes" &&
+        check(fields["client_id"] == PlanFlow.firstClient && fields["agent_name_hint"] == "Ledger" &&
               fields["id_token_hint"] == nil && fields["code_challenge_method"] == "S256" &&
               fields["code_challenge"] == challenge && !url.absoluteString.contains(attempt.verifier), "PKCE challenge and first sign-in")
         let secrets = [attempt.state,attempt.nonce,attempt.verifier]

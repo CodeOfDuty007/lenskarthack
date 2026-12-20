@@ -259,7 +259,7 @@ private enum JoinedSpeech {
             case .segmentation: name = "speaker segmentation"
             case .embedding: name = "voice comparison"
             }
-            return "The local \(name) model is missing or invalid. Update Buddy without deleting the app."
+            return "The local \(name) model is missing or invalid. Update Ledger without deleting the app."
         case .recognitionFailed:
             return "Local transcription is unavailable. Check the recorder again."
         case .attributionFailed:

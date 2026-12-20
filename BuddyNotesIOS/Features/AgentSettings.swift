@@ -80,7 +80,7 @@ struct AgentSettingsView:View {
         Section {
             Label("Your meetings in your assistant",systemImage:"point.3.connected.trianglepath.dotted")
                 .font(.headline)
-            Text("An assistant with MCP can search across meetings, read the original words and update tasks. Connect a Buddy Notes server to get started.")
+            Text("An assistant with MCP can search across meetings, read the original words and update tasks. Connect a Ledger server to get started.")
                 .font(.subheadline).foregroundStyle(.secondary)
         }
         Section {
@@ -117,7 +117,7 @@ struct AgentSettingsView:View {
                     }.buttonStyle(.plain).accessibilityLabel("Sync now")
                 }
             }
-        } footer: { Text("Sync runs while Buddy Notes is open. Apps can use the most recent synced copy between updates.") }
+        } footer: { Text("Sync runs while Ledger is open. Apps can use the most recent synced copy between updates.") }
         if !link.clients.isEmpty {
             Section("Apps with access") {
                 ForEach(link.clients) { client in
@@ -154,7 +154,7 @@ struct AgentSettingsView:View {
                 }
             }
         } header: { Text("Add another app") } footer: {
-            Text("In your assistant, add this URL as a custom MCP connector with OAuth. Enter the one-time code on the Buddy Notes approval page. Never send the code in a chat. Enable task status changes there if you want them.")
+            Text("In your assistant, add this URL as a custom MCP connector with OAuth. Enter the one-time code on the Ledger approval page. Never send the code in a chat. Enable task status changes there if you want them.")
         }
     }
     private func access(_ scopes:[String]) -> String {

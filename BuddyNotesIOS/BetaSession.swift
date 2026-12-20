@@ -174,9 +174,9 @@ private struct FinishingLibrary: View {
         return recorder.isPartial ? "Review recording" : "Meeting ready"
     }
     private var detail: String {
-        if recorder.hasPendingSave { return "Open to review. Keep Buddy open until saved." }
+        if recorder.hasPendingSave { return "Open to review. Keep Ledger open until saved." }
         if recorder.savingLiveTranscript {
-            return "Keep Buddy open until it’s saved."
+            return "Keep Ledger open until it’s saved."
         }
         if canRead { return headline }
         if ready { return "View summary and transcript" }
@@ -194,12 +194,12 @@ private struct FinishingLibrary: View {
                     .font(.subheadline.weight(.semibold))
                 if recorder.savingLiveTranscript && canRead {
                     ViewThatFits(in: .horizontal) {
-                        Text(headline + " · Keep Buddy open").fixedSize()
+                        Text(headline + " · Keep Ledger open").fixedSize()
                         Text(headline + " · Keep open").fixedSize()
                         Text(headline + "\n" + detail).fixedSize(horizontal: false, vertical: true)
                     }
                     .font(.footnote).foregroundStyle(.secondary)
-                    .accessibilityLabel(headline + ". Keep Buddy open until the transcript is saved.")
+                    .accessibilityLabel(headline + ". Keep Ledger open until the transcript is saved.")
                 } else {
                     Text(detail)
                         .font(.footnote).foregroundStyle(.secondary)
@@ -341,8 +341,8 @@ struct EarlyReadingView: View {
                             ProgressView().controlSize(.small).accessibilityHidden(true)
                             Text(recorder.readingThroughMS > 0
                                 ? "Transcribed through \(MeetingPresentation.clock(Double(recorder.readingThroughMS) / 1_000)). More text will appear here."
-                                : (recorder.savingLiveTranscript ? "Checking speakers. Keep Buddy open until it’s saved." :
-                                   "You can read along while Buddy checks the speakers and notes."))
+                                : (recorder.savingLiveTranscript ? "Checking speakers. Keep Ledger open until it’s saved." :
+                                   "You can read along while Ledger checks the speakers and notes."))
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)

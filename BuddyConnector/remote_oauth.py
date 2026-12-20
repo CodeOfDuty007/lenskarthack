@@ -103,7 +103,7 @@ class OAuth:
         metadata.authorization_response_iss_parameter_supported = True
         # The SDK serves the path-specific PRM. Also support root discovery.
         resource = ProtectedResourceMetadata(resource=self.settings.resource_server_url,
-            authorization_servers=[self.settings.issuer_url], scopes_supported=["mcp"], resource_name="Buddy Notes")
+            authorization_servers=[self.settings.issuer_url], scopes_supported=["mcp"], resource_name="Ledger")
         self.routes = [
             Route("/.well-known/oauth-authorization-server", MetadataHandler(metadata).handle),
             Route("/.well-known/oauth-protected-resource", ProtectedResourceMetadataHandler(resource).handle),
@@ -207,7 +207,7 @@ class OAuth:
                                     "Go back to update your choices.", 400)
             state = db.execute("SELECT * FROM remote_state").fetchone()
             if not state["approval_hash"] or state["approval_until"] <= now() or state["attempts"] < 1:
-                return HTMLResponse("Request a new code in Buddy Notes, then return and try again.", 403)
+                return HTMLResponse("Request a new code in Ledger, then return and try again.", 403)
             if not hmac.compare_digest(state["approval_hash"], digest(fields.get("code", ""))):
                 db.execute("UPDATE remote_state SET attempts=attempts-1")
                 return HTMLResponse("That code did not match. Go back and check the latest code on your phone.", 403)
@@ -375,7 +375,7 @@ def consent_page(name, callback, offered, csrf):
     return f"""<!doctype html>
 <html lang="en"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Connect an app to Buddy Notes</title>
+<title>Connect an app to Ledger</title>
 <style>
 :root{{font:17px/1.45 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;color:#182927;background:#f3f6f4}}
 body{{margin:0}} main{{box-sizing:border-box;width:min(100%,33rem);margin:0 auto;padding:2rem 1.25rem}}
@@ -392,7 +392,7 @@ button{{font:inherit;font-weight:650;cursor:pointer;margin-top:.85rem;padding:.8
 border:none;color:white;background:#115f49;width:100%}}button[value=deny]{{background:transparent;color:#225448}}
 :focus-visible{{outline:3px solid #1e6ed9;outline-offset:3px}}
 </style></head><body><main>
-<header>Buddy Notes</header><h1>Connect this app?</h1>
+<header>Ledger</header><h1>Connect this app?</h1>
 <section><small>App name supplied by the requester</small><bdi>{escape(name)}</bdi>
 <p><small>Access will return to</small><strong>{escape(urlsplit(callback).netloc)}</strong></p>
 <code>{escape(callback)}</code></section>
@@ -404,7 +404,7 @@ border:none;color:white;background:#115f49;width:100%}}button[value=deny]{{backg
 <label for="code"><strong>8-digit approval code</strong></label>
 <input type="text" name="code" id="code" inputmode="numeric" autocomplete="one-time-code"
        pattern="[0-9]{{8}}" maxlength="8" required aria-describedby="help">
-<p class="hint" id="help">Get a fresh code in Buddy Notes on your iPhone. It expires in 5 minutes.
+<p class="hint" id="help">Get a fresh code in Ledger on your iPhone. It expires in 5 minutes.
 Enter it only here. You can revoke access from your phone.</p>
 <button name="decision" value="allow">Allow selected access</button>
 <button name="decision" value="deny" formnovalidate>Cancel</button></form>

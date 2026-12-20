@@ -35,7 +35,7 @@ struct BetaExternal: View {
                 VStack(alignment:.leading,spacing:16) {
                     Image(systemName:"text.bubble").font(.title2)
                     Text("Ask about all your meetings").font(.title2.weight(.semibold))
-                    Text("Ask Buddy uses your ChatGPT plan to answer questions from your notes, transcripts and tasks. To ask in another app, use the meeting connection in Settings.")
+                    Text("Ask Ledger uses your ChatGPT plan to answer questions from your notes, transcripts and tasks. To ask in another app, use the meeting connection in Settings.")
                         .font(.body).foregroundStyle(.secondary)
                     if let issue = account.problem { Text(issue).font(.callout).foregroundStyle(.secondary) }
                     if account.busy { ProgressView() }
@@ -133,7 +133,7 @@ struct BetaExternal: View {
             }.padding(.horizontal,16).padding(.bottom,10)
             }
         }
-        .navigationTitle("Ask Buddy").navigationBarTitleDisplayMode(.inline)
+        .navigationTitle("Ask Ledger").navigationBarTitleDisplayMode(.inline)
         .preferredColorScheme(.dark).tint(.white).privacySensitive()
         .task { if account.current != nil && account.models.isEmpty { await account.refreshModels() } }
         .onDisappear { pending?.cancel(); pending = nil }

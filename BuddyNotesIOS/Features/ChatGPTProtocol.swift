@@ -10,7 +10,7 @@ enum PlanIssue: LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case .cancelled: return "Sign-in was cancelled."
-        case .callback: return "The browser couldn’t return to Buddy Notes. Please start sign-in again."
+        case .callback: return "The browser couldn’t return to Ledger. Please start sign-in again."
         case .identity: return "We couldn't verify this ChatGPT account. Try signing in again."
         case .permission: return "ChatGPT plan access wasn’t granted. Check your permissions in ChatGPT."
         case .secureStorage: return "Unlock this device to access your saved sign-in."
@@ -89,7 +89,7 @@ enum PlanFlow {
             if let previous {
                 args["id_token_hint"] = hint
                 args["login_hint"] = previous.email
-            } else { args["agent_name_hint"] = "Buddy Notes" }
+            } else { args["agent_name_hint"] = "Ledger" }
             guard let url = URL(string:issuer + "/api/accounts/authorize?" + form(args)) else { throw PlanIssue.callback }
             return url
         }
