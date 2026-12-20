@@ -221,13 +221,38 @@ On one native Mac trace, 114 repeated tokens appeared between anchors 330 ms apa
 
 Each matched word needs the same two neighbors, a compatible start time within three seconds and an unused occurrence in the first read. At least 70% of the longer word count must match. Each 30-second interval with at least ten usable original words needs some support. Disagreements and the edges of deletions stay marked for review. Failure to corroborate the new reading preserves the initial partial result. These checks can still miss an omission or an error common to both decodes.
 
-A 23-minute recording intermittently produced 4,197 words, no speaker attribution and no notes. The initial failure was observed once. Its cause is unconfirmed. In a controlled replay with the same incomplete result as input, the three fresh sections produced 4,248 words. The comparison marked 533 words for wording review. Speaker processing yielded six anonymous labels across 100 turns. The combined recovery pass added 183 seconds on the Mac, including 115 seconds for speaker separation. Neither the number of real participants nor the transcript accuracy was independently labeled. The device cost is unknown.
+A 23-minute recording intermittently produced 4,197 words, no speaker attribution and no notes. A later full import also triggered recovery. Its cause is unconfirmed. In a controlled replay with the same incomplete result as input, the three fresh sections produced 4,248 words. The comparison marked 533 words for wording review. Speaker processing yielded six anonymous labels across 100 turns. The combined recovery pass added 183 seconds on the Mac, including 115 seconds for speaker separation. Neither the number of real participants nor the transcript accuracy was independently labeled. The device cost is unknown.
 
 **Stopping work.** Whisper now checks cancellation before entering the next encoder call. In four paired native Mac runs with a cancellation at the first progress callback, median time to return fell from 634 ms to 0.041 ms. This result covers one particular cancellation point. Speaker separation can still finish an in-flight native call.
 
 **Task evidence.** A draft started from a transcript can show the surrounding conversation and change its source without discarding the entered title or date. The picker requires the same meeting and revision. Saved tasks and suggestions keep their own edit rules.
 
 Two proposals were rejected. Ranking up to three extra quotes per meeting selected 42 lines across 35 AMI transcripts. Five lines intersected the sources of ten of 71 human action references. The rule also highlighted a withdrawn plan in a separate multilingual exercise. A second proposal would have cleared overlap warnings on apparently isolated sentences. Alternate AMI decodes exposed incorrect speaker assignments. In scripted examples, separating a quote from its setup promoted a practice sentence to an assigned task. Both failures are reasons to keep the surrounding conversation available.
+
+## Short recordings and longer gaps in build 34
+
+**Opening a short recording.** The first screen favors substantive notes, a linked excerpt or an actionable review suggestion. If a task suggestion is the entire recording, the sentence appears once, alongside a link to its source. A recording without enough material for notes opens directly to its transcript. The app can display 6–32 very short, mostly unassigned turns as continuous text, keeping each word in order. **Show all turns** restores the timeline. Overlap, gaps, edits, named voices and selected sources keep the normal timeline. The reading never changes a stored speaker, evidence link or task.
+
+A native Mac check opened 12 copies of older records twice. Eleven were complete and one was partial. Seven older records with unavailable summaries displayed either linked excerpts (five) or a single verbatim task suggestion requiring review (two). One other recording with 14 fragments opened on the continuous transcript. All 12 input files stayed identical. This exercise measured presentation of saved evidence. No newly generated summaries were counted here.
+
+**Sparse speech.** Automatic and English can check a suspicious run of four to nine timed words spanning more than 30 and at most 45 seconds. One untimed word may also separate two clusters of two or three stretched words over 18–45 seconds. A check requires varying energy in the audio and enough context on each side. Each reread stays within its processing section and lasts at most 59 seconds including context. It shares the existing budget of one attempt per full five minutes in that section, with a minimum of one. The additional read skips Low Power Mode and serious thermal pressure on iPhone.
+
+Replacing speech still requires unique matching four-word phrases on both sides, compatible clocks and strong word confidence. A failed or skipped extended read marks the suspect words for review and keeps the original text and timestamps. A successful read marks the new words for review as well. No automatic action should depend on unresolved wording.
+
+For a controlled comparison I kept the same audio and removed words in four places per AMI transcript. The artificial errors are larger than usual so that a short sequence of words would span much of a decoder window. The earlier and revised readers saw exactly the same damaged transcript. The second set was held back until the revised rule was fixed.
+
+| AMI inputs | Reference words | Word edits with previous check | Word edits with extended check | Change in word count |
+| --- | ---: | ---: | ---: | ---: |
+| ES2003b, ES2006a, IS1009a | 10,605 | 3,686 | 3,476 | +207 |
+| ES2010a, IS1001d, TS3012a | 5,098 | 2,224 | 2,168 | +53 |
+
+ES2003b and IS1001d improved. The other four kept their wording. In the intact controls all six retained the same words and 4,508 total word edits. This is a recovery test on specific timing failures. It cannot establish a reduction of 266 errors in ordinary use.
+
+On a separate natural 7.5-minute input, the first read assigned just six words to 33.62 seconds of varying audio. A 53.62-second check took 2.36 seconds on the Mac. A weak join prevented replacement. Replaying those tokens with the original audio through the speaker and review stages preserved all 1,320 words, IDs and timings, and isolated just the six suspect words in a turn marked for a wording check. The correct words for that passage remain unknown.
+
+**Full import.** A separate fresh run of the 23-minute example from build 33 triggered the independent recovery step without fault injection. On Mac the full pipeline took 333 seconds including about 223 for recognition and 109 for speakers. It returned 4,251 words across 100 turns and six anonymous speaker labels. Counts varied across reads of this audio. A full run with no independent reference cannot confirm the words or labels.
+
+**Notes.** A mixed set of 16 native Mac replays included personal speech, a manually prepared passage, synthetic English and Hindi exchanges and longer stress inputs. All 16 completed the local notes path. In the final run, 13 also returned an overview accepted by the source checks. This varies across model runs. Passing those checks does not prove that the overview captured the main decision.
 
 ## Device checks before release
 

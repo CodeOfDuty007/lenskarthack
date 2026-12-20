@@ -276,6 +276,90 @@ struct SparseSpeechRecoveryTests {
         }
     }
 
+    private static let extendedRight = phrase("Next comes the rehearsal", from: 49_000, step: 500)
+    private static let restored = phrase((0..<70).map { "term\($0)" }.joined(separator: " "),
+                                          from: 14_000, step: 500)
+    private static let extendedRetry = left + restored + extendedRight
+    private static func stalled(fillers: Int) -> [RecognizedToken] {
+        var center = phrase("can we do it then", from: 14_000, step: 7_000)
+        let filler = RecognizedToken(text: "um", timing: .unknown)
+        center.insert(contentsOf: Array(repeating: filler, count: fillers), at: 3)
+        return left + center + extendedRight
+    }
+
+    @Test func restoresThirtyFiveSecondsOnlyWithStrongAnchors() async throws {
+        let audio = Self.varying(64)
+        for fillers in 0...1 {
+            let input = Self.stalled(fillers: fillers)
+            let result = try await RepetitionRecovery.recover(input, samples: audio, offsetMS: 0,
+                                                              language: .automatic) { frames, offset, mode, strict in
+                #expect(frames.indices == 64_000..<944_000)
+                #expect(offset == 4_000 && strict && mode == .automatic)
+                return Self.extendedRetry
+            }
+            #expect(result.map(\.text) == Self.extendedRetry.map(\.text))
+            #expect(Array(result.prefix(4)) == Self.left && Array(result.suffix(4)) == Self.extendedRight)
+            #expect(result.indices.filter { result[$0].uncertainWording == true } == Array(4..<74))
+        }
+    }
+
+    @Test func rejectsAnUncertainJoinWithoutChangingAnyOriginalWordOrTime() async throws {
+        let audio = Self.varying(64)
+        let input = Self.stalled(fillers: 1)
+        var flagged = input
+        for k in 4..<10 { flagged[k].uncertainWording = true }
+        for trial in 0...2 {
+            let output = try await RepetitionRecovery.recover(input, samples: audio, offsetMS: 0,
+                                                              language: .english) { _, _, _, _ in
+                if trial == 0 { throw SpeechFailure.recognitionFailed }
+                var weak = Self.extendedRetry
+                if trial == 1 { weak[1].text = "something" }
+                else { weak[56].uncertainWording = true }
+                return weak
+            }
+            #expect(output == flagged)
+        }
+        do {
+            _ = try await RepetitionRecovery.recover(input, samples: audio, offsetMS: 0,
+                                                        language: .english) { _, _, _, _ in throw CancellationError() }
+            Issue.record("Never publish an extended reread after cancellation")
+        } catch is CancellationError {}
+    }
+
+    @Test func skipsLongChecksOnLowPowerOrThermalPressureButStillWarns() async throws {
+        let input = Self.stalled(fillers: 1)
+        var flagged = input
+        for k in 4..<10 { flagged[k].uncertainWording = true }
+        let output = try await SparseSpeechRecovery.recover(input, samples: Self.varying(64), offsetMS: 0,
+                                                            language: .automatic, page: nil,
+                                                            allowExtension: { false }) { _, _, _, _ in
+            Issue.record("This budget excludes long rereads")
+            return []
+        }
+        #expect(output == flagged)
+    }
+
+    @Test func skipsAmbiguousTooLongSilentAndPageEdgeSpans() async throws {
+        let silence = [Float](repeating: 0, count: 70 * 16_000)
+        let audio = Self.varying(70)
+        let input = Self.stalled(fillers: 1)
+        let tooLong = Self.left + Self.phrase("over the time limit now", from: 14_000, step: 9_100) +
+            Self.phrase("Next comes the rehearsal", from: 59_500, step: 500)
+        let cases: [([RecognizedToken], [Float], WhisperLanguage, Range<Int>?)] = [
+            (Self.stalled(fillers: 2), audio, .automatic, nil), (tooLong, audio, .automatic, nil),
+            (input, silence, .english, nil), (input, audio, .hinglish, nil),
+            (input, audio, .automatic, 0..<40_000 * 16), (input, audio, .hindi, nil)
+        ]
+        for (words, pcm, mode, page) in cases {
+            let result = try await RepetitionRecovery.recover(words, samples: pcm, offsetMS: 0,
+                                                              language: mode, page: page) { _, _, _, _ in
+                Issue.record("No reread expected here")
+                return []
+            }
+            #expect(result == words)
+        }
+    }
+
     @Test func weakEdgesMayBeDiscardedButEveryKeptWordMustPass() {
         func replace(_ tokens: [RecognizedToken]) -> [RecognizedToken]? {
             SparseSpeechRecovery.replacement(in: Self.original, run: Self.run,

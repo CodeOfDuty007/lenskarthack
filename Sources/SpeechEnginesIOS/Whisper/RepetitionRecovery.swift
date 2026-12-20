@@ -361,6 +361,7 @@ enum SparseSpeechRecovery {
 
     static func recover(_ words: [RecognizedToken], samples: [Float], offsetMS: Int,
                         language: WhisperLanguage, page: Range<Int>?,
+                        allowExtension: @Sendable () -> Bool = { allowExtendedRead() },
                         decode: HindiRecognition.Decode) async throws -> [RecognizedToken] {
         guard language == .automatic || language == .english, words.count >= 12,
               samples.count >= 12 * 16_000, offsetMS >= 0, offsetMS <= Int.max - samples.count / 16
@@ -389,37 +390,87 @@ enum SparseSpeechRecovery {
                 end = next
                 cursor += 1
             }
-            guard cursor - i >= 4, i - kept >= anchorCount, words.count - cursor >= anchorCount,
-                  (12_000...30_000).contains(end - start) else { continue }
-            let left = start - min(paddingMS, start - pageStart)
-            let right = end + min(paddingMS, pageEnd - end)
+            // A decoder can also stretch a handful of words over a whole
+            // window, with one untimed filler in the middle. Do not consume
+            // either side if it is already eligible for the ordinary check.
+            let ordinary = cursor - i >= 4 && (12_000...30_000).contains(end - start)
+            if !ordinary {
+                let firstCount = cursor - i
+                if (2...3).contains(firstCount), cursor + 2 < words.count,
+                   words[cursor].timing == .unknown, words[cursor].startMS == nil,
+                   words[cursor].endMS == nil, let previous = words[cursor-1].startMS,
+                   end - previous >= 2_500, slow(words[cursor+1]),
+                   let nextStart = words[cursor+1].startMS, let nextEnd = words[cursor+1].endMS,
+                   nextStart >= end, nextStart - end <= 1_600, nextEnd - nextStart >= 2_500 {
+                    var limit = cursor + 2, tail = nextEnd
+                    while limit < words.count, limit - cursor <= 4, slow(words[limit]),
+                          let a = words[limit].startMS, let b = words[limit].endMS,
+                          a >= tail, a - tail <= 1_600 {
+                        tail = b
+                        limit += 1
+                    }
+                    guard (2...3).contains(limit - cursor - 1), (18_000...45_000).contains(tail - start)
+                    else { continue }
+                    end = tail
+                    cursor = limit
+                } else {
+                    guard (4...9).contains(firstCount), (30_001...45_000).contains(end - start)
+                    else { continue }
+                }
+            }
+            guard i - kept >= anchorCount, words.count - cursor >= anchorCount else { continue }
+            let context = ordinary ? paddingMS : min(10_000, (59_000 - (end-start)) / 2)
+            let left = start - min(context, start - pageStart)
+            let right = end + min(context, pageEnd - end)
             guard left >= lastRead, speechEnergy(samples, in: ((start - offsetMS) * 16)..<((end - offsetMS) * 16))
             else { continue }
             budget -= 1
             lastRead = right
             try Task.checkCancellation()
             let audio = samples[((left - offsetMS) * 16)..<((right - offsetMS) * 16)]
-            let retry: [RecognizedToken]
-            do {
-                // checkGap also checks per-segment no-speech and token confidence.
-                retry = try await decode(audio, left, language, true)
-            } catch {
-                try Task.checkCancellation()
-                if error is PartialRecognitionFailure || error is HindiRecognition.Repetition ||
-                    (error as? SpeechFailure) == .recognitionFailed { continue }
-                throw error
+            var candidate: (range: Range<Int>, words: [RecognizedToken])?
+            if ordinary || allowExtension() {
+                do {
+                    // checkGap also checks per-segment no-speech and token confidence.
+                    let retry = try await decode(audio, left, language, true)
+                    try Task.checkCancellation()
+                    candidate = replacement(in:words, run:i..<cursor, retry:retry, window:left..<right)
+                } catch {
+                    try Task.checkCancellation()
+                    guard error is PartialRecognitionFailure || error is HindiRecognition.Repetition ||
+                          (error as? SpeechFailure) == .recognitionFailed else { throw error }
+                }
             }
-            try Task.checkCancellation()
-            guard let fix = replacement(in: words, run: i..<cursor, retry: retry, window: left..<right),
-                  fix.range.lowerBound >= kept else { continue }
-            result.append(contentsOf: words[kept..<fix.range.lowerBound])
-            result.append(contentsOf: fix.words)
-            kept = fix.range.upperBound
+            if let fix = candidate, fix.range.lowerBound >= kept {
+                result.append(contentsOf: words[kept..<fix.range.lowerBound])
+                result.append(contentsOf: fix.words)
+                kept = fix.range.upperBound
+            } else if !ordinary {
+                // Preserve every original word, ID position and time. A
+                // failed check must not turn a very sparse span into a task.
+                result.append(contentsOf: words[kept..<i])
+                for var word in words[i..<cursor] {
+                    word.uncertainWording = true
+                    result.append(word)
+                }
+                kept = cursor
+            }
         }
         try Task.checkCancellation()
         guard kept > 0 else { return words }
         result.append(contentsOf: words[kept...])
         return result
+    }
+
+    /// Keep this additional pass out of Low Power Mode and hot sessions.
+    private static func allowExtendedRead() -> Bool {
+        #if os(iOS)
+        let device = ProcessInfo.processInfo
+        return !device.isLowPowerModeEnabled &&
+            device.thermalState.rawValue < ProcessInfo.ThermalState.serious.rawValue
+        #else
+        return true
+        #endif
     }
 
     // Screen out long pauses and steady noise before paying for inference.
@@ -443,7 +494,7 @@ enum SparseSpeechRecovery {
     static func replacement(in original: [RecognizedToken], run: Range<Int>, retry: [RecognizedToken],
                             window: Range<Int>) -> (range: Range<Int>, words: [RecognizedToken])? {
         guard run.lowerBound >= anchorCount, run.upperBound <= original.count - anchorCount,
-              !run.isEmpty, window.lowerBound >= 0, (12_000...41_000).contains(window.count),
+              !run.isEmpty, window.lowerBound >= 0, (12_000...59_000).contains(window.count),
               (24...260).contains(retry.count), !HindiRecognition.repeated(retry) else { return nil }
         let trim = CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters)
         func key(_ token: RecognizedToken) -> String { token.text.lowercased().trimmingCharacters(in: trim) }

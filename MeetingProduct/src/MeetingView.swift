@@ -11,6 +11,76 @@ enum MeetingPresentation {
         case dropped = "Dropped"
     }
 
+    /// Never land on an empty summary. When a short, complete recording
+    /// only has a disputed follow-up, keep the original line in view.
+    /// This state is not a generated overview or an additional source.
+    enum SummaryStart: Equatable { case notes, singleLine, reviewLine, transcript }
+
+    static func summaryStart(_ summary: MeetingSummary?, lines: [ReviewLine], speakerIDs: [String],
+                             partial: Bool, hasPassages: Bool, hasPersonalTasks: @autoclosure () -> Bool) -> SummaryStart {
+        guard !partial else { return .transcript }
+        if hasPassages || summary?.plainOverview != nil { return .notes }
+        let entries = summary?.items ?? []
+        var hasSuggestion = false
+        for entry in entries {
+            if group(entry, in:lines, speakerIDs:speakerIDs, partial:false) != .review { return .notes }
+            if taskLike(entry), entry.text.split(maxSplits:1, whereSeparator:\.isWhitespace).count > 1 {
+                hasSuggestion = true
+            }
+        }
+        if lines.count == 1, let line = lines.first, !line.id.isEmpty,
+           line.text.utf8.count <= 1_120, line.text.count <= 280,
+           line.text.contains(where:{ $0.isLetter || $0.isNumber }) {
+            let trimmed = line.text.trimmingCharacters(in:.whitespacesAndNewlines)
+            if !hasSuggestion || !entries.contains(where:{
+                taskLike($0) && $0.text.trimmingCharacters(in:.whitespacesAndNewlines) == trimmed
+            }) { return .singleLine }
+            if entries.count == 1, entries.first?.evidence == [1] { return .reviewLine }
+        }
+        return hasSuggestion || hasPersonalTasks() ? .notes : .transcript
+    }
+
+    /// A tiny recording can be split into one row per word. Offer one
+    /// continuous reading with no speaker claim. Never store that reading,
+    /// collapse a confirmed voice or feed it to notes or assignments.
+    static func shortReading(_ lines: [ReviewLine]) -> String? {
+        guard (6...32).contains(lines.count) else { return nil }
+        var text = "", short = 0, unclear = 0, count = 0
+        for line in lines {
+            guard !line.speakerConfirmed, !line.overlap, line.text.utf8.count <= 240 else { return nil }
+            let value = line.text.trimmingCharacters(in:.whitespacesAndNewlines)
+            let words = value.split(whereSeparator:\.isWhitespace).count
+            guard (1...6).contains(words) else { return nil }
+            count += words
+            if words <= 2 { short += 1 }
+            if line.voiceUnclear { unclear += 1 }
+            if !text.isEmpty, !value.allSatisfy(\.isPunctuation) {
+                text += text.last.map { ".?!।".contains($0) } == true ? "\n" : " "
+            }
+            text += value
+        }
+        guard short * 3 >= lines.count * 2, unclear * 2 >= lines.count,
+              count <= 55, text.count <= 320, text.contains(where:{ $0.isLetter || $0.isNumber })
+        else { return nil }
+        return text
+    }
+
+    /// The detail bar already shows when the meeting happened.
+    static func summaryHeading(_ item: MeetingListItem, lines: [ReviewLine]) -> String? {
+        let name = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return nil }
+        if name.contains(where: \.isNumber),
+           name == MeetingTopic.dateTitle(item.date, timeZone: item.timeZone) { return nil }
+        if lines.count == 1, let line = lines.first, line.text.utf8.count <= 1_120 {
+            let trim = CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters)
+            let reading = line.text.trimmingCharacters(in: trim)
+            if !reading.isEmpty, reading.caseInsensitiveCompare(name.trimmingCharacters(in: trim)) == .orderedSame {
+                return nil
+            }
+        }
+        return name
+    }
+
     // Labels contain no private readings. A gap in the final transcript is
     // distinct from an empty meeting and never introduces a new speaker.
     static func reviewHeading(_ category: String) -> String {
@@ -399,6 +469,7 @@ struct MeetingScreen: View {
     @FocusState private var searching: Bool
     @State private var page = Page.transcript
     @State private var reviewOnly = false
+    @State private var expandedReading = false
     @State private var editing: EditRequest?
     @State private var personalDraft: PersonalTaskDraft?
     @State private var sourceSelection: MeetingProduct.TranscriptSources?
@@ -436,6 +507,12 @@ struct MeetingScreen: View {
         Display.reviewRows(model.lines, entries: model.notesPanel?.items ?? [], speakers: labels)
     }
     private var notesReady: Bool { !(model.notesPanel?.citedRows?.isEmpty ?? true) }
+    private var summaryStart: Display.SummaryStart {
+        Display.summaryStart(model.notesPanel, lines:model.lines, speakerIDs:labels,
+                             partial:model.isPartial, hasPassages:!model.overviewPassages.isEmpty,
+                             hasPersonalTasks:!model.currentPersonalTasks.isEmpty)
+    }
+
     private var hasError: Bool { !model.alertText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
     private func name(_ id: String) -> String {
@@ -567,7 +644,8 @@ struct MeetingScreen: View {
             if phase == .done {
                 let focus = Display.citedTurnIDs(model.focusedRows, in: model.lines)
                 evidenceIDs = focus
-                page = focus.isEmpty && (!model.notesBusy || model.notesPanel != nil) && !model.isPartial
+                expandedReading = !focus.isEmpty
+                page = focus.isEmpty && (!model.notesBusy || model.notesPanel != nil) && summaryStart != .transcript
                     ? .summary : .transcript
                 followsInitialResults = !model.reviewing && !model.isPartial
             } else {
@@ -594,7 +672,8 @@ struct MeetingScreen: View {
             guard next != nil, results else { return }
             if page == .summary {
                 displayed("notes")
-            } else if followsInitialResults && transcriptShown && editing == nil && !comparingReadings {
+            } else if followsInitialResults && transcriptShown && editing == nil && !comparingReadings &&
+                        summaryStart != .transcript {
                 page = .summary
             }
         }
@@ -626,7 +705,8 @@ struct MeetingScreen: View {
                 guard page == .transcript, !model.lines.isEmpty else { return }
                 model.viewUpdated("transcript")
                 transcriptShown = true
-                if followsInitialResults, model.notesPanel != nil, editing == nil {
+                if followsInitialResults, model.notesPanel != nil, editing == nil, !comparingReadings,
+                   summaryStart != .transcript {
                     page = .summary
                 }
             } else if page == .summary, model.notesPanel != nil {
@@ -1635,23 +1715,75 @@ struct MeetingScreen: View {
         }
     }
 
+    // Never coalesce different voices into an unattributed quote. A
+    // single line is displayed verbatim, including any negation or caveat.
+    @ViewBuilder private var summaryContext: some View {
+        if !model.notesBusy {
+            switch summaryStart {
+            case .singleLine:
+                if let line = model.lines.first {
+                    Button { showSources([1],from:nil) } label: {
+                        VStack(alignment:.leading,spacing:10) {
+                            HStack(spacing:8) {
+                                Text("From the transcript").font(.subheadline.weight(.semibold))
+                                Spacer(minLength:4)
+                                if line.timingKnown { Text(Display.clock(line.start)).monospacedDigit() }
+                                Image(systemName:"arrow.up.right").accessibilityHidden(true)
+                            }
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(muted)
+                            Text(verbatim:line.text).font(.body).lineSpacing(3)
+                                .multilineTextAlignment(.leading).fixedSize(horizontal:false,vertical:true)
+                        }
+                        .frame(maxWidth:.infinity,minHeight:44,alignment:.leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("Open the original line to check the words or speaker.")
+                }
+            case .transcript:
+                if !model.lines.isEmpty {
+                    VStack(alignment:.leading,spacing:6) {
+                        Text("There isn’t enough clear speech for a summary.")
+                            .foregroundStyle(muted).fixedSize(horizontal:false,vertical:true)
+                        Button {
+                            followsInitialResults = false
+                            returnToNote = nil
+                            reviewOnly = false
+                            evidenceIDs = []
+                            page = .transcript
+                        } label: {
+                            Label("Read transcript",systemImage:"text.alignleft")
+                                .font(.body.weight(.medium)).frame(minHeight:44)
+                        }
+                        .buttonStyle(.plain)
+                    }.frame(maxWidth:.infinity,alignment:.leading)
+                }
+            case .notes, .reviewLine: EmptyView()
+            }
+        }
+    }
+
     private var notes: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 19) {
-                    if page == .summary, let item = currentMeeting {
-                        Text(title(item))
-                            .font(.title.bold()).tracking(-0.7)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .accessibilityAddTraits(.isHeader)
+                    if page == .summary {
+                        if let item = currentMeeting, let heading = Display.summaryHeading(item, lines:model.lines) {
+                            Text(verbatim:heading)
+                                .font(.title.bold()).tracking(-0.7)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .accessibilityAddTraits(.isHeader)
+                        }
                     } else {
                         tasksHeading(meetingTasks + model.currentPersonalTasks)
                     }
                     if page == .summary && !notesReady && !model.isPartial {
                         BetaReviewDigest(model:model) { ids in showSources(ids,from:nil) }
+                        summaryContext
                     }
                     wordingBanner
-                    reviewBanner
+                    if page != .summary || summaryStart != .reviewLine { reviewBanner }
                     noteStatus
                     if page == .tasks { myTasks }
                     if model.isPartial {
@@ -1660,7 +1792,8 @@ struct MeetingScreen: View {
                         Button("Show transcript") { page = .transcript }.frame(minHeight: 44)
                     } else if let summary = model.notesPanel {
                         noteSections(summary)
-                    } else if !model.notesBusy && (page == .summary || model.currentPersonalTasks.isEmpty) {
+                    } else if !model.notesBusy && ((page == .summary && model.lines.isEmpty) ||
+                                                   (page == .tasks && model.currentPersonalTasks.isEmpty)) {
                         Text("No clear speech to summarize. Check the transcript or refresh notes.")
                             .foregroundStyle(muted)
                     }
@@ -1768,6 +1901,25 @@ struct MeetingScreen: View {
                     if page == .tasks && group == .actions && !model.currentPersonalTasks.isEmpty {
                         Text("From this meeting").font(.title3.weight(.semibold)).tracking(-0.35)
                             .accessibilityAddTraits(.isHeader).padding(.bottom,3)
+                    } else if page == .summary && group == .review && summaryStart == .reviewLine,
+                              let line = model.lines.first {
+                        Button { showSources([1],from:indices.first) } label: {
+                            HStack(spacing:8) {
+                                Text(Display.reviewMessage(line) ?? "Check the transcript")
+                                    .foregroundStyle(warning)
+                                    .multilineTextAlignment(.leading)
+                                Spacer(minLength:4)
+                                if line.timingKnown {
+                                    Text(Display.clock(line.start)).font(.caption).monospacedDigit()
+                                }
+                                Image(systemName:"arrow.up.right").font(.caption)
+                                    .accessibilityHidden(true)
+                            }
+                            .font(.subheadline.weight(.semibold)).foregroundStyle(muted)
+                            .frame(minHeight:44).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityHint("Open the original transcript line.")
                     } else if page != .tasks || group != .actions {
                         let questions = group == .open && indices.allSatisfy {
                             summary.items[$0].text.trimmingCharacters(in:.whitespacesAndNewlines).hasSuffix("?")
@@ -1958,9 +2110,54 @@ struct MeetingScreen: View {
         return reviewOnly ? flagged : Array(model.lines.indices)
     }
 
-    private var timeline: some View {
-        ScrollViewReader { proxy in
-            sourceTimeline(proxy)
+    private var shortReading: String? {
+        guard !expandedReading, !model.isPartial, model.gaps.isEmpty, !model.notesBusy,
+              evidenceIDs.isEmpty, !reviewOnly, model.aliases.isEmpty, model.editedRows.isEmpty,
+              model.lines.count <= 32, summaryStart == .transcript else { return nil }
+        return Display.shortReading(model.lines)
+    }
+
+    private func wordsOnly(_ text:String) -> some View {
+        ScrollView {
+            VStack(alignment:.leading,spacing:18) {
+                Text("Words only").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                Text(verbatim:text)
+                    .font(.body).lineSpacing(6)
+                    .fixedSize(horizontal:false,vertical:true)
+                wordingBanner
+                Divider()
+                VStack(alignment:.leading,spacing:6) {
+                    Text("Speaker changes are unclear. You can assign a speaker to each line.")
+                        .font(.subheadline).foregroundStyle(muted)
+                        .fixedSize(horizontal:false,vertical:true)
+                    Button {
+                        followsInitialResults = false
+                        expandedReading = true
+                    } label: {
+                        HStack {
+                            Text("Show all \(model.lines.count) turns")
+                            Spacer(minLength:8)
+                            Image(systemName:"chevron.right").font(.caption.weight(.semibold))
+                        }
+                        .font(.body.weight(.medium))
+                        .frame(minHeight:44).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("Show timestamps and edit each original line or speaker.")
+                }
+            }
+            .padding(.horizontal,22).padding(.vertical,16)
+            .frame(maxWidth:.infinity,alignment:.leading)
+        }
+    }
+
+    @ViewBuilder private var timeline: some View {
+        if let text = shortReading {
+            wordsOnly(text)
+        } else {
+            ScrollViewReader { proxy in
+                sourceTimeline(proxy)
+            }
         }
     }
 
@@ -1984,6 +2181,7 @@ struct MeetingScreen: View {
                         Spacer()
                         Button("Full transcript") {
                             let focus = evidenceIDs.last
+                            expandedReading = true
                             evidenceIDs = []
                             reviewOnly = false
                             if let focus {

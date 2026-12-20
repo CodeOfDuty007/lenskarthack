@@ -54,6 +54,15 @@ import Foundation
         unclearClip.decoderWarning = true
         check(topic(unclearClip) == MeetingTopic.dateTitle(recordedAt,timeZone:recordedZone),
               "A fully degraded clip must not acquire an unreliable title")
+        func heading(_ name:String) -> String? {
+            let item = MeetingListItem(id:UUID(),date:recordedAt,duration:2,title:name,
+                                       isPartial:false,timeZone:recordedZone)
+            return UI.summaryHeading(item,lines:[unclearClip])
+        }
+        check(heading(topic(unclearClip)) == nil, "Avoid a second date beside an empty summary")
+        check(heading("Plan for 2027") == "Plan for 2027", "Keep real titles with numbers")
+        check(heading(unclearClip.text) == nil, "Avoid repeating a single quote as the heading")
+        check(heading(String(unclearClip.text.dropLast())) == nil, "Ignore a final stop when checking duplicate headings")
         let persisted = try! JSONDecoder().decode(ReviewLine.self,from:JSONEncoder().encode(unclearClip))
         check(persisted.decoderWarning == true && topic(persisted) == topic(unclearClip), "Wording check after relaunch")
         unclearClip.uncertainWords = false
@@ -237,6 +246,68 @@ import Foundation
         check(group(item) == .review, "Unknown speaker")
         item.evidence = []
         check(group(item) == .review, "Missing references")
+        // Incomplete recordings and empty summaries should open to the
+        // transcript. A single disputed line can be shown in its entirety.
+        let excerptOnly = MeetingSummary(overview:"From the transcript", items:[])
+        let fragment = ReviewLine(id:"one",start:1,end:8,text:"I might call after the rehearsal.",person:"A",uncertainWords:true)
+        let another = ReviewLine(id:"two",start:9,end:10,text:"If they approve.",person:nil)
+        let question = SummaryEntry(category:"task",text:"Call the venue",owner:nil,due:nil,evidence:[1],review:true)
+        let provisional = MeetingSummary(overview:excerptOnly.overview, items:[question])
+        func start(_ summary: MeetingSummary?, _ lines:[ReviewLine], partial:Bool = false,
+                   quotes:Bool = false, personal:Bool = false) -> UI.SummaryStart {
+            UI.summaryStart(summary,lines:lines,speakerIDs:["A"],partial:partial,hasPassages:quotes,
+                            hasPersonalTasks:personal)
+        }
+        check(start(provisional,[fragment]) == .singleLine,"Show exact words for a one-turn suggestion")
+        check(start(excerptOnly,[fragment]) == .singleLine,"Allow the entire line without an assignment")
+        check(start(provisional,[fragment],partial:true) == .transcript,"Never promote partial text")
+        check(start(provisional,[fragment],quotes:true) == .notes,"Never duplicate a selected passage")
+        check(start(lead,turns) == .notes,"Prefer a checked summary")
+        check(start(excerptOnly,[fragment,another]) == .transcript,"Never join different turns")
+        check(start(provisional,[fragment,another]) == .notes,"A visible suggestion needs its own row")
+        check(start(excerptOnly,[fragment,another],personal:true) == .notes,"Keep personal work accessible")
+        check(start(nil,[]) == .transcript,"Do not invent content while waiting for notes")
+        var quoteLine = fragment
+        quoteLine.text = "अगर सब मान जाएँ तो मैं कल बात करूँगा।"
+        check(start(provisional,[quoteLine]) == .singleLine,"Keep a Hindi condition intact")
+        quoteLine.text = String(repeating:"क",count:281)
+        check(start(excerptOnly,[quoteLine]) == .transcript,"Never show a clipped commitment")
+        quoteLine.text = "…"
+        check(start(excerptOnly,[quoteLine]) == .transcript,"Punctuation alone is not a readable line")
+        quoteLine.text = question.text
+        check(start(provisional,[quoteLine]) == .reviewLine,"Never repeat a whole task as the only quote")
+        var clear = question
+        clear.owner = "A"
+        clear.review = false
+        quoteLine.text = "I will call the venue after lunch."
+        quoteLine.uncertainWords = false
+        check(start(.init(overview:excerptOnly.overview,items:[clear]),[quoteLine]) == .notes,
+              "A confirmed task already has a destination")
+        clear.text = "Considering the venue"
+        clear.category = "review"
+        clear.owner = nil
+        clear.review = true
+        check(start(.init(overview:excerptOnly.overview,items:[clear]),[quoteLine,another]) == .transcript,
+              "A hidden review item does not make a summary")
+        let parts = ["Are","you","ready?", "नहीं।","Wait", "until", "Friday", "."]
+        let fragments = parts.enumerated().map {
+            ReviewLine(id:"tiny-\($0.offset)",start:nil,end:nil,text:$0.element,person:nil,uncertainWords:true)
+        }
+        check(UI.shortReading(fragments) == "Are you ready?\nनहीं।\nWait until Friday.","Keep every word and sentence")
+        var blocked = fragments
+        blocked[3].speakerConfirmed = true
+        check(UI.shortReading(blocked) == nil,"Never hide a confirmed voice")
+        blocked = fragments
+        blocked[4].text = String(repeating:"two ",count:8)
+        check(UI.shortReading(blocked) == nil,"Do not flatten substantial turns")
+        blocked = fragments
+        blocked[1].text = ""
+        check(UI.shortReading(blocked) == nil,"Do not cross an empty line")
+        check(UI.shortReading(turns) == nil,"Regular conversation keeps its speakers")
+        check(UI.shortReading(Array(fragments.prefix(5))) == nil,"Use ordinary turns for a short exchange")
+        check(UI.shortReading(Array(repeating:fragments[0],count:33)) == nil,"Bound a fragmented preview")
+        check(UI.shortReading(fragments+[ReviewLine(id:"talk",start:0,end:1,text:"Hello",person:nil,overlap:true)]) == nil,
+              "Never order overlapping speech as a continuous reading")
         print("PASS · \(checks) presentation checks")
     }
 }
