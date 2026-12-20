@@ -185,9 +185,23 @@ struct PersonalTaskEditor: View {
                 .environment(\.timeZone,draft.zone)
 
                 Section("From the transcript") {
-                    Text(verbatim:draft.sourceText)
-                        .font(.subheadline).lineSpacing(3).foregroundStyle(.secondary)
-                        .fixedSize(horizontal:false,vertical:true)
+                    ForEach(draft.quotes) { quote in
+                        VStack(alignment:.leading,spacing:6) {
+                            HStack(alignment:.firstTextBaseline,spacing:10) {
+                                Text(verbatim:quote.speaker).fixedSize(horizontal:false,vertical:true)
+                                Spacer(minLength:0)
+                                if let at = quote.start {
+                                    Text(MeetingPresentation.clock(at)).monospacedDigit().layoutPriority(1)
+                                }
+                            }
+                            .font(.footnote.weight(.medium)).foregroundStyle(.secondary)
+                            Text(verbatim:quote.text)
+                                .font(.subheadline).lineSpacing(3)
+                                .fixedSize(horizontal:false,vertical:true)
+                        }
+                        .padding(.vertical,4)
+                        .accessibilityElement(children:.combine)
+                    }
                 }
                 if draft.isEditing {
                     Section {

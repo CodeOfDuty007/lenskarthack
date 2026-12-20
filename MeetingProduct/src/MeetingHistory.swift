@@ -1297,9 +1297,18 @@ struct MeetingSearchIndex: Sendable {
         let hit: MeetingSearchHit
         let title: String
         let body: String
+        // Both views display whole seconds, while evidence still refers to
+        // the original row at full precision. Keep nil distinct from 00:00.
+        private let clockSecond: Int32?
         let ascii: Bool
+        var transcriptStart: Double? { clockSecond.map(Double.init) }
 
-        init(hit:MeetingSearchHit, title:String, body:String) {
+        init(hit:MeetingSearchHit, title:String, body:String, transcriptStart:Double? = nil) {
+            if let start = transcriptStart, start >= 0, start < Double(Int32.max) {
+                clockSecond = Int32(start)
+            } else {
+                clockSecond = nil
+            }
             self.hit = hit
             self.title = title
             self.body = body
@@ -1411,7 +1420,7 @@ struct MeetingSearchIndex: Sendable {
             ($0.element,view.names[$0.element] ?? "Speaker \($0.offset+1)")
         })
         func add(_ kind: MeetingSearchKind, key: String, title: String, detail: String, turnIDs: [String],
-                 entry: SummaryEntry? = nil, owner: String? = nil) {
+                 entry: SummaryEntry? = nil, owner: String? = nil, transcriptStart:Double? = nil) {
             let hit = MeetingSearchHit(id:"\(meetingKey)/\(kind.rawValue)/\(key)",meeting:item,kind:kind,
                 title:title,detail:detail,turnIDs:turnIDs,entry:entry,ownerName:owner,dueDate:nil,source:source)
             let titleKey = Self.normalize(title)
@@ -1427,7 +1436,7 @@ struct MeetingSearchIndex: Sendable {
             } else {
                 body = titleKey+" "+Self.normalize(detail)
             }
-            docs.append(Document(hit:hit,title:titleKey,body:body))
+            docs.append(Document(hit:hit,title:titleKey,body:body,transcriptStart:transcriptStart))
             if kind == .actions { tasks.append(hit) }
             if kind == .notes, entry?.isActionCandidate == true, !turnIDs.isEmpty { suggestions.append(hit) }
         }
@@ -1476,7 +1485,8 @@ struct MeetingSearchIndex: Sendable {
             let person = row.voiceUnclear ? nil : labels[row.person]
             let label = person ?? (ReviewLine.identity(row.person) == nil ? "Unidentified" : "Speaker unconfirmed")
             let description = label + (row.uncertainWords ? " · Check wording" : "")
-            add(.transcript,key:row.id,title:row.text,detail:description,turnIDs:[row.id])
+            add(.transcript,key:row.id,title:row.text,detail:description,turnIDs:[row.id],
+                transcriptStart:row.timingKnown ? row.start : nil)
         }
         self.documents = docs
         self.suggestions = suggestions
@@ -1660,7 +1670,7 @@ enum MeetingTopic {
         kal aaj aajkal subah shaam baje tak ko ka ki ke main hai haan nahi और आज कल
         meeting group discussion conversation participants topic people guys gang everyone
         recording record audio transcript summary excerpts speaker unidentified review unavailable
-        thanks thank hello hey hi okay ok alright good test testing stop start thing things nothing
+        thanks thank hello hey hi okay ok alright good test testing stop start thing things nothing um uh hmm mhm
         something stuff work update updates issue issues plans decision decisions steps
         discuss discussed discussing talk talking somebody someone actually basically literally really
         yeah yes sure cool great fine exactly probably maybe definitely kind bit lot
@@ -1676,6 +1686,7 @@ enum MeetingTopic {
         paanch panch das shaam sham raat ek do teen chaar chhe saat aath nau gyarah barah haan ha nahi nahin
         nhi toh agar shayad kab phir please thank humein hamein namaste taiyar tay pakka confirm approval approve
         aap tum badle jagah book call share send submit ready check prepare fix
+        milte milenge मिलते मिलेंगे होगी होगा
         this that yes there team we have our can tomorrow the a an will i need to from for by not if should and or
         be ordering going asked there would probably maybe shall once said has before who make soon only at was
         करते है हैं था थे किया करना करनी करने कर करेंगे करें से भी हाँ हां नहीं क्या कौन कोई चाहिए होना वाला वाली
@@ -1684,7 +1695,8 @@ enum MeetingTopic {
         पक्का तय बात दी दिया लिया हूँ हूं फिर नहीं शायद अगर नाम मेरा अच्छा धन्यवाद ठीक मंजूरी मंज़ूरी मंजूर मंज़ूर
         जगह बजाय बदले बैठ कर जमा कुछ जी क्या क्यों कभी करेंगे सकते सकती बुक मिल गया है
         """.split(whereSeparator: \.isWhitespace).map(String.init))
-    private static let regional = #"(?i)[\p{Devanagari}]|\b(?:ke liye|aaj hum|hai|hain|kaun|nahi|karung[ai]|bhejung[ai]|dung[ai]|shaam|subah|tak|hoon)\b"#
+    private static let greetingWords:Set<String> = ["sabhi","sabko","doston","dosto","सभी","सबको","दोस्तों"]
+    private static let regional = #"(?i)[\p{Devanagari}]|\b(?:ke liye|aaj hum|hai|hain|kaun|nahi|(?:kar|bhej|d)(?:u|oo)ng[ai]|(?:pe|par) baat|(?:sabko|sabhi) namaste|namaste (?:sabko|sabhi|doston?)|shaam|subah|tak|hoon)\b"#
 
     /// English part-of-speech tagging treats most Hindi words as names.
     /// Prefer an explicitly introduced subject and otherwise keep a short
@@ -1717,9 +1729,11 @@ enum MeetingTopic {
         let clauses = text.split(whereSeparator: { ".?!।".contains($0) })
         for clause in clauses.prefix(10) {
             if clause.range(of:#"(?i)^\s*(?:मेरा नाम|mera naam|(?:मैं|main|mein) [^,]{1,32} (?:हूँ|हूं|hoon|hun)$)"#, options:.regularExpression) != nil { continue }
+            let greeting = clause.localizedCaseInsensitiveContains("namaste") || clause.contains("नमस्ते")
             for piece in clause.split(whereSeparator: \.isWhitespace) {
                 let token = piece.trimmingCharacters(in:.punctuationCharacters)
                 if token.isEmpty || !token.allSatisfy(\.isLetter) || regionalFiller.contains(token.lowercased()) ||
+                    (greeting && greetingWords.contains(token.lowercased())) ||
                     token.range(of:verb, options:.regularExpression) != nil { finish() }
                 else { phrase.append(token) }
                 if piece.last?.isPunctuation == true { finish() }
@@ -1731,6 +1745,12 @@ enum MeetingTopic {
         guard (2...48).contains(result.count) else { return nil }
         return result.prefix(1).uppercased() + result.dropFirst()
     }
+
+    // Preserve the real words and punctuation in the transcript. Ignore complete
+    // opening self-introductions only when choosing an excerpt for a heading.
+    private static let selfIntroduction = try! NSRegularExpression(pattern:
+        #"(?i)(?:^|(?<=[.!?])\s+)(?:(?:hi|hey|hello|good (?:morning|afternoon|evening))(?: (?:everyone|team|all))?[,!. ]+)?"# +
+        #"(?:i['’]m|i am|my name is) (?-i:\p{Lu}[\p{L}\p{M}’-]+(?: \p{Lu}[\p{L}\p{M}’-]+){0,2})(?=[.!?](?:\s|$)|$)"#)
 
     /// Extract a subject, never an instruction or a claim about the result.
     /// A generated phrase must also occur verbatim in the current transcript.
@@ -1789,14 +1809,13 @@ enum MeetingTopic {
     }
 
     static func title(overview:String?, decision:String?, task:String?, rows:[ReviewLine], blocked:Set<Int>, date:Date, timeZone:String) -> String {
-        // When the whole clip needs a wording check, any inferred title
-        // would repeat the same unreliable reading as an established fact.
-        if !rows.isEmpty, rows.allSatisfy({ $0.uncertainWords && $0.decoderWarning == true }) {
-            return dateTitle(date,timeZone:timeZone)
-        }
+        // Keep decoder artifacts out of the heading even in a mixed clip.
+        // A caption disagreement alone may still have a usable subject.
+        func degraded(_ line:ReviewLine) -> Bool { line.uncertainWords && line.decoderWarning == true }
+        if !rows.isEmpty, rows.allSatisfy(degraded) { return dateTitle(date,timeZone:timeZone) }
         // A spoken introduction ("For the …, I'll …") names the meeting.
         // Confirming the first task should not rename it to that task's object.
-        for row in rows.prefix(3) where LocalBrief.usableForTitle(row.text) {
+        for row in rows.prefix(3) where !degraded(row) && LocalBrief.usableForTitle(row.text) {
             let intro = String(row.text.prefix(240))
             if let topic = regionalSubject(intro, introductionOnly:true) { return topic }
             if let range = intro.range(of:#"(?i)(?:^|[.!,]\s+)(?:for|about|regarding|let['’]s discuss|today we['’]re discussing)\s+(?:the\s+)?[\p{L} -]{3,55}(?=[,.:])"#,options:.regularExpression),
@@ -1811,14 +1830,32 @@ enum MeetingTopic {
         }
         if let decision, let topic = subject(decision,supportedBy:rows) { return topic }
         if let task, let topic = subject(task,supportedBy:rows) { return topic }
-        let eligible = rows.prefix(48).enumerated().filter { LocalBrief.usableForTitle($0.element.text) }
+        let eligible = rows.prefix(48).enumerated().filter { !degraded($0.element) && LocalBrief.usableForTitle($0.element.text) }
         let safe = eligible.filter { $0.offset < 40 && !blocked.contains($0.offset+1) && !$0.element.uncertainWords }.map(\.element)
         if let question = LocalBrief.cardQuestion(ReviewLine.turns(Array(safe.prefix(12)))),
            subject(question) != nil { return question }
         // Speech revisions can flag every turn, or split one sentence across
         // speakers. Use only the visible words, never private alternate readings.
-        let excerpt = eligible.map { $0.element.text.prefix(400) }.joined(separator:" ")
+        var excerpt = "", next = 0
+        for (index,row) in eligible {
+            // Missing rows must not fuse two unrelated fragments into a topic.
+            if index != next { excerpt += ". " }
+            let line = String(row.text.prefix(400))
+            excerpt += selfIntroduction.stringByReplacingMatches(in:line,range:NSRange(line.startIndex...,in:line),withTemplate:".") + " "
+            next = index + 1
+            if excerpt.utf8.count >= 1800 && excerpt.count >= 1800 { break }
+        }
         if let topic = subject(String(excerpt.prefix(1800))) { return topic }
+        // A clearly introduced single noun beats the date only when there
+        // isn't a stronger subject. “For the moment” is not a topic cue.
+        for (index,row) in eligible where index < 3 {
+            let intro = row.text.prefix(240)
+            guard let range = intro.range(of:#"(?i)(?:^|[.!,]\s+)(?:regarding|about|let['’]s discuss|today we['’]re discussing)\s+(?:the\s+)?[\p{L}\p{M}]{3,48}(?=[,.:]|$)"#,options:.regularExpression) else { continue }
+            let phrase = String(intro[range])
+            if let topic = subject(phrase,supportedBy:[row]), phrase.lowercased().hasSuffix(topic.lowercased()) {
+                return topic
+            }
+        }
         return dateTitle(date,timeZone:timeZone)
     }
 

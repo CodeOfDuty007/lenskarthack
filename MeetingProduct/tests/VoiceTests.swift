@@ -304,8 +304,57 @@ import MeetingContract
         check(Policy.next(split.reversed(), long: true) == decision, "order-independent occupancy")
     }
 
+    static func longVoiceChecks() {
+        typealias Review = LongMeetingVoiceCheck
+        let frames = 400_000 * 16
+        func span(_ id:String,_ start:Int,_ length:Int = 5_000) -> DiarizationSegment {
+            .init(localSpeaker:id,startMS:start,endMS:start+length)
+        }
+        func plan(_ overlap:Int) -> Review {
+            var rows = (0..<4).map { span("short",$0 * 6_000) }
+            if overlap > 0 { rows.append(span("long",18_000,overlap)) }
+            rows += (0..<5).map { span("long",30_000 + $0 * 6_000) }
+            rows += (0..<3).map { span("other",70_000 + $0 * 6_000) }
+            rows += (0..<4).map { span("guest\($0)",100_000 + $0 * 3_000,800) }
+            return Review(rows,sampleCount:frames,mode:.automatic)!
+        }
+        func matches(_ review:Review, tie:Bool = false, disagree:Bool = false) -> Set<Review.Pair> {
+            var examples = [Review.Window:[Float]]()
+            for window in review.windows {
+                let id = review.segments[window.index].localSpeaker
+                if id == "other", !tie { examples[window] = vector(0,1) }
+                else { examples[window] = vector(disagree && id == "short" ? -1 : 1) }
+            }
+            return review.matches(examples)
+        }
+
+        let active = plan(1_000), before = active.segments
+        let first = matches(active)
+        let repaired = active.applying(first.intersection(matches(active)))
+        check(repaired.prefix(3).allSatisfy { $0.localSpeaker == "long" } &&
+              before.dropFirst(3) == repaired.dropFirst(3), "only isolated intervals may move")
+        check(zip(before,repaired).allSatisfy { $0.startMS == $1.startMS && $0.endMS == $1.endMS },
+              "acoustic checks changed timing")
+        check(active.applying(first.intersection(matches(active,disagree:true))) == before,
+              "a single model changed a speaker")
+        check(matches(active,tie:true).isEmpty, "tied evidence changed a speaker")
+        check(matches(plan(3_000)).isEmpty, "co-speech conflict was ignored")
+        check(matches(plan(0)).isEmpty, "a fully isolated voice would be erased")
+        check(Review(before,sampleCount:frames,mode:.knownDiagnostic(7)) == nil, "fixed count was changed")
+        check(Review(before,sampleCount:4_799_999,mode:.automatic) == nil, "short audio was rechecked")
+        let many = (0..<102).map { span("group\($0/6)",$0*3_000,3_000) }
+        check(Review(Array(many.prefix(96)),sampleCount:frames,mode:.automatic)?.windows.count == 96,
+              "budget boundary")
+        check(Review(many,sampleCount:frames,mode:.automatic) == nil, "partial sampling hides competitors")
+        check(Review.permitted(lowPower:false,thermal:.fair) &&
+              !Review.permitted(lowPower:true,thermal:.nominal) &&
+              !Review.permitted(lowPower:false,thermal:.serious) &&
+              !Review.permitted(lowPower:false,thermal:.critical), "energy bypass")
+    }
+
     @MainActor static func main() throws {
         longMeetingPolicy()
+        longVoiceChecks()
         names()
         check(!MeetingVoicePolicy.useMeetingModel(sampleCount: 799_999, mode: .automatic), "short model")
         check(MeetingVoicePolicy.useMeetingModel(sampleCount: 800_000, mode: .automatic), "meeting model")

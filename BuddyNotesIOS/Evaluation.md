@@ -190,6 +190,27 @@ Of 22 paired native recognition checks, 20 gave identical words, timings and com
 
 **Resuming captions.** A returning preview consults the current power and thermal setting immediately. A native replay matched 276 snapshots and all 248 decoding calls while retaining the complete audio. This checks scheduling, not energy consumption.
 
+## Hearing a missing passage and finding its source in build 32
+
+**When speech gets stretched.** A final read can spread a few tokens over many seconds of active speech without repeating a phrase. In Automatic and English, Buddy can reread a 12–30 second stretch with at least four consecutive words lasting 1.2 seconds each. It checks for sustained, varying energy and includes up to 5.4 seconds of surrounding audio per side. Each processing section allows one retry per full five minutes, with a minimum budget of one. A read that finds no match still uses its budget.
+
+A replacement requires a unique four-word match on both sides, aligned times, strong decoding evidence and no new loop. At least four fifths of the restored words need individual timings. Words recovered this way are flagged for review. They cannot by themselves support a confirmed task. An inconclusive read preserves the original. This is a local repair to the final transcript. It does not change the live decoder.
+
+| Controlled test on Mac | Earlier | With the check |
+|---|---:|---:|
+| Whole-call trace of the repeated 30-minute script, 5,622 reference words | 69 edits | 7 edits |
+| Divided trace of the same script | 128 edits | 4 edits |
+| 20 deliberately damaged examples, 2,846 reference words | 1,035 edits | 777 edits |
+| 14 further deliberately damaged examples, 1,103 reference words | 665 edits | 360 edits |
+
+The first two rows reuse the same audio and the earlier captured first reads. The local model decoded one and two short windows respectively. The last two rows replace about 14 seconds of recognized words with four artificially stretched fillers while keeping the original audio. Seven of the first 20 and eight of the other 14 improved. All other examples and all 34 intact controls stayed unchanged. These are recovery tests on selected material. Clips can share phrases. They cannot establish the prevalence of gaps, or general word error rates. In a separate replay six original AMI traces were unchanged and a proposed retry on a joined two-hour trace made no replacement.
+
+**Choosing the title.** The title can skip greetings, introductions and weak opening lines to reach a later subject. In 240 scripted lookups, the title itself matched 139 queries, up from 93. There were 48 new matches and two lost ones. The transcript remains searchable. Two of 204 AMI titles changed. A source label can now show the original speaker, a time if present and a wording warning in the personal task editor. Searching 1,250 turns for 12 terms returned the same row identities and times after indexing the source second once per turn. The median total CPU time changed from 49.60 to 48.14 ms over three runs. This small difference can vary with load.
+
+**Canceling an import.** A file can finish decoding just as the user cancels. A controlled native replay suspended two points between decoding and publication. The canceled file now returns to the library without publishing its transcript or saving a new meeting. A successful import still requires the matching meeting identity.
+
+The [speaker checks](Speaker-evaluation.md) give the separate results for reassignment on long recordings.
+
 ## Device checks before release
 
 1. On an existing installation, preserve the library and compare meeting IDs, titles, transcript counts and confirmed tasks before and after an in-place update. Confirm a manual rename and a corrected deadline survive relaunch.

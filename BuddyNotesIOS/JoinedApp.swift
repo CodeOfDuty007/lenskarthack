@@ -519,11 +519,6 @@ final class JoinedHost: ObservableObject {
         return true
     }
 
-    func cancelImport() {
-        guard let id = importID, product.meetingID == id, product.phase == .processing else { return }
-        product.cancelled(id)
-    }
-
     private func unavailable(_ failure: SpeechFailure) {
         product.setAvailability(JoinedSpeech.message(failure))
         recovery = failure == .microphoneDenied || failure == .microphonePermissionRequired ? .settings : .retry

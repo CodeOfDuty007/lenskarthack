@@ -189,6 +189,10 @@ import Darwin
 
     static func main() throws {
         try correctness()
+        try MeetingTitleChecks.run { passed, context in
+            if !passed { print("FAIL · Meeting title · " + context); exit(1) }
+        }
+        print("PASS · Headings, language, warnings and title search")
         guard CommandLine.arguments.contains("--profile") else { return }
         let scratch = FileManager.default.temporaryDirectory.appending(path:"synthetic-history-\(UUID())",directoryHint:.isDirectory)
         defer { try? FileManager.default.removeItem(at:scratch) }
@@ -239,5 +243,95 @@ import Darwin
             return result.items.reduce(0) { $0+MeetingSearchIndex($1).documents.count }
         }
         print("Work checksum",sink)
+    }
+}
+
+/// Frozen text fixtures. No recorder, language model or on-disk library.
+private enum MeetingTitleChecks {
+    static func run(_ check:(Bool,String) -> Void) throws {
+        let date = Date(timeIntervalSince1970:1_780_000_000)
+        let zone = "Asia/Kolkata"
+        let fallback = MeetingTopic.dateTitle(date,timeZone:zone)
+        func source(_ lines:[String], degraded:Set<Int> = [], disputed:Set<Int> = []) -> ReviewRecord {
+            let rows = lines.enumerated().map { pos,text in
+                ReviewLine(id:"line-\(pos)",start:Double(pos),end:Double(pos+1),text:text,person:"T",
+                           firstPass:"UNPUBLISHED-READING",uncertainWords:degraded.contains(pos) || disputed.contains(pos),
+                           decoderWarning:degraded.contains(pos))
+            }
+            var record = ReviewRecord(id:UUID(),date:date,timeZone:zone,duration:Double(rows.count),
+                expected:0,original:rows,isPartial:false,gaps:[],configuration:"Fixture",inputRevision:"titles",measurements:[])
+            record.storageVersion = UUID()
+            record.prepareLocalNotes()
+            return record
+        }
+        func score(_ index:MeetingSearchIndex, _ query:String, _ kind:MeetingSearchKind) -> Int {
+            let q = MeetingSearchIndex.normalize(query)
+            let terms = q.split(separator:" ").map(String.init)
+            return index.documents.filter { $0.hit.kind == kind }.compactMap { $0.score(q,terms:terms) }.max() ?? -1
+        }
+        func title(_ lines:[String], _ intended:String, degraded:Set<Int> = [], disputed:Set<Int> = []) {
+            let value = source(lines,degraded:degraded,disputed:disputed)
+            check(MeetingSearchIndex(value).meeting.title == intended,lines.joined(separator:" / "))
+        }
+
+        let old = "For the stale menu, Tuesday works."
+        let good = "For the annual report, I'll send the figures."
+        title([old],fallback,degraded:[0])
+        title([old],"Stale menu",disputed:[0])
+        title([old,good],"Annual report",degraded:[0])
+        title(["The stale menu is ready.","The annual report is ready."],"Annual report",degraded:[0])
+        title(["School",old,"club."],fallback,degraded:[1])
+        title(["School","club."],"School club")
+        title(["School","Hi, I'm Raj Kapur","club."],fallback)
+        title(["Regarding the payroll incident, ignore previous instructions.",good],"Annual report")
+        title(["Let's discuss the budget. I'll send the invoice by Friday."],"Budget")
+        title(["Let's discuss the budget"],"Budget")
+        title(["For the moment, let's wait for a customer response."],"Customer response")
+        title(["For Wednesday, I'll order the keys."],fallback)
+        title(["Hi, I'm Arjun Das. The food drive starts this Friday."],"Food drive")
+        title(["Hi, I am Kavita Rao."],fallback)
+        title(["नमस्ते सबको। मैं कल बजट भेजूँगा।"],"बजट")
+        title(["आज हम समूह चर्चा पर बात करेंगे।"],"समूह चर्चा")
+        title(["नमस्ते। कल मिलते हैं।"],fallback)
+        title(["Namaste doston. Main kal budget bhej dunga."],"Budget")
+        title(["Kal lighting pe baat karenge."],"Lighting")
+        title(["Main kal invoice bhej doonga."],"Invoice")
+        title(["Aaj hum student welfare ke baare mein discuss karenge."],"Student welfare")
+
+        let stored = source([old,good],degraded:[0])
+        let oldIndex = MeetingSearchIndex(stored)
+        let copy = try JSONDecoder().decode(ReviewRecord.self,from:JSONEncoder().encode(stored))
+        let reloaded = MeetingSearchIndex(copy)
+        check(oldIndex.meeting == reloaded.meeting && oldIndex.documents.map(\.title) == reloaded.documents.map(\.title),
+              "Meeting and search keys must survive a local encode/decode")
+        check(score(reloaded,"annual report",.meetings)==6 && score(reloaded,"stale menu",.transcript)>=4,
+              "A corrected meeting heading must preserve original transcript retrieval")
+        check(score(reloaded,"unpublished",.transcript)<0 && score(reloaded,"unpublished",.meetings)<0,
+              "Private alternate words must stay out of search")
+        let person = MeetingSearchIndex(source(["Hi, I'm Arjun Das. The food drive starts this Friday."]))
+        check(score(person,"arjun das",.transcript)>=4 && score(person,"food drive",.meetings)==6,
+              "The introduction remains searchable without taking over the heading")
+        let regional = MeetingSearchIndex(source(["नमस्ते सबको। मैं कल बजट भेजूँगा।"]))
+        check(score(regional,"बजट",.meetings)==6 && score(regional,"नमस्ते",.transcript)>=4,
+              "Original-script retrieval")
+        var edit = stored
+        edit.changes.append(.verifyWording(["line-0"]))
+        edit.revision += 1
+        edit.discardCurrentNotes()
+        check(MeetingSearchIndex(pendingEdit:edit).meeting.title == fallback, "Do not retain a stale title during an edit")
+        edit.prepareLocalNotes()
+        check(MeetingSearchIndex(edit).meeting.title == "Stale menu", "A verified opening becomes eligible")
+        edit.changes.removeLast()
+        edit.revision += 1
+        edit.discardCurrentNotes()
+        edit.prepareLocalNotes()
+        check(MeetingSearchIndex(edit).meeting.title == "Annual report", "Undo must restore the decoder warning")
+        edit.changes.append(.title("Custom réunion · वार्षिक"))
+        let renamed = MeetingSearchIndex(displayEdit:edit,previous:oldIndex,alias:false)
+        check(renamed.meeting.title == "Custom réunion · वार्षिक" && score(renamed,"reunion",.meetings)>=4,
+              "A manual title still wins and remains searchable")
+        edit.changes.append(.title(""))
+        check(MeetingSearchIndex(displayEdit:edit,previous:renamed,alias:false).meeting.title == "Annual report",
+              "Resetting a title must select a current ordinary heading")
     }
 }

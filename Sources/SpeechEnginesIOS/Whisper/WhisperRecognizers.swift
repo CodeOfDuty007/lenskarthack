@@ -295,7 +295,9 @@ private actor WhisperDecoder {
         for segment in 0..<whisper_full_n_segments(context) {
             try Task.checkCancellation()
             do {
-                let next = try words(in: segment, offsetMS: offsetMS, durationMS: samples.count / 16, checkGap: checkGap, quality: &quality)
+                let next = try words(in: segment, offsetMS: offsetMS, durationMS: samples.count / 16,
+                                     checkGap: checkGap, anchoredRetry: language == .automatic || language == .english,
+                                     quality: &quality)
                 if (language.usesHindiDecoder || mixedRetry) && !next.isEmpty {
                     let start = whisper_full_get_segment_t0(context, segment)
                     let end = whisper_full_get_segment_t1(context, segment)
@@ -324,7 +326,7 @@ private actor WhisperDecoder {
     }
 
     private func words(in segment: Int32, offsetMS: Int, durationMS: Int, checkGap: Bool,
-                       quality: inout ShortUtteranceQuality) throws -> [RecognizedToken] {
+                       anchoredRetry: Bool, quality: inout ShortUtteranceQuality) throws -> [RecognizedToken] {
         let context = model.handle
         let eot = whisper_token_eot(context)
         var pieces: [WhisperTokenMerger.BytePiece] = []
@@ -342,17 +344,23 @@ private actor WhisperDecoder {
             logProbability += token.plog
         }
         quality.add(logProbability: logProbability, count: pieces.count)
-        if checkGap {
-            guard !pieces.isEmpty, logProbability / Float(pieces.count) >= -0.5,
-                  whisper_full_get_segment_no_speech_prob(context, segment) < 0.6 else {
-                throw SpeechFailure.recognitionFailed
-            }
-        }
-        return try WhisperTokenMerger.mergeBytes(
+        var merged = try WhisperTokenMerger.mergeBytes(
             pieces, segmentT0: whisper_full_get_segment_t0(context, segment),
             segmentT1: whisper_full_get_segment_t1(context, segment),
             offsetMS: offsetMS, durationMS: durationMS
         )
+        if checkGap {
+            let confident = !pieces.isEmpty && logProbability / Float(pieces.count) >= -0.5 &&
+                whisper_full_get_segment_no_speech_prob(context, segment) < 0.6
+            if !confident {
+                // Hindi gap fills keep the entire read. An anchored retry
+                // also decodes surrounding context, most of which is discarded.
+                // Reject weak words in both anchors and the replacement.
+                guard anchoredRetry, !merged.isEmpty else { throw SpeechFailure.recognitionFailed }
+                for i in merged.indices { merged[i].uncertainWording = true }
+            }
+        }
+        return merged
     }
 }
 #endif

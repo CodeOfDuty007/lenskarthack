@@ -163,7 +163,10 @@ enum RepetitionRecovery {
                         decode: HindiRecognition.Decode) async throws -> [RecognizedToken] {
         try Task.checkCancellation()
         let failures = invalidRuns(in: original)
-        guard !failures.isEmpty else { return original }
+        guard !failures.isEmpty else {
+            return try await SparseSpeechRecovery.recover(original, samples: samples, offsetMS: offsetMS,
+                                                           language: language, page: page, decode: decode)
+        }
         let durationMS = samples.count / 16
         guard offsetMS >= 0, offsetMS <= Int.max - durationMS else { throw SpeechFailure.recognitionFailed }
         let samplesInPage = page ?? samples.indices
@@ -248,5 +251,167 @@ enum RepetitionRecovery {
         output.append(contentsOf:original[next...])
         try Task.checkCancellation()
         return try loss.checked(output)
+    }
+}
+
+/// Some final decodes stretch a few words over a whole passage without
+/// hitting the repetition limit. Reread only that audio with a little
+/// context. A skipped check or an inconclusive retry preserves the original.
+enum SparseSpeechRecovery {
+    private static let paddingMS = 5_400
+    private static let anchorCount = 4
+
+    static func recover(_ words: [RecognizedToken], samples: [Float], offsetMS: Int,
+                        language: WhisperLanguage, page: Range<Int>?,
+                        decode: HindiRecognition.Decode) async throws -> [RecognizedToken] {
+        guard language == .automatic || language == .english, words.count >= 12,
+              samples.count >= 12 * 16_000, offsetMS >= 0, offsetMS <= Int.max - samples.count / 16
+        else { return words }
+        let bounds = page ?? samples.indices
+        guard bounds.lowerBound >= 0, bounds.upperBound <= samples.count,
+              bounds.lowerBound.isMultiple(of: 16) else { return words }
+        let pageStart = offsetMS + bounds.lowerBound / 16
+        let pageEnd = offsetMS + bounds.upperBound / 16
+        var budget = max(1, bounds.count / (300 * 16_000))
+        var result = [RecognizedToken]()
+        var kept = 0, cursor = 0, lastRead = pageStart
+
+        func slow(_ token: RecognizedToken) -> Bool {
+            guard token.timing == .word, let a = token.startMS, let b = token.endMS,
+                  a >= pageStart, b <= pageEnd, b > a else { return false }
+            return b - a >= 1_200
+        }
+        while cursor < words.count && budget > 0 {
+            if cursor.isMultiple(of: 128) { try Task.checkCancellation() }
+            let i = cursor
+            cursor += 1
+            guard slow(words[i]), let start = words[i].startMS, var end = words[i].endMS else { continue }
+            while cursor < words.count, slow(words[cursor]), let t = words[cursor].startMS,
+                  t >= end, t - end <= 1_600, let next = words[cursor].endMS {
+                end = next
+                cursor += 1
+            }
+            guard cursor - i >= 4, i - kept >= anchorCount, words.count - cursor >= anchorCount,
+                  (12_000...30_000).contains(end - start) else { continue }
+            let left = start - min(paddingMS, start - pageStart)
+            let right = end + min(paddingMS, pageEnd - end)
+            guard left >= lastRead, speechEnergy(samples, in: ((start - offsetMS) * 16)..<((end - offsetMS) * 16))
+            else { continue }
+            budget -= 1
+            lastRead = right
+            try Task.checkCancellation()
+            let audio = samples[((left - offsetMS) * 16)..<((right - offsetMS) * 16)]
+            let retry: [RecognizedToken]
+            do {
+                // checkGap also checks per-segment no-speech and token confidence.
+                retry = try await decode(audio, left, language, true)
+            } catch {
+                try Task.checkCancellation()
+                if error is PartialRecognitionFailure || error is HindiRecognition.Repetition ||
+                    (error as? SpeechFailure) == .recognitionFailed { continue }
+                throw error
+            }
+            try Task.checkCancellation()
+            guard let fix = replacement(in: words, run: i..<cursor, retry: retry, window: left..<right),
+                  fix.range.lowerBound >= kept else { continue }
+            result.append(contentsOf: words[kept..<fix.range.lowerBound])
+            result.append(contentsOf: fix.words)
+            kept = fix.range.upperBound
+        }
+        try Task.checkCancellation()
+        guard kept > 0 else { return words }
+        result.append(contentsOf: words[kept...])
+        return result
+    }
+
+    // Screen out long pauses and steady noise before paying for inference.
+    private static func speechEnergy(_ samples: [Float], in range: Range<Int>) -> Bool {
+        let frame = 3_200
+        var power = [Float]()
+        for start in stride(from: range.lowerBound, through: range.upperBound - frame, by: frame) {
+            var energy: Float = 0
+            for value in samples[start..<(start + frame)] { energy += value * value }
+            guard energy.isFinite else { return false }
+            power.append(energy)
+        }
+        power.sort()
+        return power[power.count / 2] > Float(frame) * 0.000016 &&
+               power[power.count * 9 / 10] > power[power.count / 10] * 4
+    }
+
+    /// Find a unique four-word match just outside each suspect boundary.
+    /// Either edge can include one short additional word if the retry
+    /// tokenized a contraction differently. The anchors themselves never move.
+    static func replacement(in original: [RecognizedToken], run: Range<Int>, retry: [RecognizedToken],
+                            window: Range<Int>) -> (range: Range<Int>, words: [RecognizedToken])? {
+        guard run.lowerBound >= anchorCount, run.upperBound <= original.count - anchorCount,
+              !run.isEmpty, window.lowerBound >= 0, (12_000...41_000).contains(window.count),
+              (24...260).contains(retry.count), !HindiRecognition.repeated(retry) else { return nil }
+        let trim = CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters)
+        func key(_ token: RecognizedToken) -> String { token.text.lowercased().trimmingCharacters(in: trim) }
+        let keys = retry.map(key)
+        func edge(_ left: Bool) -> (original: Int, retry: Int, time: Int)? {
+            for step in 0...1 {
+                let at = left ? run.lowerBound - step : run.upperBound + step
+                let index = left ? at - anchorCount : at
+                guard index >= 0, index + anchorCount <= original.count else { continue }
+                if step > 0 {
+                    let extra = original[left ? at : at - 1]
+                    guard extra.timing == .word, let a = extra.startMS, let b = extra.endMS,
+                          a >= window.lowerBound, b <= window.upperBound, b > a, b - a < 800 else { continue }
+                }
+                let anchor = original[index..<(index + anchorCount)]
+                guard anchor.allSatisfy({ $0.uncertainWording != true }),
+                      let clock = left ? anchor.last?.endMS : anchor.first?.startMS, window.contains(clock)
+                else { continue }
+                let phrase = anchor.map(key)
+                guard phrase.allSatisfy({ !$0.isEmpty }), Set(phrase).count >= 3,
+                      phrase.joined().count >= 9 else { continue }
+                var match: Int?
+                for k in 0...(keys.count - anchorCount) where keys[k] == phrase[0] {
+                    guard keys[k..<(k + anchorCount)].elementsEqual(phrase) else { continue }
+                    guard match == nil else { return nil }
+                    match = left ? k + anchorCount : k
+                }
+                guard let match, let time = left ? retry[match - 1].endMS : retry[match].startMS,
+                      window.contains(time), abs(clock - time) <= 1_200 else { continue }
+                return (at, match, clock)
+            }
+            return nil
+        }
+        guard let before = edge(true), let after = edge(false), before.retry < after.retry,
+              after.time > before.time,
+              retry[(before.retry - anchorCount)..<(after.retry + anchorCount)].allSatisfy({
+                  $0.uncertainWording != true
+              }) else { return nil }
+        let duration = after.time - before.time
+        var restored = Array(retry[before.retry..<after.retry])
+        let replaced = before.original..<after.original
+        guard duration >= 12_000, restored.count >= replaced.count + 12,
+              restored.count * 1_000 >= duration, restored.count * 1_000 <= duration * 6,
+              Set(keys[before.retry..<after.retry]).count >= 10 else { return nil }
+        var timed = 0
+        for k in restored.indices {
+            guard let a = restored[k].startMS, let b = restored[k].endMS,
+                  a >= window.lowerBound, b <= window.upperBound, b > a,
+                  b > before.time, a < after.time else { return nil }
+            if restored[k].timing == .word {
+                guard b - a <= 5_000, before.time - a <= 500, b - after.time <= 500 else { return nil }
+                timed += 1
+            } else {
+                // A coarse timestamp covers the segment's whole sentence.
+                // Keep that quality and only the intersection with the verified
+                // interval. Individual words must still be timed independently.
+                guard restored[k].timing == .segment, b - a <= 8_000,
+                      min(after.time,b) - max(before.time,a) >= 1_000 else { return nil }
+            }
+            restored[k].startMS = max(before.time, a)
+            restored[k].endMS = min(after.time, b)
+            // A second, different hearing can fix omissions. It cannot
+            // establish a name, an owner or a deadline without review.
+            restored[k].uncertainWording = true
+        }
+        guard timed * 5 >= restored.count * 4 else { return nil }
+        return (replaced, restored)
     }
 }

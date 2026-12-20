@@ -147,7 +147,6 @@ private struct RecordingBar: View {
 @MainActor
 private struct FinishingLibrary: View {
     @ObservedObject var recorder: MeetingProduct
-    @EnvironmentObject private var host: JoinedHost
     let open: () -> Void
     @StateObject private var saved: MeetingProduct
 
@@ -166,9 +165,6 @@ private struct FinishingLibrary: View {
     @State private var stoppingImport: UUID?
     private var canRead: Bool { recorder.phase == .processing && !recorder.earlyReading.isEmpty }
     private var ready: Bool { recorder.phase == .done && (recorder.hasPendingSave || !recorder.notesBusy || recorder.notesPanel != nil) }
-    private var importing: Bool {
-        recorder.phase == .processing && host.importID != nil && host.importID == recorder.meetingID
-    }
     private var headline: String {
         if recorder.phase == .processing {
             return recorder.subtitle.isEmpty ? "Preparing transcript…" : recorder.subtitle
@@ -238,13 +234,13 @@ private struct FinishingLibrary: View {
                         .font(.subheadline.weight(.semibold))
                         .frame(minWidth: 52, minHeight: 44)
                         .accessibilityLabel("Retry saving this meeting")
-                } else if importing {
+                } else if let owner = recorder.pendingImportID {
                     Divider().frame(height: 24).padding(.horizontal, 3)
                         .accessibilityHidden(true)
                     Button {
-                        guard importing else { return }
-                        if canRead { stoppingImport = recorder.meetingID }
-                        else { host.cancelImport() }
+                        guard recorder.pendingImportID == owner else { return }
+                        if canRead { stoppingImport = owner }
+                        else { recorder.cancelImport(owner) }
                     } label: {
                         Text("Cancel")
                             .font(.subheadline.weight(.medium))
@@ -256,15 +252,15 @@ private struct FinishingLibrary: View {
                     .accessibilityHint("Your original file will stay in Files.")
                     .accessibilityIdentifier("capture.cancelImport")
                     .confirmationDialog("Cancel this import?", isPresented: Binding(
-                        get: { stoppingImport != nil && stoppingImport == recorder.meetingID && importing },
+                        get: { stoppingImport == owner && recorder.pendingImportID == owner },
                         set: { if !$0 { stoppingImport = nil } }
                     ), titleVisibility: .visible) {
                         // Capture the selection when the dialog is presented. The
                         // file may have finished or changed before the second tap.
                         let selection = stoppingImport
                         Button("Cancel import", role: .destructive) {
-                            guard let selection, selection == recorder.meetingID, importing else { return }
-                            host.cancelImport()
+                            guard selection == owner else { return }
+                            recorder.cancelImport(owner)
                         }
                         Button("Keep importing", role: .cancel) { }
                     } message: {

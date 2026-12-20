@@ -212,3 +212,128 @@ struct RepetitionRecoveryTests {
         }
     }
 }
+
+struct SparseSpeechRecoveryTests {
+    private static func phrase(_ text: String, from start: Int, step: Int) -> [RecognizedToken] {
+        text.split(separator: " ").enumerated().map { index, text in
+            let at = start + step * index
+            return RecognizedToken(text: String(text), startMS: at, endMS: at + step, timing: .word)
+        }
+    }
+
+    private static let left = phrase("Here is the timeline", from: 12_000, step: 500)
+    private static let sparse = phrase("yes yes so so so so", from: 14_000, step: 2_000)
+    private static let right = phrase("Next comes the rehearsal", from: 26_000, step: 500)
+    private static let original = left + sparse + right
+    private static let reread = phrase(
+        "I checked the room and it has enough space for both groups so we can use it for the first round of presentations today",
+        from: 14_000, step: 500
+    )
+    private static let retry = left + reread + right
+    private static let window = 8_600..<31_400
+    private static let run = 4..<10
+
+    private static func varying(_ seconds: Int) -> [Float] {
+        var samples = [Float](repeating: 0.025, count: 16_000 * seconds)
+        for at in stride(from: 0, through: samples.count - 3_200, by: 6_400) {
+            for i in at..<(at + 3_200) { samples[i] = 0.1 }
+        }
+        return samples
+    }
+
+    @Test func restoresOnlyAnchoredWordsAndMarksThemForReview() async throws {
+        let audio = Self.varying(38)
+        let result = try await RepetitionRecovery.recover(Self.original, samples: audio, offsetMS: 2_000,
+                                                            language: .automatic, page: 64_000..<512_000) { pcm, at, mode, strict in
+            #expect(pcm.indices == (6_600 * 16)..<(29_400 * 16))
+            #expect(at == 8_600 && mode == .automatic && strict)
+            return Self.retry
+        }
+        #expect(result.map(\.text) == Self.retry.map(\.text))
+        #expect(Array(result.prefix(4)) == Self.left && Array(result.suffix(4)) == Self.right)
+        #expect(result.filter { $0.uncertainWording == true }.count == Self.reread.count)
+    }
+
+    @Test func leavesSilenceSteadyNoiseAndOrdinarySpeechAlone() async throws {
+        for level: Float in [0, 0.0001, 0.09] {
+            let pcm = [Float](repeating: level, count: 34 * 16_000)
+            let result = try await RepetitionRecovery.recover(Self.original, samples: pcm,
+                                                               offsetMS: 0, language: .english) { _, _, _, _ in
+                Issue.record("A flat signal must never trigger an extra decode")
+                return Self.retry
+            }
+            #expect(result == Self.original)
+        }
+        let audio = Self.varying(34)
+        for (words,mode) in [(Self.retry, WhisperLanguage.automatic), (Self.original,.hinglish),
+                             (Self.original,.hindi), (Array(Self.original.dropFirst(2)),.english)] {
+            let result = try await RepetitionRecovery.recover(words, samples: audio,
+                                                               offsetMS: 0, language: mode) { _, _, _, _ in
+                Issue.record("No reread expected for this timing, mode or missing context")
+                return []
+            }
+            #expect(result == words)
+        }
+    }
+
+    @Test func weakEdgesMayBeDiscardedButEveryKeptWordMustPass() {
+        func replace(_ tokens: [RecognizedToken]) -> [RecognizedToken]? {
+            SparseSpeechRecovery.replacement(in: Self.original, run: Self.run,
+                                               retry: tokens, window: Self.window)?.words
+        }
+        var padding = RecognizedToken(text: "noise", startMS: 10_000, endMS: 10_300, timing: .word)
+        padding.uncertainWording = true
+        #expect(replace([padding] + Self.retry)?.count == Self.reread.count)
+        for index in [0, 4, 16, Self.retry.count - 1] {
+            var weak = Self.retry
+            weak[index].uncertainWording = true
+            #expect(replace(weak) == nil)
+        }
+        var outside = Self.retry
+        outside[5].startMS = 10_000
+        #expect(replace(outside) == nil)
+        var shared = Self.retry
+        for k in 5..<12 { shared[k].timing = .segment }
+        #expect(replace(shared) == nil)
+        var lostAnchor = Self.retry
+        lostAnchor[1].text = "different"
+        #expect(replace(lostAnchor) == nil)
+        #expect(replace(Self.retry + Self.right) == nil)
+        #expect(replace(Self.original) == nil)
+        #expect(replace(Self.left + Array(repeating: padding, count: 30) + Self.right) == nil)
+    }
+
+    @Test func sharedSegmentTimeStaysCoarseAndWithinBothBoundaries() throws {
+        var reading = Self.retry
+        reading[5].timing = .segment
+        reading[5].startMS = 9_500
+        reading[5].endMS = 16_000
+        let clamped = try #require(SparseSpeechRecovery.replacement(
+            in: Self.original, run: Self.run, retry: reading, window: Self.window
+        ))
+        #expect(clamped.words[1].timing == .segment && clamped.words[1].startMS == 14_000)
+        #expect(clamped.words[1].endMS == 16_000 && clamped.words[1].uncertainWording == true)
+        reading[5].endMS = 14_110
+        #expect(SparseSpeechRecovery.replacement(in: Self.original, run: Self.run,
+                                                  retry: reading, window: Self.window) == nil)
+        reading[5].endMS = 18_000
+        #expect(SparseSpeechRecovery.replacement(in: Self.original, run: Self.run,
+                                                  retry: reading, window: Self.window) == nil)
+    }
+
+    @Test func failedProbeKeepsOriginalAndCancellationPropagates() async throws {
+        let audio = Self.varying(34)
+        let result = try await RepetitionRecovery.recover(Self.original, samples: audio, offsetMS: 0,
+                                                          language: .english) { _, _, _, _ in
+            throw SpeechFailure.recognitionFailed
+        }
+        #expect(result == Self.original)
+        do {
+            _ = try await RepetitionRecovery.recover(Self.original, samples: audio, offsetMS: 0,
+                                                       language: .automatic) { _, _, _, _ in
+                throw CancellationError()
+            }
+            Issue.record("A cancelled retry must not publish a transcript")
+        } catch is CancellationError { }
+    }
+}

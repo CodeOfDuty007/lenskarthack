@@ -634,7 +634,8 @@ struct BetaActionMenu: View {
         if flow.saved.contains(target) {
             icon(calendar:calendar,saved:true)
                 .accessibilityElement(children:.ignore)
-                .accessibilityLabel("\(title), added to \(destination)")
+                .accessibilityLabel(title)
+                .accessibilityValue("Previously added to \(destination)")
         } else {
             Button {
                 begin(target)

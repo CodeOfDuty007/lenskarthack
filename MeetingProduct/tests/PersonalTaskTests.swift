@@ -346,8 +346,20 @@ import Foundation
             throw Failure(description:"A cancelled quote search returned stale rows")
         } catch is CancellationError {}
         let draft = try need(model.personalDraft(source.index.documents[search[0].id].hit),"Picker lost its source link")
-        try check(draft.title.isEmpty && draft.due == nil && draft.sourceText.contains("willow"),
+        try check(draft.title.isEmpty && draft.due == nil && draft.quotes.first?.text.contains("willow") == true,
                   "A source was treated as a personal assignment")
+        try check(draft.quotes.count == 1 && draft.quotes[0].speaker == rows[2].detail &&
+                  draft.quotes[0].start == 10 && draft.quotes[0].id == "map", "The quote lost its speaker or clock")
+        let uncertain = try need(model.personalDraft(rows[0]),"Missing uncertain quote")
+        try check(uncertain.quotes.first?.speaker.contains("Check wording") == true &&
+                  uncertain.quotes.first?.start == 0, "The editor dropped the warning or the true zero start")
+        let untimed = ReviewLine(id:"untimed",start:nil,end:nil,text:"We need a bus.",person:"A")
+        let sample = ReviewRecord(id:UUID(),date:Date(),timeZone:"Asia/Kolkata",duration:15,expected:1,
+                                  original:[untimed],isPartial:false,gaps:[],configuration:"Test",
+                                  inputRevision:"untimed",measurements:[])
+        let doc = try need(MeetingSearchIndex(sample).documents.first(where: { $0.hit.kind == .transcript }),
+                           "An untimed quote should be searchable")
+        try check(doc.transcriptStart == nil, "An unknown start was presented as zero")
         try check(try Data(contentsOf:f.file) == before,"Browsing quotes wrote to the meeting")
         try check(await model.savePersonalTask(draft,title:"Bring spare passes",due:nil),"Couldn't save the extra follow-up")
         let fresh = try need(model.transcriptSources(for:.task),"Picker did not refresh")

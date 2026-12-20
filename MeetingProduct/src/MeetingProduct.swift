@@ -13,7 +13,13 @@ struct PersonalTaskDraft: Identifiable, Sendable {
     let due: Date?
     let includeTime: Bool
     let isEditing: Bool
-    let sourceText: String
+    struct Quote: Identifiable, Sendable {
+        let id: String
+        let speaker: String
+        let start: Double?
+        let text: String
+    }
+    let quotes: [Quote]
     let otherTitles: [String]
     var meetingID: UUID { hit.meeting.id }
     var zone: TimeZone { TimeZone(identifier:hit.meeting.timeZone) ?? .current }
@@ -56,6 +62,7 @@ final class MeetingProduct: ObservableObject {
 
     private var finishingTime: FinishingTime?
     private func phaseChanged() {
+        if phase != .processing { pendingImportID = nil }
         if phase == .done {
             releaseTimeIfSettled()
             return
@@ -628,11 +635,22 @@ final class MeetingProduct: ObservableObject {
         processing(id, message:"Finishing the transcript…")
         endCapture?(id)
     }
+    /// The host can release its file, models and reader while the product
+    /// is still preparing the transcript. Keep cancellation tied to this
+    /// import until publication, failure or cancellation closes processing.
+    private(set) var pendingImportID: UUID?
+
+    func cancelImport(_ id: UUID) {
+        guard phase == .processing, pendingImportID == id else { return }
+        cancelled(id)
+    }
+
     /// Imported audio joins the same finishing pipeline as a microphone capture.
     @discardableResult func beginImport(_ id: UUID, recordedAt: Date) -> Bool {
         guard deletingID == nil, phase == .idle else { return false }
         clearDisplay()
         meetingID = id
+        pendingImportID = id
         startedAt = recordedAt
         startedZone = TimeZone.current.identifier
         phase = .processing
@@ -910,7 +928,6 @@ final class MeetingProduct: ObservableObject {
         let purpose: Purpose
         let id: UUID
         let index: MeetingSearchIndex
-        let lines: [ReviewLine]
 
         struct Match: Identifiable, Sendable {
             let id: Int
@@ -922,17 +939,12 @@ final class MeetingProduct: ObservableObject {
             let phrase = MeetingSearchIndex.normalize(String(query.prefix(160)))
             let terms = phrase.split(separator:" ").map(String.init)
             if phrase.isEmpty && !query.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty { return [] }
-            var times = [String:Double]()
-            for (i,line) in lines.enumerated() {
-                if i.isMultiple(of:128) { try Task.checkCancellation() }
-                if line.timingKnown { times[line.id] = line.start }
-            }
             var matches = [Match]()
             for (i,doc) in index.documents.enumerated() {
                 if i.isMultiple(of:32) { try Task.checkCancellation() }
-                guard doc.hit.kind == .transcript, let turn = doc.hit.turnIDs.first,
+                guard doc.hit.kind == .transcript, !doc.hit.turnIDs.isEmpty,
                       doc.score(phrase,terms:terms) != nil else { continue }
-                matches.append(Match(id:i,start:times[turn]))
+                matches.append(Match(id:i,start:doc.transcriptStart))
             }
             return matches
         }
@@ -942,7 +954,7 @@ final class MeetingProduct: ObservableObject {
         guard phase == .done, deletingID == nil, !lines.isEmpty, let index = currentIndex,
               meetingID == index.meeting.id, let version = index.storageVersion else { return nil }
         if purpose == .task && (isPartial || !gaps.isEmpty || index.meeting.isPartial) { return nil }
-        return TranscriptSources(purpose:purpose,id:version,index:index,lines:lines)
+        return TranscriptSources(purpose:purpose,id:version,index:index)
     }
 
     /// Search and navigation may outlive an edit or a meeting switch.
@@ -970,21 +982,22 @@ final class MeetingProduct: ObservableObject {
               reviewIsCurrent(hit,version:version,inMeeting:phase == .done), index.contains(hit)
         else { return nil }
         let selected = Set(hit.turnIDs)
-        let rows = index.documents.lazy.map(\.hit).filter {
-            $0.kind == .transcript && $0.turnIDs.first.map(selected.contains) == true
+        var quotes = [PersonalTaskDraft.Quote]()
+        for doc in index.documents where doc.hit.kind == .transcript {
+            let row = doc.hit
+            guard let id = row.turnIDs.first, selected.contains(id) else { continue }
+            let excerpt = row.title.prefix(420)
+            quotes.append(.init(id:id, speaker:row.detail, start:doc.transcriptStart,
+                                text:String(excerpt) + (excerpt.endIndex == row.title.endIndex ? "" : "…")))
+            if quotes.count == min(3,selected.count) { break }
         }
-        var source = [String]()
-        for row in rows {
-            source.append(String(row.title.prefix(420)))
-            if source.count == min(3,selected.count) { break }
-        }
-        guard !source.isEmpty else { return nil }
+        guard !quotes.isEmpty else { return nil }
         let saved = editing.flatMap { index.unresolvedPersonalClocks[$0] }
         let timed: Bool
         if case .clock = hit.duePrecision { timed = true } else { timed = saved != nil }
         return PersonalTaskDraft(id:editing ?? UUID(),title:editing == nil ? "" : hit.title,
             due:editing == nil ? nil : (hit.dueDate ?? saved),includeTime:editing != nil && timed,
-            isEditing:editing != nil,sourceText:source.joined(separator:"\n"),
+            isEditing:editing != nil,quotes:quotes,
             otherTitles:index.personalTasks.filter {
                 $0.entry?.personalID != editing && Set($0.turnIDs) == selected
             }.map(\.title),hit:hit,version:version,inMeeting:phase == .done)

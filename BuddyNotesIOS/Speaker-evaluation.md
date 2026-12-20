@@ -48,6 +48,24 @@ Nine clips had identical labeled time spans. ES2013a improved from nine labels t
 - Timing, pauses, local voice comparisons and competing labels constrain boundary repairs. Acoustic comparisons use short windows and give up on weak or overlapping evidence. Remembering a voice requires a separate explicit action.
 - If speech is missing, known damaged spans remain marked. Unknown gaps cannot support confident task ownership. Users can change individual turns or merge duplicate labels and undo the change.
 
+## Long recordings with extra labels in build 32
+
+A second opinion on selected voice samples can move individual solo intervals back to a stronger label. The app uses the original full-length timeline. Automatic recordings at least five minutes long with 7–64 labels are eligible. Up to six isolated 2.4–5 second clips per label may be checked. More than 96 proposed clips skips the entire check. CAMPPlus and ERes2Net must each find the same mutual best match, with a margin over alternatives and multiple supporting clips. The two models hear the same samples and can make correlated mistakes. The check uses no remembered names or expected headcount.
+
+Speech boundaries and overlaps are preserved. A change that would erase a label is blocked. Fixed counts, insufficient evidence, Low Power Mode and serious or critical heat skip the optional correction. The second model is unnecessary when the first finds no pair. Rechecking between clips limits extra work if conditions change. A call already running can still finish.
+
+| Replay set | Before | After |
+|---|---:|---:|
+| Five initial controls | 41.973% | 39.328% |
+| Eight further controls | 30.355% | 29.427% |
+| All 13, pooled by reference speaker time | 38.060% | 35.993% |
+
+The controls were ES2003b, ES2014d, ES2013a, IS1006a and the one-hour Hindi 051 recording, then ES2006a, ES2010a, IS1001d, TS3012a, IS1009a, Bengali 036, Kannada 039 and Hindi ff 009. The test excludes TS3006d used in development, an overlapping excerpt of Hindi 051 and two joins. Some controls were used in other experiments. The rule stayed fixed for the second set. Scoring used a single mapping per recording with no boundary allowance. Overlaps count each reference voice. AMI uses the first through last annotated segment. Indic uses the whole input.
+
+Four recordings improved and nine were unchanged. ES2014d and TS3012a accounted for most of the improvement. Of 353.825 voiced seconds reassigned, 6.168 went to a speaker absent at that time. None of the 62 participant slots lost credited duration in aggregate. This does not solve excess labels. The 63-minute join still has 26 labels, and the two-hour audio was not freshly diarized for this test.
+
+On TS3012a the extra check took 2.55 and 9.74 seconds in two native Mac runs under different load. This excludes initial segmentation. In one word-alignment check, correct assignments rose from 1,195 to 1,325 of 1,569 exactly matched words. Injected thermal and power states bypassed the work. This verifies the policy only. A second full pass at a different analysis stride cost an extra 57.7% CPU in a separate experiment and was discarded.
+
 ## Reproducing the checks
 
 Run the deterministic package checks from the repository root on macOS.
