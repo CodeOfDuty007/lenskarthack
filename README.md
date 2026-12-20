@@ -1,24 +1,53 @@
 # Buddy Notes
 
-Buddy Notes captures in-person meetings on iPhone. It turns speech into a searchable transcript, notes and follow-ups that link back to the words behind them. Recording, imports, speaker separation, local notes and search work on the phone. An optional connected assistant can use the meeting library with permission.
+![A speech waveform resolves into speaker turns and a follow-up linked to its source](docs/meeting.svg)
 
-## Start here
+Record a conversation on iPhone, search the transcript and turn a quote into a task. Each follow-up keeps a link to the words behind it, so a teammate can check what was agreed and when it changed.
 
-- [Build the iPhone app](BuddyNotesIOS/README.md) covers signed device builds, local assets and checks.
-- [Evaluation and limits](BuddyNotesIOS/Evaluation.md) separates Mac tests from device behavior.
-- [Speaker tests](BuddyNotesIOS/Speaker-evaluation.md) explains the word and timing measurements.
-- [Optional MCP connector](BuddyConnector/README.md) covers desktop and remote clients. The app starts without a server.
+[Build for iPhone](BuddyNotesIOS/README.md) · [Device evaluation](BuddyNotesIOS/Evaluation.md) · [Speaker evaluation](BuddyNotesIOS/Speaker-evaluation.md) · [Optional connector](BuddyConnector/README.md)
+
+## Try one meeting
+
+1. With everyone’s consent, record two people agreeing on a task and then changing its deadline. A short fictional example works well.
+2. Stop the recording and let the phone finish saving. Check the speaker labels and correct any misattributed turns.
+3. Choose **Make task** on the corrected line. Open the saved task's source to confirm you can get back to the conversation.
+
+Recording, file import, speech recognition, speaker labels, notes and search can run on the phone. Review overlapping speech, names and dates before relying on them. **Ask Buddy** and the optional MCP connector have separate network and data-sharing requirements.
+
+## Two ways to get started
+
+**Test the speech package on a Mac** with the Swift toolchain and Xcode or Command Line Tools.
+
+```sh
+bash scripts/test.sh
+```
+
+These tests exercise the session lifecycle, text alignment and speaker attribution. The [evaluation notes](BuddyNotesIOS/Evaluation.md) explain what still needs a physical phone.
+
+**Build the iPhone app** using the [device guide](BuddyNotesIOS/README.md). Check the required iOS and Xcode versions, signing and available disk space first. The setup downloads model assets and native dependencies.
+
+```sh
+bash BuddyNotesIOS/setup-voice.sh
+open BuddyNotesIOS/VisionProbe.xcodeproj
+```
+
+Select the **VisionProbe** scheme in Xcode. The installed app is called **Buddy Notes**.
 
 ## Source map
 
-| Path | Responsibility |
+| Component | Responsibility |
 | --- | --- |
-| [BuddyNotesIOS](BuddyNotesIOS) | iPhone host, recording controls, import, local voice memory, task status and Apple editors |
-| [MeetingProduct](MeetingProduct) | Meeting library, SwiftUI screens, search, review history and notes with source references |
-| [Sources](Sources) | Swift package with session lifecycle, local native speech engines, word timing and speaker attribution |
-| [Tests](Tests) | Speech, recording, lifecycle and alignment tests |
-| [BuddyConnector](BuddyConnector) | Optional server and tools for searching a library and updating task status |
+| [BuddyNotesIOS](BuddyNotesIOS/) | iPhone host, recording controls, imports, local voice memory and task status |
+| [MeetingProduct](MeetingProduct/) | Meeting library, search, review history and source-linked notes |
+| [Sources](Sources/) | Session lifecycle, local speech engines, word timing and speaker attribution |
+| [Tests](Tests/) | Recording, lifecycle, alignment and integration checks |
+| [BuddyConnector](BuddyConnector/) | Optional tools for searching a library and updating tasks |
 
-## Speech integration background
+<details>
+<summary>Earlier component handoffs</summary>
 
-The original component handoff remains in [STATUS](STATUS.md), [DeviceKit](DeviceKit/README.md), [INTEGRATION](INTEGRATION.md), [OWNERSHIP](OWNERSHIP.md) and [ACTIONSYNC](ACTIONSYNC.md). These documents describe earlier milestones. Use the iPhone build guide above for the joined app.
+[Status](STATUS.md) · [Device setup](DeviceKit/README.md) · [Integration](INTEGRATION.md) · [Ownership](OWNERSHIP.md) · [ActionSync](ACTIONSYNC.md) · [Backend](backend/README.md)
+
+These documents cover earlier milestones. Follow the current [iPhone guide](BuddyNotesIOS/README.md) for the integrated build.
+
+</details>
