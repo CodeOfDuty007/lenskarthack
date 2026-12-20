@@ -288,7 +288,12 @@ enum RepetitionRecovery {
         }
         output.append(contentsOf:original[next...])
         try Task.checkCancellation()
-        return try loss.checked(output)
+        // A repaired loop and a separate stalled passage can occur in
+        // one recording. Check remaining timings without starting inference.
+        let finished = try loss.checked(output)
+        return try await SparseSpeechRecovery.recover(finished, samples: samples, offsetMS: offsetMS,
+                                                       language: language, page: page, reviewOnly: true,
+                                                       decode: decode)
     }
 }
 
@@ -361,6 +366,7 @@ enum SparseSpeechRecovery {
 
     static func recover(_ words: [RecognizedToken], samples: [Float], offsetMS: Int,
                         language: WhisperLanguage, page: Range<Int>?,
+                        reviewOnly: Bool = false,
                         allowExtension: @Sendable () -> Bool = { allowExtendedRead() },
                         decode: HindiRecognition.Decode) async throws -> [RecognizedToken] {
         guard language == .automatic || language == .english, words.count >= 12,
@@ -371,7 +377,7 @@ enum SparseSpeechRecovery {
               bounds.lowerBound.isMultiple(of: 16) else { return words }
         let pageStart = offsetMS + bounds.lowerBound / 16
         let pageEnd = offsetMS + bounds.upperBound / 16
-        var budget = max(1, bounds.count / (300 * 16_000))
+        var budget = reviewOnly ? 0 : max(1, bounds.count / (300 * 16_000))
         var result = [RecognizedToken]()
         var kept = 0, cursor = 0, lastRead = pageStart
 
@@ -380,7 +386,7 @@ enum SparseSpeechRecovery {
                   a >= pageStart, b <= pageEnd, b > a else { return false }
             return b - a >= 1_200
         }
-        while cursor < words.count && budget > 0 {
+        while cursor < words.count {
             if cursor.isMultiple(of: 128) { try Task.checkCancellation() }
             let i = cursor
             cursor += 1
@@ -418,18 +424,32 @@ enum SparseSpeechRecovery {
                     else { continue }
                 }
             }
-            guard i - kept >= anchorCount, words.count - cursor >= anchorCount else { continue }
+            // A short-window check can fail on exactly the same speech as
+            // an extended one. A sustained stall is worth marking even
+            // after the section's decode budget has already been spent.
+            let duration = end - start
+            let warnIfUnresolved = !ordinary || (
+                duration >= 18_000 && cursor - i <= duration / 2_500 &&
+                words[i..<cursor].contains { token in
+                    guard let a = token.startMS, let b = token.endMS else { return false }
+                    return b - a >= 6_000
+                }
+            )
+            guard i >= kept else { continue }
             let context = ordinary ? paddingMS : min(10_000, (59_000 - (end-start)) / 2)
             let left = start - min(context, start - pageStart)
             let right = end + min(context, pageEnd - end)
-            guard left >= lastRead, speechEnergy(samples, in: ((start - offsetMS) * 16)..<((end - offsetMS) * 16))
-            else { continue }
-            budget -= 1
-            lastRead = right
+            let canRetry = budget > 0 && left >= lastRead &&
+                i - kept >= anchorCount && words.count - cursor >= anchorCount
+            guard canRetry || warnIfUnresolved else { continue }
             try Task.checkCancellation()
-            let audio = samples[((left - offsetMS) * 16)..<((right - offsetMS) * 16)]
+            guard speechEnergy(samples, in: ((start - offsetMS) * 16)..<((end - offsetMS) * 16))
+            else { continue }
             var candidate: (range: Range<Int>, words: [RecognizedToken])?
-            if ordinary || allowExtension() {
+            if canRetry && (ordinary || allowExtension()) {
+                budget -= 1
+                lastRead = right
+                let audio = samples[((left - offsetMS) * 16)..<((right - offsetMS) * 16)]
                 do {
                     // checkGap also checks per-segment no-speech and token confidence.
                     let retry = try await decode(audio, left, language, true)
@@ -445,7 +465,7 @@ enum SparseSpeechRecovery {
                 result.append(contentsOf: words[kept..<fix.range.lowerBound])
                 result.append(contentsOf: fix.words)
                 kept = fix.range.upperBound
-            } else if !ordinary {
+            } else if warnIfUnresolved {
                 // Preserve every original word, ID position and time. A
                 // failed check must not turn a very sparse span into a task.
                 result.append(contentsOf: words[kept..<i])

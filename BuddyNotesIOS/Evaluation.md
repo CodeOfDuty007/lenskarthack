@@ -254,6 +254,16 @@ On a separate natural 7.5-minute input, the first read assigned just six words t
 
 **Notes.** A mixed set of 16 native Mac replays included personal speech, a manually prepared passage, synthetic English and Hindi exchanges and longer stress inputs. All 16 completed the local notes path. In the final run, 13 also returned an overview accepted by the source checks. This varies across model runs. Passing those checks does not prove that the overview captured the main decision.
 
+## When a short reread fails in build 35
+
+Two fresh reads of the same audio stretched six words across 33.62 seconds in one case and 23.70 seconds in the other. The second run used the existing short-window path. That path could keep all six words without warning on a failed retry. A third pass produced much denser text, illustrating how much the decoder can vary between runs. No manual reference is available for this audio.
+
+**The change.** In the existing short-window check, a passage is especially suspect if it spans at least 18 seconds, averages 2.5 seconds or more per word and has one word lasting at least six seconds. The audio must also have enough energy and variation. If a replacement cannot be verified, these words need review. The timing check can still flag them after an unrelated decoder loop has been removed or the section’s reread budget is gone. Neither situation starts a new model call. Pauses and stationary signals have separate controls.
+
+**Controlled replay.** I kept the PCM, timings and 25 previously recorded model responses for 39 inputs, including repeated versions of some recordings and deliberately damaged transcripts. All 39 kept the same words and times. The updated reader requested the same 25 views of the audio, with no additional requests. Five inputs gained 35 word warnings in total. The other 34 stayed identical. The five include multiple versions of the same failure. In AMI IS1009a four suspect words covered 22.22 seconds with no word starts in the human reference. Noise can trigger a warning even without speech.
+
+**Natural timing variants.** With an inconclusive reread forced on the two sparse variants, each returned six flagged words. The denser variant made no extra request. Replaying the 1,345-word variant through the speaker pipeline preserved each word, identifier and time. The six affected words shared a 49-word overlapping turn with incomplete word-level timing and no sentence boundary. The app flags that whole turn for review so it keeps the context together. These cases measure the warning policy. A fresh decode can produce different words and clocks, and an unflagged passage can still be wrong. No additional automatic task or speaker attribution was inferred by this policy.
+
 ## Device checks before release
 
 1. On an existing installation, preserve the library and compare meeting IDs, titles, transcript counts and confirmed tasks before and after an in-place update. Confirm a manual rename and a corrected deadline survive relaunch.

@@ -360,6 +360,66 @@ struct SparseSpeechRecoveryTests {
         }
     }
 
+    /// A failed short reread used to return a clean-looking line even
+    /// when a single word spanned nearly ten seconds of active audio.
+    private static func severe(from start: Int) -> [RecognizedToken] {
+        let before = phrase("Here is the timeline", from: start - 2_000, step: 500)
+        var middle = phrase("we can do it then yes", from: start, step: 2_000)
+        var clock = start
+        for (n,duration) in [3_400, 2_100, 3_800, 2_000, 2_100, 9_600].enumerated() {
+            middle[n].startMS = clock
+            clock += duration
+            middle[n].endMS = clock
+        }
+        return before + middle + phrase("Next comes the rehearsal", from: clock, step: 500)
+    }
+
+    @Test func warnsAboutSevereShortStallsOnlyInVaryingAudio() async throws {
+        let input = Self.severe(from: 14_000)
+        var flagged = input
+        for k in 4..<10 { flagged[k].uncertainWording = true }
+        let result = try await RepetitionRecovery.recover(input, samples: Self.varying(50), offsetMS: 0,
+                                                          language: .automatic) { frames, at, _, strict in
+            #expect(strict && at == 8_600 && frames.count == 33_800 * 16)
+            throw SpeechFailure.recognitionFailed
+        }
+        #expect(result == flagged)
+        for level: Float in [0.0, 0.07] {
+            let steady = [Float](repeating: level, count: 50 * 16_000)
+            let quiet = try await RepetitionRecovery.recover(input, samples: steady, offsetMS: 0,
+                                                              language: .english) { _, _, _, _ in
+                Issue.record("No extra read for a steady signal")
+                return []
+            }
+            #expect(quiet == input)
+        }
+    }
+
+    @Test func stillMarksStalledSpeechAfterTheReadBudgetIsSpent() async throws {
+        let start = Self.original.count
+        let input = Self.original + Self.severe(from: 43_000)
+        var flagged = input
+        for k in (start+4)..<(start+10) { flagged[k].uncertainWording = true }
+        let result = try await RepetitionRecovery.recover(input, samples: Self.varying(78), offsetMS: 0,
+                                                          language: .english) { _, at, _, _ in
+            #expect(at == 8_600, "Only the first, milder passage should consume inference")
+            return []
+        }
+        #expect(result == flagged)
+    }
+
+    @Test func reviewAfterALoopRepairCannotStartAnotherModelCall() async throws {
+        let input = Self.severe(from: 14_000)
+        let warned = try await SparseSpeechRecovery.recover(input, samples: Self.varying(50), offsetMS: 0,
+                                                            language: .automatic, page: nil,
+                                                            reviewOnly: true) { _, _, _, _ in
+            Issue.record("The repaired transcript is for timing checks only")
+            return []
+        }
+        #expect(warned.map(\.text) == input.map(\.text))
+        #expect(warned.indices.filter { warned[$0].uncertainWording == true } == Array(4..<10))
+    }
+
     @Test func weakEdgesMayBeDiscardedButEveryKeptWordMustPass() {
         func replace(_ tokens: [RecognizedToken]) -> [RecognizedToken]? {
             SparseSpeechRecovery.replacement(in: Self.original, run: Self.run,
@@ -451,6 +511,28 @@ struct CollapsedLoopRecoveryTests {
         #expect(result.map(\.text) == Self.repaired.map(\.text))
         #expect(result.map(\.startMS) == Self.repaired.map(\.startMS))
         #expect(result.indices.filter{ result[$0].uncertainWording == true } == [4,5])
+    }
+
+    @Test func repairsOnlyTheLoopAndFlagsASeparateStall() async throws {
+        var audio = [Float](repeating: 0.025, count: 50 * 16_000)
+        for i in stride(from: 0, to: audio.count, by: 6_400) {
+            for t in i..<(i + 3_200) { audio[t] = 0.1 }
+        }
+        let passage = ["we", "can", "meet", "right", "after", "lunch"].enumerated().map { i, text in
+            let a = 17_000 + i * 3_000
+            return RecognizedToken(text: text, startMS: a, endMS: a + (i == 5 ? 7_000 : 3_000), timing: .word)
+        }
+        let end = Self.line("bring the checklist too", 39_000)
+        let input = Self.broken + passage + end
+        let output = try await RepetitionRecovery.recover(input, samples: audio, offsetMS: 0,
+                                                          language: .automatic) { _, at, _, strict in
+            #expect(at == 5_460 && strict, "Only the repeated phrase needs a model call")
+            return Self.repaired
+        }
+        #expect(output.map(\.text) == (Self.repaired + passage + end).map(\.text))
+        let stall = output.dropFirst(Self.repaired.count).prefix(passage.count)
+        #expect(stall.count == 6 && stall.allSatisfy { $0.uncertainWording == true })
+        #expect(Array(output.suffix(4)) == end)
     }
 
     @Test func needsTwoUniqueMeasuredPhrasesAndNoExtraSpeech() {
