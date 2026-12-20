@@ -62,6 +62,23 @@ struct ReviewedText {
         return TranscriptParts(words: [], turns: [], speakerIDs: [], reviewItems: items)
     }
 
+    /// Preserve speaker attribution when only the reading is unreliable.
+    func withWordingReview(_ turns: [Turn], customWords: [Word]? = nil) -> [Turn] {
+        var flagged = text.uncertainWordIDs
+        guard !flagged.isEmpty else { return turns }
+        if let customWords {
+            let source = flagged
+            flagged = Set(zip(text.words,customWords).compactMap { source.contains($0.id) ? $1.id : nil })
+        }
+        return turns.map { turn in
+            guard !flagged.isDisjoint(with:turn.wordIDs), !turn.wordReviewReasons.contains(.unclearWords) else { return turn }
+            return Turn(id: turn.id, startMS: turn.startMS, endMS: turn.endMS, wordIDs: turn.wordIDs,
+                        text: turn.text, speakerID: turn.speakerID, status: turn.status, overlap: turn.overlap,
+                        wordReviewReasons: turn.wordReviewReasons + [.unclearWords],
+                        speakerReviewReasons: turn.speakerReviewReasons)
+        }
+    }
+
     func unresolved(unclear: Bool = false) -> TranscriptParts {
         let disputed = text.disputedWordIDs
         // Failure to assign a speaker must not expand a conversation into
@@ -96,7 +113,7 @@ struct ReviewedText {
             phrase.append(word)
         }
         flush()
-        return TranscriptParts(words: text.words, turns: turns, speakerIDs: [], reviewItems: reviews(near: turns))
+        return TranscriptParts(words: text.words, turns: withWordingReview(turns), speakerIDs: [], reviewItems: reviews(near: turns))
     }
 
     /// A custom stage can use its own IDs but must preserve the source tokens.
@@ -112,7 +129,7 @@ struct ReviewedText {
                         wordReviewReasons: turn.wordReviewReasons + [.draftFinalDisagreement],
                         speakerReviewReasons: turn.speakerReviewReasons)
         }
-        return TranscriptParts(words: parts.words, turns: turns, speakerIDs: parts.speakerIDs,
+        return TranscriptParts(words: parts.words, turns: withWordingReview(turns, customWords: parts.words), speakerIDs: parts.speakerIDs,
                                reviewItems: parts.reviewItems + reviews(near: turns))
     }
 

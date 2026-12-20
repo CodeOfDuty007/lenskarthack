@@ -88,15 +88,25 @@ import Combine
         model.inferenceProgress(two, order: 30, message: "Transcribing · 30%")
         model.inferenceProgress(one, order: 200, message: "Old session")
         precondition(model.subtitle == "Transcribing · 35%")
+        model.offerSection(one, throughMS:9_000,passages:["Unrelated"])
         model.offerReading(one, passages: ["Earlier meeting"])
         precondition(model.earlyReading.isEmpty)
+        model.offerSection(two, throughMS:3_000,passages:["First"])
+        model.offerSection(two, throughMS:2_000,passages:["Late"])
+        model.offerSection(two, throughMS:3_000,passages:["Duplicate"])
+        model.offerSection(two, throughMS:6_000,passages:["Second"])
+        precondition(model.readingThroughMS == 6_000 && model.earlyReading == ["First","Second"])
+        precondition(model.record == nil && model.lines.isEmpty && model.notesPanel == nil)
         model.offerReading(two, passages: ["A paragraph", "Another paragraph"])
+        model.offerSection(two, throughMS:7_000,passages:["After final"])
+        precondition(model.readingThroughMS == 0)
         model.offerReading(two, passages: ["Duplicate"])
         precondition(model.earlyReading == ["A paragraph", "Another paragraph"])
         precondition(model.record == nil && model.lines.isEmpty && model.notesPanel == nil)
         model.inferenceProgress(two, order: 101, message: "Separating voices")
         precondition(model.subtitle == "Separating voices" && model.recordingClock == model.seconds)
         model.present(two,rows:rows,duration:9,partial:true,gaps:["Gap at 3s"],configuration:"mock",inputRevision:"b")
+        model.offerSection(two, throughMS:8_000, passages:["After handoff"])
         model.offerReading(two, passages: ["Late reading"])
         precondition(model.earlyReading.isEmpty)
         precondition(model.isPartial && model.notesPanel == nil && !model.notesBusy && model.history.count == 2)
@@ -188,6 +198,8 @@ import Combine
         try await recovery(store, rows:rows)
         try await sharedHistory(store, rows:rows)
         try await asynchronousHistory(store, rows:rows)
+        try await persistentChecks(store, rows:rows)
+        try await earlySave(store,rows:rows)
         try await speechReview(store)
         try await taskReviewIsolation(store)
         dueOrdering()
@@ -657,6 +669,169 @@ private extension ProductTests {
 }
 
 private extension ProductTests {
+    @MainActor static func earlySave(_ storage:MeetingHistory, rows:[ReviewLine]) async throws {
+        let local = MeetingHistory(directory:storage.directory.appending(path:"live"),localNotes:true)
+        let model = MeetingProduct(storage:local,backgroundReads:true,generator:{ turns in
+            LocalBrief.quickSummary(turns)!
+        })
+        var log = [String]()
+        var expiry = [@MainActor @Sendable () -> Void]()
+        model.connect(start:{ _ in }, stop:{ _ in log.append("stop") }, clear:{ _ in })
+        model.requestFinishingTime = { expired in
+            let ticket = expiry.count
+            log.append("request-\(ticket)")
+            expiry.append(expired)
+            return { log.append("end-\(ticket)") }
+        }
+        let id = stopped(model)
+        precondition(log == ["request-0","stop"] && model.savingLiveTranscript)
+        model.processing(id,message:"Speakers")
+        model.offerReading(id,passages:["Temporary reading"])
+        let before = try local.records()
+        precondition(before.items.isEmpty && expiry.count == 1)
+        model.present(id,rows:rows,duration:9,configuration:"fixture",inputRevision:"final")
+        // No yield to the notes worker. Simulate reopening only the file that
+        // is available immediately after the validated live terminal arrives.
+        let data = try Data(contentsOf:local.directory.appending(path:id.uuidString+".json"))
+        let checkpoint = try JSONDecoder().decode(ReviewRecord.self,from:data)
+        precondition(model.preparingTranscript && !model.savingLiveTranscript)
+        precondition(checkpoint.original == rows && checkpoint.storageVersion != nil && checkpoint.summary == nil)
+        let recovered = try local.load(id)
+        precondition(recovered.summary?.items.contains { $0.owner == "B" && $0.due == "Monday" } == true)
+        for _ in 0..<500 where model.preparingTranscript || model.loadingHistory || model.notesBusy || log.count < 3 {
+            try await Task.sleep(for:.milliseconds(10))
+        }
+        precondition(!model.hasPendingSave && model.phase == .done && model.history.map(\.id) == [id])
+        precondition(log == ["request-0","stop","end-0"])
+        let updated = try local.load(id)
+        precondition(updated.original == rows && updated.storageVersion != checkpoint.storageVersion)
+        model.ready()
+        model.start()
+        let interrupted = model.meetingID!
+        model.recordingBegan(interrupted,continuesWhenLocked:true)
+        model.processing(interrupted,message:"Input lost")
+        expiry[0]()
+        precondition(log.last == "request-1")
+        expiry[1]()
+        expiry[1]()
+        model.processing(interrupted,message:"Closing")
+        model.fail(interrupted,reason:"No audio")
+        precondition(log.suffix(2) == ["request-1","end-1"] && expiry.count == 2)
+        model.ready()
+        let cancelled = UUID()
+        precondition(model.beginImport(cancelled,recordedAt:Date()))
+        model.present(cancelled,rows:rows,duration:9,configuration:"test",inputRevision:"file")
+        precondition(model.preparingTranscript && !model.savingLiveTranscript)
+        model.cancelled(cancelled)
+        precondition(log.suffix(2) == ["request-2","end-2"])
+        let latest = try local.records()
+        precondition(latest.items.map(\.id) == [id])
+        try local.remove(id)
+        model.requestFinishingTime = { _ in nil }
+        let last = stopped(model)
+        model.fail(last,reason:"Stopped")
+        precondition(model.phase == .failed)
+        print("PASS · save live words first, recover after termination, one request per Stop, cancellation and expiry")
+    }
+
+    @MainActor static func persistentChecks(_ storage: MeetingHistory, rows:[ReviewLine]) async throws {
+        let cache = storage.directory.appending(path:"checks.dat")
+        let folder = storage.directory.appending(path:"checked")
+        let store = MeetingHistory(directory:folder,localNotes:true,validationFile:cache)
+        let review = MeetingHistory(directory:folder,localNotes:true)
+        var record = ReviewRecord(id:UUID(),date:Date(timeIntervalSince1970:1_700_000_000),
+            timeZone:"Asia/Kolkata",duration:9,expected:0,original:rows,isPartial:false,
+            gaps:[],configuration:"synthetic",inputRevision:"same",measurements:[])
+        precondition(record.prepareLocalNotes())
+        record.originalNotes = record.summary
+        record.localNotesVersion = ReviewRecord.extractionVersion - 1
+        try store.save(&record)
+        let source = folder.appending(path:record.id.uuidString+".json")
+        let bytes = try Data(contentsOf:source)
+        func scan(_ library:MeetingHistory) async throws -> ReviewRecord {
+            var seen = [ReviewRecord]()
+            let bad = try await library.scanRecords { value, last in
+                precondition(last)
+                seen.append(value)
+            }
+            precondition(bad == 0 && seen.count == 1)
+            return seen[0]
+        }
+        func same(_ a: MeetingSearchIndex, _ b: MeetingSearchIndex) -> Bool {
+            guard a.meeting == b.meeting, a.group == b.group, a.suggestions == b.suggestions,
+                  a.storageVersion == b.storageVersion, a.documents.count == b.documents.count,
+                  a.overviewPassages?.map(\.id) == b.overviewPassages?.map(\.id),
+                  a.overviewPassages?.map(\.ids) == b.overviewPassages?.map(\.ids),
+                  a.overviewPassages?.map(\.text) == b.overviewPassages?.map(\.text)
+            else { return false }
+            return zip(a.documents,b.documents).allSatisfy {
+                $0.hit == $1.hit && $0.body == $1.body && $0.title == $1.title && $0.ascii == $1.ascii
+            }
+        }
+        let initial = try await scan(store)
+        let full = try review.load(record.id)
+        let expected = MeetingSearchIndex(full)
+        func compare() async throws {
+            var matches = 0
+            let bad = try await store.scanIndexes { index, last in
+                precondition(last && same(index,expected))
+                matches += 1
+            }
+            precondition(bad == 0 && matches == 1)
+        }
+        try await compare()
+        let receipt = try Data(contentsOf:cache)
+        try await compare()
+        let again = try await scan(store)
+        let direct = try store.load(record.id)
+        let unchanged = try Data(contentsOf:source)
+        precondition(initial == full && again == full && direct == full && bytes == unchanged)
+        precondition(receipt.count > 32 && initial.localNotesVersion == ReviewRecord.extractionVersion)
+        let encoded = String(decoding:receipt.dropFirst(32),as:UTF8.self)
+        precondition(!encoded.contains(record.id.uuidString) && !encoded.contains(expected.meeting.title))
+        precondition(!rows.contains { $0.text.count > 8 && encoded.contains($0.text) })
+        var flipped = receipt
+        flipped[flipped.count-2] ^= 1
+        for broken in [Data([0,1]), Data(repeating:0,count:32), flipped] {
+            try broken.write(to:cache)
+            let fresh = try await scan(store)
+            try await compare()
+            let repaired = try Data(contentsOf:cache)
+            precondition(fresh == full && repaired == receipt)
+        }
+        // Keep the ID, byte count, revision and storage token intact while
+        // contradicting the saved task with the new speaker in the source.
+        let changed = Data(String(decoding:bytes,as:UTF8.self)
+            .replacingOccurrences(of:#""sourceSpeakerID":"B""#, with:#""sourceSpeakerID":"A""#)
+            .replacingOccurrences(of:#""person":"B""#, with:#""person":"A""#).utf8)
+        precondition(changed != bytes && changed.count == bytes.count)
+        try changed.write(to:source)
+        let revised = try store.load(record.id)
+        let rechecked = try review.load(record.id)
+        precondition(revised == rechecked && revised.summary?.items.contains { $0.owner == "A" } == true)
+        precondition(revised.originalNotes == nil && revised.summary?.items.contains { $0.owner == "B" } == false)
+        do {
+            _ = try await store.scanRecords { _,_ in throw CancellationError() }
+            preconditionFailure("Aborted scans must never finish")
+        } catch is CancellationError {}
+        let afterCancel = try Data(contentsOf:cache)
+        precondition(receipt == afterCancel)
+        let repaired = try await scan(store)
+        let empty = try Data(contentsOf:cache)
+        precondition(repaired == rechecked && empty.isEmpty, "Do not certify repaired summaries")
+        try bytes.write(to:source)
+        let withoutCache = MeetingHistory(directory:folder,localNotes:true,
+                                          validationFile:folder.appending(path:"missing/file.dat"))
+        let noFile = try await scan(withoutCache)
+        precondition(noFile == full)
+        try store.remove(record.id)
+        try receipt.write(to:cache)
+        let failures = try await store.scanRecords { _,_ in preconditionFailure("Deleted meeting returned") }
+        let afterDelete = try Data(contentsOf:cache)
+        precondition(failures == 0 && afterDelete.isEmpty)
+        print("PASS · exact summary validation, updated evidence, corrupt cache, cancellation and deletion")
+    }
+
     @MainActor static func asynchronousHistory(_ storage: MeetingHistory, rows:[ReviewLine]) async throws {
         let local = MeetingHistory(directory:storage.directory,localNotes:true)
         let producer = product(local)

@@ -78,7 +78,7 @@ public struct DefaultTranscriptStage: TranscriptStage {
         let disputed = reviewed.materialWordIDs
         let result = simple.attribute(words: text.words, segments: segments, disputedWordIDs: disputed)
         let turns = Self.isolateDisputes(result.turns, words:text.words, disputed:disputed)
-        return TranscriptParts(words: text.words, turns: turns, speakerIDs: result.speakerIDs,
+        return TranscriptParts(words: text.words, turns: reviewed.withWordingReview(turns), speakerIDs: result.speakerIDs,
                                reviewItems: reviewed.reviews(near: turns))
     }
 

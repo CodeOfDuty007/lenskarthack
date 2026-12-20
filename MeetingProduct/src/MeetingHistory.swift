@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 /// Private disagreement evidence only. A reading is never a transcript turn
 /// or a source of speaker identity. The app stores it in the protected record.
@@ -63,11 +64,15 @@ struct ReviewLine: Codable, Sendable, Equatable, Identifiable {
     var person: String
     var firstPass: String?
     var uncertainWords: Bool
+    // Optional for earlier files. A caption disagreement alone need not
+    // invalidate an otherwise clear meeting topic.
+    var decoderWarning: Bool?
     var reviewReason: String?
 
     init(id: String, start: Double?, end: Double?, text: String, person: String?,
          sourceSpeakerID: String? = nil, firstPass: String? = nil, overlap: Bool = false,
-         uncertainWords: Bool = false, reviewReason: String? = nil, wordIDs: [String] = []) {
+         uncertainWords: Bool = false, reviewReason: String? = nil, wordIDs: [String] = [],
+         decoderWarning: Bool = false) {
         self.id = id
         let valid = (start?.isFinite == true && end?.isFinite == true && (start ?? -1) >= 0 && (end ?? 0) > (start ?? 0))
         self.start = valid ? (start ?? 0) : 0
@@ -82,6 +87,7 @@ struct ReviewLine: Codable, Sendable, Equatable, Identifiable {
         self.firstPass = firstPass != nil && firstPass == reported ? self.person : firstPass
         self.overlap = overlap
         self.uncertainWords = uncertainWords
+        self.decoderWarning = decoderWarning ? true : nil
         self.reviewReason = reviewReason
         self.wordIDs = wordIDs
     }
@@ -150,8 +156,8 @@ struct MeetingListItem: Identifiable, Equatable, Sendable {
 
 /// A revision identifies the exact accepted source and its aliases. Undo removes
 /// the most recent overlay, then advances the clock so stale generation cannot win.
-struct ReviewRecord: Codable, Sendable {
-    enum Change: Codable, Sendable {
+struct ReviewRecord: Codable, Sendable, Equatable {
+    enum Change: Codable, Sendable, Equatable {
         case alias(String, String)
         case title(String)  // An empty string restores the automatic title.
         case turnVoice(String, String)
@@ -202,7 +208,7 @@ struct ReviewRecord: Codable, Sendable {
     var summarySources: [[String]] = []
     var overviewSources: [String] = []
     var localNotesVersion: Int?
-    static let extractionVersion = 5
+    static let extractionVersion = 7
     var originalNotes: MeetingSummary?
     var originalStatus: String?
     var knownSpeakerIDs: [String]?
@@ -439,6 +445,7 @@ struct ReviewRecord: Codable, Sendable {
             touched.insert(i)
             rows[i].text = text
             rows[i].uncertainWords = false
+            rows[i].decoderWarning = nil
             rows[i].reviewReason = rows[i].voiceUnclear ? "Speaker unconfirmed" : nil
         }
         for change in changes {
@@ -565,6 +572,142 @@ struct ReviewRecord: Codable, Sendable {
 
 }
 
+/// Optional positions into the already validated original. Recreate only
+/// literal excerpts, never an inferred phrase or combined sentence. If even
+/// one excerpt can't be reproduced, use the full ranking algorithm instead.
+private struct HistorySelections: Codable, Equatable, Sendable {
+    struct Span: Codable, Equatable {
+        let row: Int
+        let start: Int
+        let count: Int
+        let index: Int
+        let uppercase: Bool
+
+        init?(_ value:String, row:Int, source:String, index:Int = 0) {
+            guard !value.isEmpty, let span = source.range(of:value,options:.caseInsensitive) else { return nil }
+            let original = String(source[span])
+            self.row = row
+            self.index = index
+            start = source.utf8.distance(from:source.startIndex,to:span.lowerBound)
+            count = original.utf8.count
+            uppercase = !original.utf8.elementsEqual(value.utf8)
+            guard string(in:source)?.utf8.elementsEqual(value.utf8) == true else { return nil }
+        }
+
+        func string(in source:String) -> String? {
+            let bytes = source.utf8
+            guard start >= 0, count > 0, start <= bytes.count, count <= bytes.count - start else { return nil }
+            let lower = bytes.index(bytes.startIndex, offsetBy:start)
+            let upper = bytes.index(lower, offsetBy:count)
+            guard let text = String(bytes:bytes[lower..<upper],encoding:.utf8) else { return nil }
+            return uppercase ? text.prefix(1).uppercased() + text.dropFirst() : text
+        }
+    }
+
+    var title: Span?
+    var excerpts: [Span]?
+
+    init() {}
+    init(_ index:MeetingSearchIndex, record:ReviewRecord) {
+        guard record.changes.isEmpty else { return }
+        for (i, line) in record.original.prefix(100).enumerated() {
+            if let span = Span(index.meeting.title,row:i,source:line.text) { title = span; break }
+        }
+        guard let passages = index.overviewPassages else { return }
+        var positions = [Span]()
+        for passage in passages {
+            guard passage.ids.count == 1, let row = passage.ids.first, row > 0, row <= record.original.count,
+                  let span = Span(passage.text,row:row-1,source:record.original[row-1].text,index:passage.id)
+            else { return }
+            positions.append(span)
+        }
+        excerpts = positions
+    }
+
+    func load(_ record:ReviewRecord) -> (String?,[LocalBrief.DigestPassage]?) {
+        let rows = record.original
+        guard record.changes.isEmpty, !record.isPartial, record.gaps.isEmpty else { return (nil,nil) }
+        let subject = title.flatMap { rows.indices.contains($0.row) ? $0.string(in:rows[$0.row].text) : nil }
+        guard let excerpts, excerpts.count <= 12 else { return (subject,nil) }
+        var restored = [LocalBrief.DigestPassage]()
+        for span in excerpts {
+            guard rows.indices.contains(span.row), span.index >= 0,
+                  let text = span.string(in:rows[span.row].text) else { return (subject,nil) }
+            restored.append(.init(ids:[span.row+1],text:text,id:span.index))
+        }
+        return (subject,restored)
+    }
+}
+
+/// A receipt contains a digest of the exact bytes previously checked with
+/// these rules and optional numeric offsets. No meeting text, name or ID goes
+/// in the cache. It can disappear at any time. Reads still decode and check
+/// the original file, including its IDs, evidence links and review flags.
+private struct HistoryChecks {
+    private static let maximum = 16_384
+    private static let maximumBytes = 4_194_304
+    private let file: URL?
+    private let scope: Data
+    private let previous: [String:HistorySelections]
+    private var current = [String:HistorySelections]()
+
+    init(file: URL?, localNotes: Bool) {
+        self.file = file
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "development"
+        let environment = ProcessInfo.processInfo.operatingSystemVersionString
+        let region = "\(Locale.current.identifier)|\(TimeZone.current.identifier)|\(Calendar.current.identifier)"
+        scope = Data("history-2|\(build)|\(ReviewRecord.extractionVersion)|\(localNotes)|\(environment)|\(region)|".utf8)
+        guard let file, let size = try? file.resourceValues(forKeys:[.fileSizeKey]).fileSize,
+              size > 32, size <= Self.maximumBytes,
+              let data = try? Data(contentsOf:file), data.count == size,
+              SHA256.hash(data:data.dropFirst(32)).elementsEqual(data.prefix(32)),
+              let loaded = try? JSONDecoder().decode([String:HistorySelections].self,from:data.dropFirst(32)),
+              loaded.count <= Self.maximum else { previous = [:]; return }
+        previous = loaded
+    }
+
+    func fingerprint(_ data: Data) -> String? {
+        guard file != nil else { return nil }
+        var hash = SHA256()
+        hash.update(data:scope)
+        hash.update(data:data)
+        return Data(hash.finalize()).base64EncodedString()
+    }
+
+    mutating func alreadyChecked(_ key: String) -> Bool {
+        guard let positions = previous[key] else { return false }
+        if current.count < Self.maximum { current[key] = positions }
+        return true
+    }
+
+    mutating func remember(_ key: String) {
+        if current.count < Self.maximum { current[key] = HistorySelections() }
+    }
+
+    mutating func index(_ record:ReviewRecord, key:String?) -> MeetingSearchIndex {
+        guard let key, current[key] != nil else { return MeetingSearchIndex(record) }
+        if let saved = previous[key], saved != HistorySelections() {
+            return MeetingSearchIndex(record, positions:saved)
+        }
+        let index = MeetingSearchIndex(record)
+        current[key] = HistorySelections(index,record:record)
+        return index
+    }
+
+    func finish() {
+        guard let file, current != previous else { return }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let content = try? encoder.encode(current), content.count + 32 <= Self.maximumBytes else { return }
+        let bytes = current.isEmpty ? Data() : Data(SHA256.hash(data:content)) + content
+        #if os(iOS)
+        try? bytes.write(to:file,options:[.atomic,.completeFileProtection])
+        #else
+        try? bytes.write(to:file,options:[.atomic])
+        #endif
+    }
+}
+
 /// Only the local review record is serializable. PCM, voice features and the
 /// rolling preview are excluded. Private dispute excerpts live in this same
 /// protected file and disappear on deletion. Each file is replaced atomically.
@@ -577,11 +720,20 @@ struct MeetingHistory {
     // Custom stores may use a different notes provider. The phone's store
     // always has transcript-based notes, even while inference is unavailable.
     let localNotes: Bool
+    private let validationFile: URL?
+    private static var defaultChecks: URL? {
+        #if os(iOS) && !targetEnvironment(macCatalyst)
+        return URL.cachesDirectory.appending(path:"BuddyHistoryChecks.dat")
+        #else
+        return nil
+        #endif
+    }
     init() {
         self.init(directory:URL.applicationSupportDirectory.appending(path:"BuddyMeetings", directoryHint:.isDirectory),
-                  localNotes:true)
+                  localNotes:true,validationFile:Self.defaultChecks)
     }
-    init(directory: URL, localNotes: Bool = false) {
+    init(directory: URL, localNotes: Bool = false, validationFile: URL? = nil) {
+        self.validationFile = validationFile
         self.directory = directory
         self.localNotes = localNotes
     }
@@ -629,7 +781,10 @@ struct MeetingHistory {
         try target.setResourceValues(flags)
     }
     private func read(_ id: UUID) throws -> ReviewRecord {
-        var record = try JSONDecoder().decode(ReviewRecord.self,from:Data(contentsOf:file(id)))
+        try decode(id, data:Data(contentsOf:file(id)))
+    }
+    private func decode(_ id: UUID, data: Data) throws -> ReviewRecord {
+        var record = try JSONDecoder().decode(ReviewRecord.self,from:data)
         // Old JSON has no token. Such files still count as previously saved.
         if record.storageVersion == nil { record.storageVersion = id }
         guard record.id == id, !record.original.isEmpty, record.duration.isFinite, record.duration >= 0,
@@ -641,11 +796,55 @@ struct MeetingHistory {
         }
         return record
     }
+    private struct Pending {
+        let record: ReviewRecord
+        let fingerprint: String?
+    }
+
+    private func pending(_ id: UUID, checks: HistoryChecks?) throws -> Pending {
+        // Decode the same immutable bytes that the digest refers to, even
+        // when another window replaces the file during a library scan.
+        let data = try Data(contentsOf:file(id))
+        return Pending(record:try decode(id, data:data), fingerprint:checks?.fingerprint(data))
+    }
+
+    private func resolve(_ entry: Pending, checks: inout HistoryChecks) -> ReviewRecord {
+        let stored = entry.record
+        guard let key = entry.fingerprint else { return checked(stored) }
+        var candidate = stored
+        // Older local summaries can be identical after a rules upgrade
+        // apart from the version number. Only the full equality check below
+        // can certify this promotion. Never cache a repair or new summary.
+        if localNotes, candidate.notesEngine == "On-device transcript",
+           candidate.summary != nil, candidate.summary?.plainOverview == nil,
+           !candidate.isPartial, candidate.gaps.isEmpty {
+            candidate.localNotesVersion = ReviewRecord.extractionVersion
+        }
+        if checks.alreadyChecked(key) { return candidate }
+        let result = checked(stored)
+        if result == candidate { checks.remember(key) }
+        return result
+    }
+
     func load(_ id: UUID) throws -> ReviewRecord {
-        checked(try read(id))
+        guard validationFile != nil else { return checked(try read(id)) }
+        var checks = HistoryChecks(file:validationFile, localNotes:localNotes)
+        let entry = try pending(id, checks:checks)
+        return resolve(entry,checks:&checks)
     }
     private func checked(_ stored: ReviewRecord) -> ReviewRecord {
         var record = stored
+        // A rules upgrade would otherwise run the same reconciliation for
+        // the original notes and the replacement. Regenerate once, checking
+        // the entire original result including review flags and evidence.
+        // Earlier edits and disputes always take the independent checks.
+        if localNotes, stored.notesEngine == "On-device transcript",
+           stored.localNotesVersion != ReviewRecord.extractionVersion,
+           stored.summary?.citedRows == [], stored.originalNotes == stored.summary,
+           stored.changes.isEmpty, stored.reviewItems?.isEmpty != false {
+            if record.prepareLocalNotes(), record.summary == stored.originalNotes { return record }
+            record = stored
+        }
         record.checkStoredNotes()
         // Recompute old excerpt-only and interrupted sessions in memory. A
         // read never writes to disk or invalidates another scene's save token.
@@ -661,43 +860,60 @@ struct MeetingHistory {
         return (result.items.map(\.item), result.unreadable)
     }
     func records() throws -> (items:[ReviewRecord], unreadable:Int) {
-        let pending = try readQueue(cancellable:false)
-        return (pending.items.reversed().map(checked),pending.unreadable)
+        let pending = try readQueue(cancellable:false,checks:nil)
+        return (pending.items.reversed().map { checked($0.record) },pending.unreadable)
     }
 
     /// Read each saved file once. Only the actual meeting date gives the
     /// right order after imports, edits and renames. Unchecked notes never
     /// leave this store, even during a progressive library scan.
-    private func readQueue(cancellable:Bool) throws -> (items:[ReviewRecord], unreadable:Int) {
+    private func readQueue(cancellable:Bool, checks:HistoryChecks?) throws -> (items:[Pending], unreadable:Int) {
         let urls: [URL]
         do {
             urls = try FileManager.default.contentsOfDirectory(at:directory,includingPropertiesForKeys:nil,options:.skipsHiddenFiles)
         } catch let e as CocoaError where e.code == .fileReadNoSuchFile || e.code == .fileNoSuchFile {
             return ([],0)
         }
-        var items = [ReviewRecord]()
+        var items = [Pending]()
         var errors = 0
         for url in urls {
             if cancellable { try Task.checkCancellation() }
             guard url.pathExtension == "json", let id = UUID(uuidString:url.deletingPathExtension().lastPathComponent) else { continue }
-            do { items.append(try read(id)) }
+            do { items.append(try pending(id,checks:checks)) }
             catch let e as CocoaError where e.code == .fileReadNoSuchFile || e.code == .fileNoSuchFile {
                 // A deletion may race the directory listing.
                 continue
             } catch { errors += 1 }
         }
-        items.sort { $0.date == $1.date ? $0.id.uuidString > $1.id.uuidString : $0.date < $1.date }
+        items.sort { a,b in
+            let lhs = a.record, rhs = b.record
+            return lhs.date == rhs.date ? lhs.id.uuidString > rhs.id.uuidString : lhs.date < rhs.date
+        }
         return (items,errors)
     }
 
     /// Stream validated revisions newest first and release their raw rows
-    /// as each immutable index takes their place. No sidecar data is stored.
+    /// as each immutable index takes their place. Only successful scans
+    /// can replace the disposable receipt set. Meeting files are never edited.
     func scanRecords(_ accept: (ReviewRecord, Bool) async throws -> Void) async throws -> Int {
-        var queue = try readQueue(cancellable:true)
+        try await scan(prepare:{ _,record,_ in record }, accept)
+    }
+
+    func scanIndexes(_ accept: (MeetingSearchIndex, Bool) async throws -> Void) async throws -> Int {
+        try await scan(prepare:{ checks,record,key in checks.index(record,key:key) }, accept)
+    }
+
+    private func scan<Value>(prepare: (inout HistoryChecks,ReviewRecord,String?) -> Value,
+                             _ accept:(Value,Bool) async throws -> Void) async throws -> Int {
+        var checks = HistoryChecks(file:validationFile,localNotes:localNotes)
+        var queue = try readQueue(cancellable:true,checks:checks)
         while let next = queue.items.popLast() {
             try Task.checkCancellation()
-            try await accept(checked(next),queue.items.isEmpty)
+            let record = resolve(next,checks:&checks)
+            try await accept(prepare(&checks,record,next.fingerprint),queue.items.isEmpty)
         }
+        try Task.checkCancellation()
+        if queue.unreadable == 0 { checks.finish() }
         return queue.unreadable
     }
     func remove(_ id: UUID) throws {
@@ -854,7 +1070,7 @@ enum MeetingDue {
         }
         // Never turn separate numbers into a single time. Only a meridiem
         // or an explicit o'clock suffix may be joined to an hour.
-        let suffixes = ["am","pm","a.m.","p.m.","a.m","p.m","o’clock","o'clock"]
+        let suffixes = ["am","pm","am.","pm.","a.m.","p.m.","a.m","p.m","o’clock","o'clock"]
         guard clockWords.count == 1 || (clockWords.count == 2 && suffixes.contains(clockWords.last ?? "")) else {
             return .unknown
         }
@@ -1007,6 +1223,11 @@ struct MeetingSearchIndex: Sendable {
 
     init(_ record: ReviewRecord) {
         self.init(record, updating:false, reuse:nil, title:nil)
+    }
+
+    fileprivate init(_ record:ReviewRecord, positions:HistorySelections) {
+        let (title,passages) = positions.load(record)
+        self.init(record,updating:false,reuse:passages,title:title)
     }
 
     private init(_ record: ReviewRecord, updating:Bool, reuse:[LocalBrief.DigestPassage]?, title:String?) {
@@ -1359,6 +1580,11 @@ enum MeetingTopic {
     }
 
     static func title(overview:String?, decision:String?, task:String?, rows:[ReviewLine], blocked:Set<Int>, date:Date, timeZone:String) -> String {
+        // When the whole clip needs a wording check, any inferred title
+        // would repeat the same unreliable reading as an established fact.
+        if !rows.isEmpty, rows.allSatisfy({ $0.uncertainWords && $0.decoderWarning == true }) {
+            return dateTitle(date,timeZone:timeZone)
+        }
         // A spoken introduction ("For the …, I'll …") names the meeting.
         // Confirming the first task should not rename it to that task's object.
         for row in rows.prefix(3) {
@@ -1372,9 +1598,7 @@ enum MeetingTopic {
             // The first sentence in a long recording may be a greeting or a
             // side issue. Prefer a recurring phrase over an incidental task.
             let clean = LocalBrief.cleanTurns(ReviewLine.turns(rows))
-            if let repeated = LocalBrief.recurringSubjects(clean).first {
-                return repeated.text.prefix(1).uppercased() + repeated.text.dropFirst()
-            }
+            if let title = LocalBrief.recurringTitle(clean) { return title }
         }
         if let decision, let topic = subject(decision,supportedBy:rows) { return topic }
         if let task, let topic = subject(task,supportedBy:rows) { return topic }

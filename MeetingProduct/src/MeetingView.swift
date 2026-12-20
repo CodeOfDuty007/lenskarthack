@@ -225,8 +225,22 @@ enum MeetingPresentation {
         private(set) var current = ""
         private var prefix = ""
 
+        // Compare the settled bytes in place. A change of normalization
+        // must invalidate the cache even when the visible words compare equal.
+        private func retainsPrefix(_ text: String) -> Bool {
+            guard !prefix.isEmpty else { return true }
+            let matches = prefix.utf8.withContiguousStorageIfAvailable { prior in
+                text.utf8.withContiguousStorageIfAvailable { next in
+                    guard next.count >= prior.count, let a = next.baseAddress,
+                          let b = prior.baseAddress else { return false }
+                    return memcmp(a, b, prior.count) == 0
+                }
+            }.flatMap { $0 }
+            return matches ?? text.utf8.starts(with: prefix.utf8)
+        }
+
         mutating func update(_ text: String) {
-            if !text.utf8.starts(with: prefix.utf8) {
+            if !retainsPrefix(text) {
                 settled.removeAll(keepingCapacity:true)
                 prefix = ""
             }
@@ -1106,7 +1120,8 @@ struct MeetingScreen: View {
     // MARK: Capture
 
     private var live: some View {
-        VStack(spacing: 0) {
+        let still = reduceMotion || RecordingGlow.savingEnergy
+        return VStack(spacing: 0) {
             HStack(alignment: .center, spacing: 10) {
                 if let minimize {
                     circle("chevron.down", "Minimize recording", action: minimize)
@@ -1116,7 +1131,7 @@ struct MeetingScreen: View {
                 Text("Live transcript").font(.headline).accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 4)
                 if !inputPaused {
-                    InkLevel(level: model.meter, still: reduceMotion || RecordingGlow.savingEnergy)
+                    InkLevel(level: model.meter, still: still)
                 }
                 RecordingClock(model: model)
                     .font(.body.weight(.medium))
@@ -1132,7 +1147,7 @@ struct MeetingScreen: View {
                                 .foregroundStyle(Color(white: 0.76))
                                 .fixedSize(horizontal:false, vertical:true)
                         }
-                        StreamingWords(words: paragraphs.current, still: reduceMotion)
+                        StreamingWords(words: paragraphs.current, still: still)
                             .foregroundStyle(model.draft.isEmpty ? muted : pearl)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .fixedSize(horizontal: false, vertical: true)
@@ -1156,7 +1171,7 @@ struct MeetingScreen: View {
                 }
                 .onScrollGeometryChange(for: CGFloat.self) { $0.contentSize.height } action: { old, height in
                     guard watchingDraft, height != old else { return }
-                    withAnimation(reduceMotion || old == 0 ? nil : .easeOut(duration: 0.22)) {
+                    withAnimation(still || old == 0 ? nil : .easeOut(duration: 0.22)) {
                         proxy.scrollTo("draft-end", anchor: .bottom)
                     }
                 }
@@ -1202,7 +1217,6 @@ struct MeetingScreen: View {
         VStack(spacing: 16) {
             ProgressView().controlSize(.regular)
             Text(model.subtitle).font(.title3.weight(.medium)).multilineTextAlignment(.center)
-            if model.phase == .processing { waitIndicator }
             if model.phase == .asking, let id = model.meetingID {
                 Button("Cancel") {
                     // A delayed tap must never discard a take that already began.
@@ -1214,16 +1228,6 @@ struct MeetingScreen: View {
             }
         }
         .padding(.horizontal, 24)
-    }
-
-    private var waitIndicator: some View {
-        TimelineView(.periodic(from: .now, by: 0.25)) { _ in
-            if let elapsed = model.waitSinceStop {
-                Text(String(format: "%.1f s since Stop", elapsed))
-                    .font(.footnote.monospacedDigit())
-                    .foregroundStyle(muted)
-            }
-        }
     }
 
     private var failure: some View {
@@ -1376,10 +1380,7 @@ struct MeetingScreen: View {
         if model.notesBusy {
             HStack(spacing: 12) {
                 ProgressView().controlSize(.small)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(model.notesStatus).font(.subheadline.weight(.medium))
-                    waitIndicator
-                }
+                Text(model.notesStatus).font(.subheadline.weight(.medium))
             }
             .foregroundStyle(muted)
             .accessibilityElement(children: .combine)
@@ -1551,7 +1552,14 @@ struct MeetingScreen: View {
     private func followUpRow(_ note: SummaryEntry, ids: [Int], index: Int, eligible: Bool,
                              hits: [MeetingSearchHit]) -> some View {
         if eligible, let hit = hits.first(where: { $0.entry == note }) {
-            BetaTaskRow(hit: hit, note: note, stacked: roomy) { showSources(ids, from: index) }
+            if page == .summary {
+                // The summary still opens the evidence and the native editors.
+                // The dedicated task page owns the full status menu.
+                taskRow(note, responsible: hit.ownerName, eligible: true,
+                        link: sourceLabel(ids), meeting: hit.meeting) { showSources(ids, from: index) }
+            } else {
+                BetaTaskRow(hit: hit, note: note, stacked: roomy) { showSources(ids, from: index) }
+            }
         } else {
             taskRow(note, responsible: owner(note), eligible: false,
                     link: sourceLabel(ids), meeting: nil) { showSources(ids, from: index) }
@@ -1780,7 +1788,8 @@ struct MeetingScreen: View {
         let metadata = Display.taskInfo(note, owner: responsible)
         let owner = responsible ?? (note.category.lowercased() == "open" ? "Unassigned" : "Owner needs review")
         let deadline = eligible ? meeting.map { BetaTaskDeadline(note:note,meeting:$0,locale:locale) } : nil
-        let done = eligible && (meeting.map { taskState.isCompleted(note:note,meeting:$0) } ?? false)
+        let status = eligible ? meeting.map { taskState.state(note:note,meeting:$0).status } : nil
+        let done = status == "done"
         let late = deadline?.late == true && !done
         let due = (late ? "Overdue · " : "") + (deadline?.label ?? Display.date(note))
         let attention = note.dateNeedsReview == true || late
@@ -1802,6 +1811,9 @@ struct MeetingScreen: View {
                         .lineLimit(compact && !roomy ? 2 : nil)
                         .fixedSize(horizontal: false, vertical: true)
                     if isTask {
+                        if status == "in_progress" {
+                            Text("In progress").font(.caption.weight(.medium)).foregroundStyle(muted)
+                        }
                         ViewThatFits(in: .horizontal) {
                             HStack(spacing: 7) {
                                 Text(owner).foregroundStyle(muted)
@@ -2043,8 +2055,11 @@ private struct InkLevel: View {
 
     var body: some View {
         let amount = MeetingPresentation.inkLevel(level)
-        TimelineView(.animation(minimumInterval: 1.0 / 24, paused: still || amount < 0.02)) { tick in
-            let phase = still ? 0 : tick.date.timeIntervalSinceReferenceDate * 3.7
+        // Match the recording rim's quiet floor before the visual gain.
+        // Keep the measured thickness and accessibility reading at every level.
+        let moving = !still && level.isFinite && level > 0.008
+        TimelineView(.animation(minimumInterval: 1.0 / 24, paused: !moving)) { tick in
+            let phase = moving ? tick.date.timeIntervalSinceReferenceDate * 3.7 : 0
             InkStroke(amount: still ? 0 : amount, phase: phase)
                 .fill(Color(white: still ? Double(0.68 + amount * 0.25) : 0.88))
                 .animation(still ? nil : .easeInOut(duration: 0.15), value: amount)

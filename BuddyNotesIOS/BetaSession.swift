@@ -11,14 +11,6 @@ struct BetaSession: View {
     @Environment(\.accessibilityReduceMotion) private var still
     @State private var compactID: UUID?
     @State private var finishingID: UUID?
-    @State private var timeRequest: UIBackgroundTaskIdentifier = .invalid
-
-    private func endTimeRequest() {
-        guard timeRequest != .invalid else { return }
-        let old = timeRequest
-        timeRequest = .invalid
-        UIApplication.shared.endBackgroundTask(old)
-    }
 
     var body: some View {
         ZStack {
@@ -52,18 +44,9 @@ struct BetaSession: View {
             if phase != .recording { compactID = nil }
             if phase == .processing {
                 finishingID = recorder.meetingID
-                if timeRequest == .invalid {
-                    timeRequest = UIApplication.shared.beginBackgroundTask(withName:"Finish meeting") {
-                        Task { @MainActor in endTimeRequest() }
-                    }
-                }
-            } else if phase != .done || !recorder.notesBusy {
-                endTimeRequest()
-                if phase != .done { finishingID = nil }
+            } else if phase != .done {
+                finishingID = nil
             }
-        }
-        .onChange(of: recorder.notesBusy) { _, busy in
-            if !busy && recorder.phase != .processing { endTimeRequest() }
         }
     }
 
@@ -174,6 +157,7 @@ private struct FinishingLibrary: View {
     }
     @State private var reading: Reading?
     @State private var openAfterReading: UUID?
+    @State private var stoppingImport: UUID?
     private var canRead: Bool { recorder.phase == .processing && !recorder.earlyReading.isEmpty }
     private var ready: Bool { recorder.phase == .done && (recorder.hasPendingSave || !recorder.notesBusy || recorder.notesPanel != nil) }
     private var importing: Bool {
@@ -187,6 +171,15 @@ private struct FinishingLibrary: View {
         if recorder.notesBusy && !ready { return "Preparing notes" }
         return recorder.isPartial ? "Review recording" : "Meeting ready"
     }
+    private var detail: String {
+        if recorder.hasPendingSave { return "Open to review. Keep Buddy open until saved." }
+        if recorder.savingLiveTranscript {
+            return "Keep Buddy open until it’s saved."
+        }
+        if canRead { return headline }
+        if ready { return "View summary and transcript" }
+        return saved.history.isEmpty ? "Your notes will appear here." : "You can browse your other meetings."
+    }
     private var status: some View {
         HStack(spacing: 12) {
             Group {
@@ -195,13 +188,21 @@ private struct FinishingLibrary: View {
             }
             .frame(width: 36, height: 36)
             VStack(alignment: .leading, spacing: 3) {
-                Text(canRead ? "Read transcript" : headline)
+                Text(canRead ? (recorder.readingThroughMS > 0 ? "Read so far" : "Read transcript") : headline)
                     .font(.subheadline.weight(.semibold))
-                Text(recorder.hasPendingSave ? "Open to review. Keep Buddy open until saved." :
-                     (canRead ? headline : (ready ? "View summary and transcript" :
-                     (saved.history.isEmpty ? "Your notes will appear here." : "You can browse your other meetings."))))
+                if recorder.savingLiveTranscript && canRead {
+                    ViewThatFits(in: .horizontal) {
+                        Text(headline + " · Keep Buddy open").fixedSize()
+                        Text(headline + " · Keep open").fixedSize()
+                        Text(headline + "\n" + detail).fixedSize(horizontal: false, vertical: true)
+                    }
                     .font(.footnote).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityLabel(headline + ". Keep Buddy open until the transcript is saved.")
+                } else {
+                    Text(detail)
+                        .font(.footnote).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             Spacer(minLength: 0)
             if ready || canRead {
@@ -220,7 +221,9 @@ private struct FinishingLibrary: View {
                             guard canRead, let id = recorder.meetingID else { return }
                             reading = Reading(id: id, passages: recorder.earlyReading)
                         } label: { status }
-                        .accessibilityHint("Read the words while speaker labels are being prepared.")
+                        .accessibilityHint(recorder.readingThroughMS > 0
+                            ? "Open the transcript. New paragraphs appear as the file is processed."
+                            : "Read the words while speaker labels are being prepared.")
                     } else { status.accessibilityElement(children:.combine) }
                 }
                 .accessibilityIdentifier("meeting.processing")
@@ -230,12 +233,37 @@ private struct FinishingLibrary: View {
                         .frame(minWidth: 52, minHeight: 44)
                         .accessibilityLabel("Retry saving this meeting")
                 } else if importing {
-                    Button("Cancel") { host.cancelImport() }
-                        .font(.subheadline.weight(.medium))
-                        .frame(minWidth: 44, minHeight: 44)
-                        .accessibilityLabel("Cancel import")
-                        .accessibilityHint("Your original file will stay in Files.")
-                        .accessibilityIdentifier("capture.cancelImport")
+                    Divider().frame(height: 24).padding(.horizontal, 3)
+                        .accessibilityHidden(true)
+                    Button {
+                        guard importing else { return }
+                        if canRead { stoppingImport = recorder.meetingID }
+                        else { host.cancelImport() }
+                    } label: {
+                        Text("Cancel")
+                            .font(.subheadline.weight(.medium))
+                            .fixedSize(horizontal: true, vertical: false)
+                            .frame(minWidth: 48, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("Cancel import")
+                    .accessibilityHint("Your original file will stay in Files.")
+                    .accessibilityIdentifier("capture.cancelImport")
+                    .confirmationDialog("Cancel this import?", isPresented: Binding(
+                        get: { stoppingImport != nil && stoppingImport == recorder.meetingID && importing },
+                        set: { if !$0 { stoppingImport = nil } }
+                    ), titleVisibility: .visible) {
+                        // Capture the selection when the dialog is presented. The
+                        // file may have finished or changed before the second tap.
+                        let selection = stoppingImport
+                        Button("Cancel import", role: .destructive) {
+                            guard let selection, selection == recorder.meetingID, importing else { return }
+                            host.cancelImport()
+                        }
+                        Button("Keep importing", role: .cancel) { }
+                    } message: {
+                        Text("The unfinished transcript will be lost. Your original recording stays in Files.")
+                    }
                 } else if ready {
                     Button { recorder.ready() } label: {
                         Image(systemName: "xmark").font(.subheadline.weight(.medium))
@@ -271,7 +299,7 @@ private struct FinishingLibrary: View {
 @MainActor
 struct EarlyReadingView: View {
     @ObservedObject var recorder: MeetingProduct
-    let passages: [String]
+    @State var passages: [String]
     let open: () -> Void
     @Environment(\.dismiss) private var dismiss
 
@@ -309,7 +337,10 @@ struct EarlyReadingView: View {
                     } else {
                         HStack(spacing: 12) {
                             ProgressView().controlSize(.small).accessibilityHidden(true)
-                            Text("You can read along while Buddy checks the speakers and notes.")
+                            Text(recorder.readingThroughMS > 0
+                                ? "Transcribed through \(MeetingPresentation.clock(Double(recorder.readingThroughMS) / 1_000)). More text will appear here."
+                                : (recorder.savingLiveTranscript ? "Checking speakers. Keep Buddy open until it’s saved." :
+                                   "You can read along while Buddy checks the speakers and notes."))
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -321,6 +352,13 @@ struct EarlyReadingView: View {
                 .padding(.horizontal, 20)
                 .padding(.vertical, 12)
                 .background(.ultraThinMaterial)
+            }
+            .onReceive(recorder.$earlyReading) { next in
+                // Retain the last scroll position through the handoff to notes.
+                if !next.isEmpty { passages = next }
+            }
+            .onChange(of: recorder.isPartial) { _, partial in
+                if partial { dismiss() }
             }
             .navigationTitle("Transcript")
             .navigationBarTitleDisplayMode(.inline)

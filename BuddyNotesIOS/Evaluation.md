@@ -30,9 +30,64 @@ I joined three four-person AMI meetings (ES2003b, IS1006a and ES2013a) in that o
 
 This deliberately difficult join has 12 true participants. The 0.76 second speaker pass produced 26 labels. Under a one-to-one mapping per recording it assigned 6,184 of 7,064 exactly aligned words to the reference person. Speaker error by duration was 27.87%. Overlap contributed 421 of 526 missed speaker-seconds. A matching-word percentage excludes transcription mistakes. A smaller label count alone does not establish a better result.
 
+### Reading during import
+
+On the same 63-minute file the revised reader made the first 12 minutes 45 seconds available after 53.2 seconds on the Mac. The older reader waited 321.7 seconds for all the words. The new run preserved all 7,937 final words and their IDs in 204 turns. Twelve words changed timing by at most 1.21 seconds. A 125.5-second mixed Hindi and English file exposed 52.5 seconds after 3.84 seconds and completed transcription in 13.12 seconds.
+
+This measures time to first text. The 63-minute run under concurrent load took 1,315 seconds in total. Speaker separation accounted for 983 seconds. It provides no evidence of faster end-to-end processing. The reader withholds uncertain excerpts, stops at a gap and cannot publish tasks. When another passage becomes available the user can keep reading from the same place.
+
+### Two hours of continuous input
+
+For a length and failure-recovery check, I joined these AMI files in order and stopped at exactly 7,200 seconds. The files were ES2003b, IS1009a, ES2010a, IS1001d, TS3012a, ES2013a, IS1006a and part of ES2006a. This reuses development speech. It does not represent a single room or a new set of speakers for testing accuracy.
+
+An earlier revision repeated 213 tokens inside a passage near 18 min 23 s. It returned partial text and no speaker labels. The new recognizer can reread the corresponding region of audio inside the current section. The repair must fit between unambiguous word anchors. A failure in one section no longer discards every section's speaker evidence.
+
+| On the same joined recording | Earlier | Revised |
+|---|---:|---:|
+| Normalized recognition edits / 16,926 reference words | 5,015 (29.63%) | 4,574 (27.02%) |
+| Decoded word records | 14,509 | 14,633 |
+| Speaker labels | 0 | 58 |
+| Time until first readable section | — | 75.6 s |
+| Wall time including speaker work | 782 s, incomplete | 1,759.9 s, complete |
+| Peak process footprint | 1.37 GiB | 2.41 GiB |
+
+The final run took 793.2 seconds to recognize the speech and 964.8 seconds to separate voices. Maximum resident memory was 1.76 GiB. All 14,633 decoded word IDs occurred exactly once in order across 465 turns. There were no reported gaps. 374 words had no usable timestamp. Normalization splits some word records, giving 14,663 tokens for scoring. A separate replay passed through the native notes and save path, with three source-linked excerpts. The deterministic extraction also proposed 12 tasks, many of them narration during an exercise. This exposed false positives that short task scripts missed. The 58 anonymous labels show substantial fragmentation. A completion flag cannot establish the correct number of people, task ownership or transcription accuracy. A phone under memory pressure may still terminate the process.
+
+### Why long meetings keep a single speaker timeline
+
+I tried two equal parts with 120 seconds of shared audio and matched labels between them using time and independent voice samples. The table shows raw error by speaker time using the [same scoring convention](Speaker-evaluation.md), before any adjustment of word boundaries.
+
+| AMI recording | Whole | Split, time only | Split, time and voice |
+|---|---:|---:|---:|
+| ES2003b | 17.128% | 32.739% | 17.159% |
+| TS3006d | 49.052% | 67.134% | 67.134% |
+| ES2014d | 45.299% | 59.502% | 59.502% |
+
+Independent clustering can split a person's speech within each part, before the join even starts. The app retains the single timeline. The sectioned reader only changes how soon text can be read.
+
+### Language at the opening of a recording
+
+An AMI IS1001d introduction included French before the English conversation. Automatic recognition produced 630 edits on 1,626 normalized reference words. Checking later language evidence and splitting near a quiet point reduced that to 495. A 15-minute window starting roughly seven seconds later and continuing into TS3012a improved from 937 to 550 edits on 2,029 words. These windows share speech and informed the change. They are not independent accuracy estimates. The first 45 seconds of the second window still had 44 edits on 50 words.
+
+In automatic mode only, a section of at least five minutes can trigger an extra check. A confident first choice ends the check. A change needs agreement in two later windows and either a different language or a near tie at the start. This does not identify every language switch. Replaying the explicit Hindi and Hinglish controls retained all 295 and 297 words respectively after trimming decoder whitespace.
+
 ### Code switching and quiet speech
 
 A four-turn Hindi–English script changed two deadlines. Eight overlapping microphone mixes lost the quiet final weekday in both Automatic and Hinglish across two script variants and two ending days. They nevertheless returned a normal recognition status. Treat overlapping deadlines as unverified even if a plausible date appears. Replaying an already labelled script tests the note logic separately and cannot certify the speaker model.
+
+### Opening an existing library
+
+A synthetic library contains 60 meetings, 196,145 words and 607 active tasks. With the new validation and excerpt cache, the Mac test compared the original full reconstruction with three scans. All 13,289 searchable entries, actions, suggestions, excerpts, evidence IDs, titles and ordering matched on each pass. The cache used 19,034 bytes. The full document check took 12.00 seconds on its first pass. On two repeat scans it took 0.42 and 0.37 seconds, including comparison with the original results. These are isolated index measurements.
+
+A separate fresh-process app test with an older rules version took 20.30 seconds on the first full migration. The first meeting appeared after 1.03 seconds. Three subsequent fresh processes took 1.08, 1.38 and 1.04 seconds for all 60 meetings and showed the first meeting in 0.18–0.33 seconds. The earlier library numbers below used a different revision of the rules. A first migration and opening an already checked library measure different work.
+
+The cache keeps a digest of the exact saved bytes and numeric positions in those bytes. Complete, unchanged records are eligible only after an independent semantic check. A change to the file, system, locale, build or extraction rules forces fresh validation. The reader rechecks the record structure, sources and review flags on every load. Protected storage may discard the cache. A missing, malformed or inconsistent cache must never lose a meeting. Tests cover cache corruption, cancellation, deletion, changed evidence of the same byte length and unavailable cache storage.
+
+### Recording and actions
+
+A 7,200-update synthetic replay of the paragraph renderer preserved the same output. Comparing settled UTF-8 bytes directly reduced English CPU time from 1.54 to 0.10 seconds and mixed Hindi and English from 3.86 to 0.14 seconds on the test Mac. This narrowly measures layout preparation. It excludes microphone, inference and display costs. Energy use on a device is unmeasured.
+
+Native tests cover time corrections, equivalent clock forms, timezone conflicts, cancellation, negation, repeated work, unassigned questions and evidence after reopening. The action script runs on fictional tasks and temporary stores. It cannot demonstrate a real calendar save or third-party account connection.
 
 ## Computation
 

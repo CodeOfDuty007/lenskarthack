@@ -161,13 +161,14 @@ public actor SherpaSpeakerDiarizer: SpeakerDiarizer {
         SherpaOnnxOfflineStreamSetOption(stream, "min_duration_off", String(settings.minDurationOffSeconds))
         SherpaOnnxOfflineStreamSetOption(stream, "window_shift_ratio", String(settings.windowShiftRatio))
         SherpaOnnxOfflineStreamSetOption(stream, "min_active_ratio", String(settings.minActiveRatio))
+        try Task.checkCancellation()
         samples.withUnsafeBufferPointer {
             SherpaOnnxAcceptWaveformOffline(stream, 16_000, $0.baseAddress, count)
         }
-        try Task.checkCancellation()
         func pass(_ progress: InferenceProgress?, _ trace: inout SherpaRunTrace) throws -> [DiarizationSegment] {
             // The C API invokes these callbacks synchronously. A cancelled owner
             // still waits for the decoder to drain before releasing the stream.
+            try Task.checkCancellation()
             let response = withExtendedLifetime(progress) {
                 guard let progress else { return SherpaOnnxOfflineSpeakerDiarizationProcessStream(sd, stream) }
                 return SherpaOnnxOfflineSpeakerDiarizationProcessStreamWithCallback(sd, stream, { done, total, raw in

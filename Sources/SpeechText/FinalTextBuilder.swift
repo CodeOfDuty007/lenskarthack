@@ -35,6 +35,8 @@ public struct FinalText: Equatable, Sendable {
     /// Anonymous diagnostic count for final inputs omitted before assigning IDs.
     public let droppedWhitespaceTokenCount: Int
     public let disputes: [RecognitionDispute]
+    /// Unreliable decoder wording is independent of a competing caption.
+    public let uncertainWordIDs: Set<WordID>
 
     /// Meeting-local IDs to flag when building turns.
     public var disputedWordIDs: Set<WordID> {
@@ -43,7 +45,9 @@ public struct FinalText: Equatable, Sendable {
 
     /// Merge these into word review reasons independently of speaker status.
     public var wordReviewReasons: [WordID: [ReviewReason]] {
-        Dictionary(uniqueKeysWithValues: disputedWordIDs.map { ($0, [.draftFinalDisagreement]) })
+        var reasons = Dictionary(uniqueKeysWithValues: disputedWordIDs.map { ($0, [ReviewReason.draftFinalDisagreement]) })
+        for id in uncertainWordIDs { reasons[id,default:[]].append(.unclearWords) }
+        return reasons
     }
 }
 
@@ -64,13 +68,16 @@ public struct FinalTextBuilder {
         try checkCancellation()
         let orderedFinal = ordered(final)
         let dropped = final.count - orderedFinal.count
+        var uncertain = Set<WordID>()
         let words = orderedFinal.enumerated().map { index, token in
-            Word(id: "w\(index + 1)", text: token.text, startMS: token.startMS, endMS: token.endMS,
+            let id = "w\(index + 1)"
+            if token.uncertainWording == true { uncertain.insert(id) }
+            return Word(id: id, text: token.text, startMS: token.startMS, endMS: token.endMS,
                  timingQuality: token.interval == nil ? .unknown : token.timing)
         }
         let draft = ordered(drafts)
         guard !draft.isEmpty else {
-            return FinalText(words: words, droppedWhitespaceTokenCount: dropped, disputes: [])
+            return FinalText(words: words, droppedWhitespaceTokenCount: dropped, disputes: [], uncertainWordIDs: uncertain)
         }
         let capture = 0..<max(0, captureDurationMS)
         // The final decoder also hears speech recorded while captions were
@@ -98,7 +105,7 @@ public struct FinalTextBuilder {
                 ))
             }
         }
-        return FinalText(words: words, droppedWhitespaceTokenCount: dropped, disputes: disputes)
+        return FinalText(words: words, droppedWhitespaceTokenCount: dropped, disputes: disputes, uncertainWordIDs: uncertain)
     }
 
     /// Match each decoded window to contiguous ranges of the same ordered

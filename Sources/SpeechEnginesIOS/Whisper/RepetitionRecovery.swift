@@ -8,6 +8,7 @@ struct RecognitionLoss {
     private var ranges = [Range<Int>]()
     private var unbounded = false
 
+    var hasFailure: Bool { unbounded || !ranges.isEmpty }
     mutating func unknown() { unbounded = true }
 
     mutating func record(_ startMS: Int, _ endMS: Int) {
@@ -158,17 +159,36 @@ enum RepetitionRecovery {
     }
 
     static func recover(_ original: [RecognizedToken], samples: [Float], offsetMS: Int,
-                        language: WhisperLanguage, decode: HindiRecognition.Decode) async throws -> [RecognizedToken] {
+                        language: WhisperLanguage, page: Range<Int>? = nil,
+                        decode: HindiRecognition.Decode) async throws -> [RecognizedToken] {
         try Task.checkCancellation()
         let failures = invalidRuns(in: original)
         guard !failures.isEmpty else { return original }
         let durationMS = samples.count / 16
         guard offsetMS >= 0, offsetMS <= Int.max - durationMS else { throw SpeechFailure.recognitionFailed }
+        let samplesInPage = page ?? samples.indices
+        guard samplesInPage.lowerBound >= 0, samplesInPage.upperBound <= samples.count,
+              samplesInPage.lowerBound.isMultiple(of: 16), !samplesInPage.isEmpty,
+              samplesInPage.upperBound == samples.count || samplesInPage.upperBound.isMultiple(of: 16)
+        else { throw SpeechFailure.recognitionFailed }
+        let pageStart = offsetMS + samplesInPage.lowerBound / 16
+        let pageEnd = offsetMS + samplesInPage.upperBound / 16
         var intervals: [Range<Int>] = []
         for run in failures {
             var i = run.lowerBound, j = run.upperBound
             while i > 0 && original[i-1].endMS == nil { i -= 1 }
             while j < original.count && original[j].startMS == nil { j += 1 }
+            // A segment timestamp covers *all* words in a decoder segment.
+            // A loop in the same segment can otherwise appear to last zero
+            // milliseconds. Re-read the shared audio back to word-level
+            // boundaries. Never borrow a word from another page.
+            let left = i == 0 ? pageStart : original[i-1].endMS
+            let right = j == original.count ? pageEnd : original[j].startMS
+            if let left, let right, left >= pageStart, right >= pageStart,
+               left <= pageEnd, right <= pageEnd, right - left < 600 {
+                while i > 0 && (original[i-1].timing != .word || original[i-1].endMS == nil) { i -= 1 }
+                while j < original.count && (original[j].timing != .word || original[j].startMS == nil) { j += 1 }
+            }
             if let last = intervals.last {
                 // Two loops can straddle one garbled, partially timed clause.
                 // Decode that entire utterance together, never stitch a new
@@ -189,18 +209,18 @@ enum RepetitionRecovery {
         // A four-minute cap used to erase an entire longer failure.
         // Each damaged sample can be heard once more, even in a long
         // meeting. The remainder, including any good tail, stays untouched.
-        var next = 0, lastSample = 0, loss = RecognitionLoss()
+        var next = 0, lastSample = samplesInPage.lowerBound, loss = RecognitionLoss()
         let paged = LongFormRecognition.isNeeded(sampleCount: samples.count, language: language)
         for run in intervals {
             try Task.checkCancellation()
             output.append(contentsOf:original[next..<run.lowerBound])
             next = run.upperBound
-            let before = run.lowerBound == 0 ? offsetMS : original[run.lowerBound-1].endMS
-            let after = next == original.count ? offsetMS + durationMS : original[next].startMS
-            guard let before, let after, before >= offsetMS, after <= offsetMS + durationMS, after > before,
+            let before = run.lowerBound == 0 ? pageStart : original[run.lowerBound-1].endMS
+            let after = next == original.count ? pageEnd : original[next].startMS
+            guard let before, let after, before >= pageStart, after <= pageEnd, after > before,
                   after - before >= 600 else { loss.unknown(); continue }
             let low = (before - offsetMS) * 16
-            let high = next == original.count ? samples.count : (after - offsetMS) * 16
+            let high = next == original.count ? samplesInPage.upperBound : (after - offsetMS) * 16
             guard low >= lastSample else { loss.unknown(); continue }
             lastSample = high
             for part in slices(samples, interval: low..<high, atPauses: paged) {

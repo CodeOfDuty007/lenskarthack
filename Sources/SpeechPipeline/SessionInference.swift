@@ -16,6 +16,9 @@ public actor SessionInference: LiveRecognizer, FinalRecognizer, VoiceAnalyzingDi
     /// Local, read-only text while speaker inference is running. This callback
     /// is intentionally separate from progress, diagnostics and persistence.
     public typealias Reading = @Sendable (MeetingID, [String]) -> Void
+    /// Append the next verified part of an imported file, with its end on
+    /// the source clock. The final Reading above replaces this preview.
+    public typealias Section = @Sendable (Int, [String]) async -> Void
     private nonisolated let reading: Reading?
     private let progress: InferenceProgress?
     private let makePreview: LiveFactory?
@@ -42,6 +45,12 @@ public actor SessionInference: LiveRecognizer, FinalRecognizer, VoiceAnalyzingDi
     /// that a paragraph break identifies a different voice.
     nonisolated func offerReading(_ id: MeetingID, words: [Word]) {
         guard let reading, !words.isEmpty, !Task.isCancelled else { return }
+        let passages = Self.paragraphs(words:words)
+        guard !Task.isCancelled, !passages.isEmpty else { return }
+        reading(id, passages)
+    }
+
+    public nonisolated static func paragraphs(words: [Word]) -> [String] {
         var passages = [String]()
         var phrase = [String]()
         var previousEnd: Int?
@@ -56,8 +65,7 @@ public actor SessionInference: LiveRecognizer, FinalRecognizer, VoiceAnalyzingDi
             previousEnd = word.endMS
         }
         if !phrase.isEmpty { passages.append(phrase.joined(separator: " ")) }
-        guard !Task.isCancelled, !passages.isEmpty else { return }
-        reading(id, passages)
+        return passages
     }
 
     private static func pause(after end: Int?, before start: Int?) -> Bool {

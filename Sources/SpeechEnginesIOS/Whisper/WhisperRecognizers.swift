@@ -2,6 +2,25 @@ import Foundation
 import MeetingContract
 import SpeechPipeline
 
+/// A conservative check for a very uncertain short utterance, when the file
+/// has little other context. English Turbo only. This is a review signal,
+/// never a probability of correctness or a reason to discard a word.
+struct ShortUtteranceQuality {
+    private var logSum: Float = 0
+    private var pieces = 0
+
+    mutating func add(logProbability: Float, count: Int) {
+        guard count > 0 else { return }
+        logSum += logProbability
+        pieces += count
+    }
+
+    func requiresReview(frames: Int, wholeClip: Bool, english: Bool) -> Bool {
+        guard wholeClip, english, (1...480_000).contains(frames), pieces >= 6 else { return false }
+        return !logSum.isFinite || logSum / Float(pieces) < -0.60
+    }
+}
+
 #if canImport(whisper) && os(iOS)
 import SpeechText
 import whisper
@@ -32,10 +51,13 @@ public struct WhisperLiveRecognizer: LiveRecognizer {
 public struct WhisperFinalRecognizer: FinalRecognizer, LiveRecognizer {
     private let decoder: WhisperDecoder
     private let progress: InferenceProgress?
+    private let sections: SessionInference.Section?
     private var language: WhisperLanguage = .automatic
 
-    public init(assets: any ModelAssetCatalog, threads: Int = 4, progress: InferenceProgress? = nil) throws {
+    public init(assets: any ModelAssetCatalog, threads: Int = 4, progress: InferenceProgress? = nil,
+                sections: SessionInference.Section? = nil) throws {
         self.progress = progress
+        self.sections = sections
         decoder = try WhisperDecoder(assets: assets, role: .finalRecognition, threads: threads)
     }
 
@@ -50,7 +72,9 @@ public struct WhisperFinalRecognizer: FinalRecognizer, LiveRecognizer {
     }
 
     public func recognize(samples: [Float], startMS: Int) async throws -> [RecognizedToken] {
-        let words = try await HindiRecognition.finish(samples, offsetMS: startMS, language: language) {
+        let words = try await HindiRecognition.finish(samples, offsetMS: startMS, language: language,
+                                                        sections: sections,
+                                                        probe: { try await decoder.detectLanguage($0) }) {
             pcm, offset, mode, checkGap in
             try await decoder.recognize(pcm, offsetMS: offset, language: mode, checkGap: checkGap,
                                         mixedRetry: language == .hinglish && mode == .automatic,
@@ -135,6 +159,27 @@ private actor WhisperDecoder {
         self.threads = count
         model = try WhisperModel(assets: assets, role: role)
         try Task.checkCancellation()
+    }
+
+    // Share the existing model and actor. A failed optional measurement
+    // reverts to ordinary transcription. Never allocate a second model.
+    func detectLanguage(_ samples: ArraySlice<Float>) throws -> LongFormRecognition.LanguageEvidence? {
+        try Task.checkCancellation()
+        let context = model.handle
+        let count = Int(whisper_lang_max_id()) + 1
+        guard count > 0, samples.count == 30 * 16_000 else { return nil }
+        let status = samples.withUnsafeBufferPointer {
+            whisper_pcm_to_mel(context, $0.baseAddress, Int32($0.count), threads)
+        }
+        try Task.checkCancellation()
+        guard status == 0 else { return nil }
+        var probabilities = [Float](repeating: 0, count: count)
+        let id = probabilities.withUnsafeMutableBufferPointer {
+            whisper_lang_auto_detect(context, 0, threads, $0.baseAddress)
+        }
+        try Task.checkCancellation()
+        guard probabilities.indices.contains(Int(id)) else { return nil }
+        return .init(id: id, confidence: probabilities[Int(id)])
     }
 
     nonisolated func preview(_ samples: [Float], offsetMS: Int,
@@ -244,11 +289,13 @@ private actor WhisperDecoder {
                 throw SpeechFailure.recognitionFailed
             }
         }
+        let wholeClip = flag.sampleCount == samples.count && !checkGap && !mixedRetry && !language.usesHindiDecoder
+        var quality = ShortUtteranceQuality()
         var result: [RecognizedToken] = []
         for segment in 0..<whisper_full_n_segments(context) {
             try Task.checkCancellation()
             do {
-                let next = try words(in: segment, offsetMS: offsetMS, durationMS: samples.count / 16, checkGap: checkGap)
+                let next = try words(in: segment, offsetMS: offsetMS, durationMS: samples.count / 16, checkGap: checkGap, quality: &quality)
                 if (language.usesHindiDecoder || mixedRetry) && !next.isEmpty {
                     let start = whisper_full_get_segment_t0(context, segment)
                     let end = whisper_full_get_segment_t1(context, segment)
@@ -266,10 +313,15 @@ private actor WhisperDecoder {
             }
         }
         try Task.checkCancellation()
+        if quality.requiresReview(frames: samples.count, wholeClip: wholeClip,
+                                  english: whisper_full_lang_id(context) == whisper_lang_id("en")) {
+            for i in result.indices { result[i].uncertainWording = true }
+        }
         return result
     }
 
-    private func words(in segment: Int32, offsetMS: Int, durationMS: Int, checkGap: Bool) throws -> [RecognizedToken] {
+    private func words(in segment: Int32, offsetMS: Int, durationMS: Int, checkGap: Bool,
+                       quality: inout ShortUtteranceQuality) throws -> [RecognizedToken] {
         let context = model.handle
         let eot = whisper_token_eot(context)
         var pieces: [WhisperTokenMerger.BytePiece] = []
@@ -284,8 +336,9 @@ private actor WhisperDecoder {
             }
             let bytes = Array(UnsafeRawBufferPointer(start: text, count: strlen(text)))
             pieces.append((bytes, token.t0, token.t1, false))
-            if checkGap { logProbability += token.plog }
+            logProbability += token.plog
         }
+        quality.add(logProbability: logProbability, count: pieces.count)
         if checkGap {
             guard !pieces.isEmpty, logProbability / Float(pieces.count) >= -0.5,
                   whisper_full_get_segment_no_speech_prob(context, segment) < 0.6 else {
@@ -463,10 +516,17 @@ extension HindiRecognition {
     }
 
     static func finish(_ samples: [Float], offsetMS: Int, language: WhisperLanguage,
+                       sections: SessionInference.Section? = nil, probe: LongFormRecognition.Probe? = nil,
                        decode: Decode) async throws -> [RecognizedToken] {
         try Task.checkCancellation()
         if LongFormRecognition.isNeeded(sampleCount: samples.count, language: language) {
-            return try await LongFormRecognition.finish(samples, offsetMS: offsetMS, language: language, decode: decode)
+            return try await LongFormRecognition.finish(samples, offsetMS: offsetMS, language: language,
+                                                        probe: probe, sections: sections, decode: decode)
+        }
+        if let split = try await LongFormRecognition.openingSplit(samples[...], language: language, probe: probe) {
+            let whole = (samples.count + 15) / 16 * 16
+            return try await LongFormRecognition.finish(samples, offsetMS: offsetMS, language: language,
+                                                        limit: whole, firstSplit: split, sections: sections, decode: decode)
         }
         guard language.usesHindiDecoder else {
             let full: [RecognizedToken]
@@ -487,6 +547,7 @@ extension HindiRecognition {
         }
         var result: [RecognizedToken] = []
         var loss = RecognitionLoss()
+        var reader = ImportReader(sections)
         var checked: [Int] = []
         var cursor = 0
         while cursor < samples.count {
@@ -565,6 +626,9 @@ extension HindiRecognition {
                     }
                 }
                 result += words
+            }
+            if cursor < samples.count {
+                try await reader.deliver(result, through:offsetMS + cursor / 16, loss:loss)
             }
         }
         try Task.checkCancellation()

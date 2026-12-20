@@ -4,6 +4,19 @@ import MeetingContract
 @testable import SpeechEnginesIOS
 
 struct RepetitionRecoveryTests {
+    @Test func lowLikelihoodRequiresACompleteShortEnglishReading() {
+        var assessment = ShortUtteranceQuality()
+        assessment.add(logProbability:-3.5,count:5)
+        #expect(!assessment.requiresReview(frames:200_000,wholeClip:true,english:true))
+        assessment.add(logProbability:-3.5,count:5)
+        #expect(assessment.requiresReview(frames:200_000,wholeClip:true,english:true))
+        #expect(!assessment.requiresReview(frames:200_000,wholeClip:false,english:true))
+        #expect(!assessment.requiresReview(frames:200_000,wholeClip:true,english:false))
+        #expect(!assessment.requiresReview(frames:480_001,wholeClip:true,english:true))
+        assessment.add(logProbability:-0.25,count:10)
+        #expect(!assessment.requiresReview(frames:200_000,wholeClip:true,english:true))
+    }
+
     private static let stuck = Array(repeating: RecognizedToken(text:"Hmm.",timing:.unknown),count:32)
 
     @Test func instrumentalMarkersNeedTimingAndNoOtherSpeech() {

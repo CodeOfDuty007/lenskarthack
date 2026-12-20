@@ -436,6 +436,13 @@ import Foundation
     }
 
     static func main() throws {
+        ClockOnlyAssertions.checkReplies()
+        failures += ClockOnlyAssertions.failures
+        ActionAssertions.commitments()
+        ActionAssertions.clocks()
+        ActionAssertions.cancellations()
+        failures += ActionAssertions.failures
+        print("Checked \(ActionAssertions.checked) task assertions")
         let scratch = FileManager.default.temporaryDirectory.appending(path:"synthetic-tasks-\(UUID())",directoryHint:.isDirectory)
         do {
             defer { try? FileManager.default.removeItem(at:scratch) }
@@ -448,5 +455,424 @@ import Foundation
             try receipts(scratch.appending(path:"receipts",directoryHint:.isDirectory))
         }
         if failures != 0 { exit(1) }
+    }
+}
+
+@MainActor private enum ActionAssertions {
+    typealias Turn = (String,String)
+    static let now = ISO8601DateFormatter().date(from:"2026-12-17T04:30:00Z")!
+    static let ledger = BetaTaskState(directory:FileManager.default.temporaryDirectory.appending(path:"BuddySyntheticTasks-\(UUID())"))
+    static var checked = 0, failures = 0
+
+    static func expect(_ condition:Bool,_ message:String,line:Int = #line) {
+        checked += 1
+        if !condition { print("FAIL \(line) · \(message)"); failures += 1 }
+    }
+
+    static func result(_ turns:[Turn]) -> (actions:[MeetingSearchHit], review:[MeetingSearchHit], notes:[SummaryEntry]) {
+        var rows = [ReviewLine]()
+        for (i,turn) in turns.enumerated() {
+            rows.append(ReviewLine(id:"row-\(i+1)",start:Double(i*5),end:Double(i*5+4),text:turn.1,person:turn.0))
+        }
+        var file = ReviewRecord(id:UUID(),date:now,timeZone:"Asia/Kolkata",duration:Double(rows.count)*5,
+            expected:2,original:rows,isPartial:false,gaps:[],configuration:"synthetic",
+            inputRevision:"fictional",measurements:[],knownSpeakerIDs:["A","B"])
+        expect(file.prepareLocalNotes(),"Local extraction")
+        let checked = file.validated.flatMap { LocalBrief.validated($0,against:ReviewLine.turns(rows)) }
+        expect(checked != nil,"New extraction must validate on replay")
+        let index = MeetingSearchIndex(file)
+        let groups = index.group.map { [$0] } ?? []
+        let proposals = index.suggestions.isEmpty ? [] : [MeetingActionGroup(meeting:index.meeting,actions:index.suggestions)]
+        let inbox = ledger.inbox(groups,suggestions:proposals,now:now)
+        let actions = inbox.sections(filter:.active,byDate:true).flatMap(\.rows)
+        let review = inbox.sections(filter:.review,byDate:true).flatMap(\.rows)
+        expect(actions.count == (index.group?.actions.count ?? 0),"No hidden or duplicate task")
+        expect(review == index.suggestions,"Review list and source index agree")
+        return (actions,review,checked?.items ?? [])
+    }
+
+    static func commitments() {
+        for line in [
+            "Mira says, “I will send the invitations tomorrow.”",
+            "Mira said, “I'm going to send the invitations tomorrow.”",
+            "Mira said, “I promise to send the invitations tomorrow.”",
+            "The email reads: “I will send the invitations tomorrow.”",
+            "Mira texted: 'I will send the invitations tomorrow.'",
+            "Mira says, “I will send the invitations tomorrow and I will print the flyers.”",
+            "“I will send the invitations tomorrow,” she said.",
+            "I will never send the invitations tomorrow.",
+            "I’ll never send the invitations tomorrow.",
+            "I will no longer send the invitations tomorrow."
+        ] {
+            let test = result([("A",line)])
+            expect(test.actions.isEmpty && test.notes.allSatisfy { $0.owner == nil && $0.due == nil },line)
+        }
+        let first:Turn = ("A","I will share the notes tomorrow.")
+        for refusal in ["I will never share the notes tomorrow.","I can no longer share the notes.",
+                        "I will no longer share the notes.","I am not going to share the notes tomorrow."] {
+            let withdrawn = result([first,("A",refusal)])
+            expect(withdrawn.actions.isEmpty && withdrawn.notes.contains { $0.category == "dropped" && $0.evidence == [1,2] },refusal)
+            let other = result([first,("B",refusal)])
+            expect(other.actions.count == 1 && other.actions[0].entry?.owner == "A","No cross-owner withdrawal")
+        }
+        let unrelated = result([first,("A","I will never share the seating chart.")])
+        expect(unrelated.actions.count == 1 && unrelated.actions.first?.turnIDs == ["row-1"],"No cross-object withdrawal")
+        for line in ["I am going to send the invitations by Friday.","I promise to send the invitations by Friday.",
+                     "I will check what Mira says about the invitations tomorrow.",
+                     "I will send the invitations that Mira emailed yesterday by Friday."] {
+            let kept = result([("A",line)])
+            expect(kept.actions.count == 1 && kept.actions[0].entry?.owner == "A",line)
+        }
+        print("Checked attribution and withdrawals")
+    }
+
+    static func clocks() {
+        for line in [
+            "I will send the invitations by Friday at 4 pm or 6 pm.",
+            "I will send the invitations tomorrow at 4 pm or at 6 pm.",
+            "I will send the invitations Friday at 4 pm, actually 6 pm.",
+            "I will send the invitations by 4 pm or 6 pm on Friday.",
+            "I will send the invitations on Friday at 4 pm UTC.",
+            "I will send the invitations on Friday at 4 pm EST.",
+            "I will send the invitations tomorrow at 9 am New York time.",
+            "I will email the budget today at noon or midnight.",
+            "Mira will send the invitations by Friday at 6 pm or 7 pm."
+        ] {
+            let test = result([("A",line)])
+            guard let hit = test.review.first, let note = hit.entry else { expect(false,line); continue }
+            expect(test.actions.isEmpty && test.review.count == 1 && note.review && note.dateNeedsReview == true &&
+                   note.due == nil && hit.dueDate == nil && BetaTaskFlow.taskTitle(note,meeting:hit.meeting) == nil,line)
+            expect(BetaTaskFlow.Suggestion(note:note,meeting:hit.meeting).schedule == .unscheduled,line)
+        }
+        let other = result([("A","I will send the invitations by Friday at 4 pm or 6 pm and I will check the seating chart on Monday at 6 pm.")])
+        expect(other.actions.count == 1 && other.actions[0].entry?.due == "Monday 6 pm" && other.review.count == 1,
+               "A different promise in the same turn keeps its own clock")
+        let direct = result([("A","I will send the invitations on Friday at 4 pm and print 6 copies.")])
+        expect(direct.actions.count == 1 && direct.actions[0].entry?.due == "Friday 4 pm","Quantity is not an alternative hour")
+        print("Checked alternate and explicitly zoned times")
+    }
+
+    static func cancellations() {
+        let first:Turn = ("A","I will send the dinner menu tomorrow.")
+        for instruction in ["Cancel the menu.","Cancel dinner.","Cancel the dinner menu.",
+                            "The dinner menu is cancelled.","Cancel sending the dinner menu.",
+                            "Cancel that dinner menu, please.","Cancel the previous menu."] {
+            let test = result([first,("B",instruction)])
+            expect(test.actions.isEmpty && test.notes.contains { $0.category == "dropped" && $0.evidence == [1,2] },instruction)
+        }
+        for instruction in ["Cancel the dinner reservations.","The dinner reservation is cancelled.",
+                            "Cancel the lunch menu.","Don't cancel the menu.","Can we cancel the menu?"] {
+            let test = result([first,("B",instruction)])
+            expect(test.actions.count == 1 && test.actions.first?.turnIDs == ["row-1"] &&
+                   test.actions.first?.entry?.due == "tomorrow",instruction)
+        }
+        let two:Turn = ("B","I will book the dinner reservations on Monday.")
+        let specific = result([first,two,("B","Cancel the dinner reservations.")])
+        expect(specific.actions.count == 1 && specific.actions.first?.turnIDs == ["row-1"],"Only the named item is dropped")
+        let ambiguous = result([first,two,("B","Cancel dinner.")])
+        expect(ambiguous.actions.count == 2,"Do not remove two promises on one ambiguous cue")
+        let similar = result([("A","I will deliver the product demo by Friday."),("B","Cancel the product brochure.")])
+        expect(similar.actions.count == 1 && similar.actions[0].turnIDs == ["row-1"],"Keep the demo")
+        print("Checked cancellation scope and shortened objects")
+    }
+}
+
+@MainActor private enum ClockOnlyAssertions {
+    typealias Turn = (String,String)
+    static let now = ISO8601DateFormatter().date(from:"2026-12-17T04:30:00Z")!
+    static let ledger = BetaTaskState(directory:FileManager.default.temporaryDirectory.appending(path:"library27-fake-\(UUID())"))
+    static var checked = 0, failures = 0
+
+    static func expect(_ condition:Bool,_ message:String,line:Int = #line) {
+        checked += 1
+        if !condition { print("FAIL \(line) · \(message)"); failures += 1 }
+    }
+
+    static func result(_ turns:[Turn]) -> (actions:[MeetingSearchHit], review:[MeetingSearchHit], notes:[SummaryEntry]) {
+        var rows = [ReviewLine]()
+        for (i,turn) in turns.enumerated() {
+            rows.append(ReviewLine(id:"row-\(i+1)",start:Double(i*5),end:Double(i*5+4),text:turn.1,person:turn.0 == "!" || turn.0 == "~" ? "A" : turn.0,
+                                   overlap:turn.0 == "~",uncertainWords:turn.0 == "!"))
+        }
+        var file = ReviewRecord(id:UUID(),date:now,timeZone:"Asia/Kolkata",duration:Double(rows.count)*5,
+            expected:2,original:rows,isPartial:false,gaps:[],configuration:"synthetic",
+            inputRevision:"fictional",measurements:[],knownSpeakerIDs:["A","B"])
+        expect(file.prepareLocalNotes(),"Local extraction")
+        let checked = file.validated.flatMap { LocalBrief.validated($0,against:ReviewLine.turns(rows)) }
+        expect(checked != nil,"New extraction must validate on replay")
+        let index = MeetingSearchIndex(file)
+        let groups = index.group.map { [$0] } ?? []
+        let proposals = index.suggestions.isEmpty ? [] : [MeetingActionGroup(meeting:index.meeting,actions:index.suggestions)]
+        let inbox = ledger.inbox(groups,suggestions:proposals,now:now)
+        let actions = inbox.sections(filter:.active,byDate:true).flatMap(\.rows)
+        let review = inbox.sections(filter:.review,byDate:true).flatMap(\.rows)
+        expect(actions.count == (index.group?.actions.count ?? 0),"No hidden or duplicate task")
+        expect(review.count == index.suggestions.count && Set(review.map(\.id)) == Set(index.suggestions.map(\.id)),"Review list and source index agree")
+        return (actions,review,checked?.items ?? [])
+    }
+
+    static let first = "I will send the deck by Friday at 4 pm."
+    static let correction = "Actually make that 6 pm."
+    static let second = "I will check the order on Monday at 5 pm."
+    static let followup = "I will send the deck to the editor on Monday."
+
+    static func corrected(_ turns:[Turn], time:String, hour:Int, minute:Int = 0) {
+        let test = result(turns)
+        let label = turns.last!.1
+        let evidence = (1...turns.count).map { $0 }
+        guard test.actions.count == 1, test.review.isEmpty, let hit = test.actions.first, let note = hit.entry else {
+            expect(false,"Need one active item for \(label)")
+            return
+        }
+        expect(note.owner == "A" && note.due == "Friday " + time && note.evidence == evidence, label)
+        expect(hit.turnIDs == evidence.map { "row-\($0)" } && !note.text.contains("4 pm"),label)
+        expect(BetaTaskFlow.taskTitle(note,meeting:hit.meeting) == "Send the deck",label)
+        let schedule = BetaTaskFlow.Suggestion(note:note,meeting:hit.meeting)
+        var calendar = Calendar(identifier:.gregorian)
+        calendar.timeZone = TimeZone(identifier:"Asia/Kolkata")!
+        let expected = calendar.date(from:DateComponents(year:2026,month:12,day:18,hour:hour,minute:minute))!
+        expect(hit.dueDate == expected && schedule.schedule == .timed && schedule.start == expected,label)
+        expect(schedule.eventRange(in:TimeZone(identifier:"America/New_York")!)?.start == expected,label)
+        let reminder = schedule.schedule.components(for:expected,zone:schedule.zone)
+        expect(reminder?.date == expected && reminder?.hour == hour && reminder?.minute == minute,label)
+    }
+
+    static func uncertain(_ turns:[Turn], count:Int = 1) {
+        let test = result(turns)
+        let label = turns.last!.1
+        expect(test.actions.isEmpty && test.review.count == count,label)
+        for hit in test.review {
+            guard let note = hit.entry else { expect(false,label); continue }
+            expect(note.review && note.due == nil && note.dateNeedsReview == true && hit.dueDate == nil,label)
+            expect(note.evidence.last == turns.count && !note.text.contains("4 pm") && !note.text.contains("5 pm"),label)
+            expect(BetaTaskFlow.taskTitle(note,meeting:hit.meeting) == nil &&
+                   BetaTaskFlow.Suggestion(note:note,meeting:hit.meeting).schedule == .unscheduled,label)
+        }
+    }
+
+    static let firstRow: Turn = ("A",first)
+    static let six: Turn = ("A","I will send the deck by Friday at 6 pm.")
+
+    static func shortCorrections() {
+        for phrase in ["I meant 6 pm.","No, I meant 6 pm.","No I meant 6 pm.",
+                       "Actually, I meant 6 pm.","Nahi, I meant 6 pm.","नहीं, I meant 6 pm."] {
+            corrected([firstRow,("A",phrase)],time:"6 pm",hour:18)
+        }
+        for phrase in ["I meant 6 pm.","No, I meant 6 pm."] {
+            corrected([("A",first+" "+phrase)],time:"6 pm",hour:18)
+            corrected([("A",String(first.dropLast())+", "+phrase)],time:"6 pm",hour:18)
+        }
+        corrected([firstRow,("A","I meant 18:30.")],time:"18:30",hour:18,minute:30)
+        corrected([firstRow,("A","I meant six pm.")],time:"at six pm",hour:18)
+        corrected([firstRow,("A","I meant 6 pm."),("A","No, I meant 7 pm.")],time:"7 pm",hour:19)
+        for source in ["Main deck Friday ko 4 pm tak bhejunga.","Main deck Friday shaam 4 baje tak bhejunga.",
+                       "मैं शुक्रवार शाम चार बजे तक स्लाइड भेज दूँगा।"] {
+            let test = result([("A",source),("A","I meant 6 pm.")])
+            let task = test.actions.first
+            let exact = ISO8601DateFormatter().date(from:"2026-12-18T12:30:00Z")
+            expect(test.actions.count == 1 && task?.dueDate == exact && task?.entry?.owner == "A",source)
+            expect(task?.turnIDs == ["row-1","row-2"] && task?.entry?.due?.hasSuffix("6 pm") == true,source)
+        }
+        for phrase in ["I meant 6.","I meant 6:30.","No, I meant maybe 6 pm.","I meant 6 pm UTC.",
+                       "I meant 6 pm or 7 pm.","I meant 6 pm if possible.","I meant 6 pm New York time."] {
+            uncertain([firstRow,("A",phrase)])
+        }
+        for actor in ["B","?","!","~"] {
+            let turns = [firstRow,(actor,"No, I meant 6 pm.")]
+            uncertain(turns)
+            expect(result(turns).review.first?.entry?.owner == nil,"Do not assign ownership to \(actor)")
+        }
+        for phrase in ["I meant 6 pm for the call.","I meant the meeting at 6 pm.","I meant 6 pm meeting time.",
+                       "Mira said I meant 6 pm.","I meant 6 pm?","Did you mean 6 pm?","I meant 6 copies.",
+                       "I meant 4 pm.","The call is at 5 pm. I meant 6 pm."] {
+            let test = result([firstRow,("A",phrase)])
+            expect(test.actions.count == 1 && test.actions.first?.entry?.due == "Friday 4 pm" &&
+                   test.actions.first?.turnIDs == ["row-1"],phrase)
+        }
+        for phrase in ["I will send the deck after the client call on Friday at 4 pm.",
+                       "I will send the deck for the investor call on Friday at 4 pm."] {
+            let test = result([("A",phrase),("A","I meant 6 pm.")])
+            expect(test.actions.first?.entry?.due == "Friday 4 pm" && test.actions.first?.turnIDs == ["row-1"],
+                   "Do not infer a delivery deadline from a call time")
+        }
+        let cancelled = result([firstRow,("A","I meant 6 pm."),("B","Cancel the deck.")])
+        expect(cancelled.actions.isEmpty && cancelled.notes.contains { $0.category == "dropped" && $0.evidence == [1,2,3] },
+               "A correction must not prevent cancellation")
+        print("PASS · clock corrections and appointment boundaries")
+    }
+
+    static func conflicts() {
+        uncertain([firstRow,six])
+        uncertain([("A",first+" "+six.1)])
+        uncertain([firstRow,("A","Actually make that 6 pm."),firstRow])
+        uncertain([firstRow,("A","No, I meant 6 pm."),firstRow])
+        uncertain([("A","Main deck Friday shaam 4 baje tak bhejunga."),
+                   ("A","Main deck Friday shaam 6 baje tak bhejunga.")])
+        uncertain([("A","मैं शुक्रवार शाम चार बजे तक स्लाइड भेज दूँगा।"),
+                   ("A","मैं शुक्रवार शाम छह बजे तक स्लाइड भेज दूँगा।")])
+        let disputed = result([firstRow,six])
+        expect(disputed.review.first?.entry?.owner == "A" && disputed.review.first?.turnIDs == ["row-1","row-2"],
+               "The time is disputed. The original owner and both sources remain known.")
+        for clock in ["16:00","4:00 pm","four pm"] {
+            let test = result([firstRow,("A","I will send the deck by Friday at \(clock).")])
+            expect(test.actions.count == 1 && test.review.isEmpty && test.actions.first?.entry?.due == "Friday 4 pm" &&
+                   test.actions.first?.turnIDs == ["row-1","row-2"],"One equivalent clock \(clock)")
+        }
+        for phrase in ["I will send the deck again by Friday at 6 pm.","I will send another deck by Friday at 6 pm.",
+                       "I will send the deck by Monday at 6 pm.","I will check the deck by Friday at 6 pm.",
+                       "I will send the deck to B by Friday at 6 pm.","I will send the second deck by Friday at 6 pm.",
+                       "I will send your deck by Friday at 6 pm.","I will send the deck to Mira by Friday at 6 pm."] {
+            let test = result([firstRow,("A",phrase)])
+            expect(test.actions.count == 2 && test.review.isEmpty,phrase)
+        }
+        for action in ["call Mira on","attend the meeting on","run the session on","schedule the meeting for"] {
+            let test = result([("A","I will \(action) Friday at 4 pm."),("A","I will \(action) Friday at 6 pm.")])
+            expect(test.actions.count == 2 && test.review.isEmpty,action)
+        }
+        let different = result([firstRow,("B",six.1)])
+        expect(different.actions.count == 2 && Set(different.actions.compactMap { $0.entry?.owner }) == ["A","B"],
+               "Two speakers may independently make the same promise")
+        let fresh = result([firstRow,("B","Cancel the deck."),six])
+        expect(fresh.actions.count == 1 && fresh.actions.first?.turnIDs == ["row-3"],"A later fresh promise survives")
+        for refusal in [("A","I will never send the deck."),("B","Cancel the deck.")] {
+            let test = result([firstRow,six,refusal])
+            expect(test.actions.isEmpty && test.review.isEmpty && test.notes.contains {
+                $0.category == "dropped" && $0.evidence == [1,2,3]
+            },"One cancellation retires the disputed delivery")
+        }
+        print("PASS · conflicting deliveries, equivalent times, repeat work and cancellations")
+    }
+
+    static func clarification() {
+        let seven:Turn = ("A","I will send the deck by Friday at 7 pm.")
+        for phrase in ["I meant 7 pm.","No, I meant 7 pm.","Actually make that 7 pm."] {
+            corrected([firstRow,six,("A",phrase)],time:"7 pm",hour:19)
+        }
+        corrected([("A",first+" "+six.1+" No, I meant 7 pm.")],time:"7 pm",hour:19)
+        corrected([firstRow,six,seven,("A","I meant 8 pm.")],time:"8 pm",hour:20)
+        for voice in ["B","~","!"] { uncertain([firstRow,six,(voice,"I meant 7 pm.")]) }
+        uncertain([firstRow,six,("A","I meant 7 pm UTC.")])
+        uncertain([firstRow,six,("A","I meant 7 pm or 8 pm.")])
+        uncertain([firstRow,six,seven])
+        uncertain([firstRow,six,six])
+        let interrupted = result([firstRow,six,("A","The studio opens at 4 pm."),("A","I meant 6 pm.")])
+        expect(interrupted.actions.isEmpty && interrupted.review.first?.turnIDs == ["row-1","row-2"],
+               "Do not inherit a day across another statement")
+        let again = result([firstRow,("A","I meant 6 pm."),("A","I will send the deck again by Friday at 6 pm.")])
+        expect(again.actions.count == 2 && again.actions.contains { $0.turnIDs == ["row-3"] },
+               "An explicit repeat remains distinct at the same clock")
+        let withdrawn = result([firstRow,six,seven,("B","Cancel the deck.")])
+        expect(withdrawn.actions.isEmpty && withdrawn.review.isEmpty &&
+               withdrawn.notes.contains { $0.category == "dropped" && $0.evidence == [1,2,3,4] },
+               "One cancellation retires a sequence of conflicting statements")
+        print("PASS · immediate clarification and retained uncertainty")
+    }
+
+    static func spokenHours() {
+        let zone = "Asia/Kolkata"
+        var calendar = Calendar(identifier:.gregorian)
+        calendar.timeZone = TimeZone(identifier:zone)!
+        for (index,word) in ["one","two","three","four","five","six","seven","eight","nine","ten","eleven","twelve"].enumerated() {
+            for marker in ["am","pm"] {
+                let spoken = "I will send the deck by Friday at \(word) \(marker)."
+                let digits = "I will send the deck by Friday at \(index+1) \(marker)."
+                let hour = (index+1)%12 + (marker == "pm" ? 12 : 0)
+                let instant = calendar.date(from:DateComponents(year:2026,month:12,day:18,hour:hour,minute:0))!
+                for sequence in [[spoken],[spoken,digits],[digits,spoken]] {
+                    let rows = result(sequence.map { ("A",$0) })
+                    guard rows.actions.count == 1, rows.review.isEmpty, let hit = rows.actions.first,let note = hit.entry else {
+                        expect(false,sequence.description)
+                        continue
+                    }
+                    expect(hit.dueDate == instant && hit.turnIDs.count == sequence.count,sequence.description)
+                    let schedule = BetaTaskFlow.Suggestion(note:note,meeting:hit.meeting)
+                    expect(schedule.schedule == .timed && schedule.start == instant,spoken)
+                    expect(schedule.schedule.components(for:instant,zone:schedule.zone)?.hour == hour,spoken)
+                    if sequence.first == spoken {
+                        expect(note.due == "Friday at \(word) \(marker).","Preserve stated wording \(spoken)")
+                    }
+                }
+            }
+        }
+        func precision(_ due:String,_ review:Bool = false) -> MeetingDue.Precision {
+            let note = SummaryEntry(category:"task",text:"I will send the deck.",owner:"A",due:due,evidence:[1],review:review)
+            return MeetingDue.precision(for:note,anchor:now,timeZone:zone)
+        }
+        for invalid in ["Friday at four pm..","Friday at 13 pm.","Friday at 4 pm. UTC",
+                        "Friday at four am. or pm.","Friday at 4 5","Friday at 4:70 pm."] {
+            expect(precision(invalid) == .unknown,invalid)
+        }
+        expect(precision("Friday at four pm.",true) == .unknown,"A review item has no confirmed clock")
+        expect(precision("Friday at four") == precision("Friday"),"A bare hour stays date-only")
+        expect(precision("Friday at four p.m.") == precision("Friday at four pm."),"Traditional abbreviations")
+    }
+
+    static func checkReplies() {
+        shortCorrections()
+        conflicts()
+        clarification()
+        spokenHours()
+        for separator in [" ",", "," — ","; "] {
+            corrected([("A",String(first.dropLast())+separator+"actually make that 6 pm.")],time:"6 pm",hour:18)
+        }
+        corrected([("A","I will send the deck by Friday at four pm actually make that six pm.")],time:"at six pm",hour:18)
+        corrected([("A","I will send the deck by Friday at 16:00 actually make that 18:00.")],time:"18:00",hour:18)
+        for tail in ["6 pm UTC.","6 pm or 7 pm.","6 pm if possible.","maybe 6 pm."] {
+            uncertain([("A","I will send the deck by Friday at 4 pm actually make that "+tail)])
+        }
+        for prefix in ["Mira said I will","I will never","I will not","If approved I will"] {
+            let line = prefix + " send the deck by Friday at 4 pm actually make that 6 pm."
+            let withheld = result([("A",line)])
+            expect(withheld.actions.isEmpty && withheld.notes.first?.text == line,"Preserve disputed text for review")
+        }
+        corrected([("A",first+" "+correction)],time:"6 pm",hour:18)
+        for (s,time,h,m) in [(correction,"6 pm",18,0),("Actually, make that 6:35 pm.","6:35 pm",18,35),
+                              ("Make that 6 p.m.","6 pm",18,0),("Make that 18:00.","18:00",18,0),
+                              ("Make that six pm.","at six pm",18,0),
+                              ("Correction: 06:15.","06:15",6,15),("Actually, 6 am.","6 am",6,0),
+                              ("Change it to noon.","noon",12,0),("Move it to midnight.","midnight",0,0)] {
+            corrected([("A",first),("A",s)],time:time,hour:h,minute:m)
+        }
+        corrected([("A",first),("A",correction),("A","Make that 7 pm.")],time:"7 pm",hour:19)
+        corrected([("A",first+" "+correction),("A","Make that 7 pm.")],time:"7 pm",hour:19)
+        corrected([("A","I will send the deck at 4 pm on Friday."),("A",correction)],time:"6 pm",hour:18)
+        corrected([("A","I will send the deck by Friday at four pm."),("A",correction)],time:"6 pm",hour:18)
+        for who in ["B","?","~","!"] {
+            let turns = [("A",first),(who,correction)]
+            uncertain(turns)
+            expect(result(turns).review.first?.entry?.owner == nil,"No owner inferred from conflict \(who)")
+        }
+        for s in ["Actually make that 6 pm UTC.","Actually make that 6 pm UTC+05:30.",
+                  "Actually make that 6 pm New York time.","Actually make that 6 or 7 pm.",
+                  "Actually make that 6 pm or 7 pm.","Actually make that 6:15.",
+                  "Actually make that 6.","Actually, maybe 6 pm.","Maybe make that 6 pm.",
+                  "Actually make that 6 pm, I think.","Actually make that 6 pm if possible."] {
+            uncertain([("A",first),("A",s)])
+        }
+        uncertain([("A",first+" "+second+" "+correction)],count:2)
+        uncertain([("A",first+" "+second),("A",correction)],count:2)
+        uncertain([("A",first),("A",second),("A",correction)],count:2)
+        uncertain([("A","I will send the deck by Friday at 4 pm for the 7 pm review."),("A",correction)])
+        for s in ["4 pm confirmed.","Actually, 4 pm confirmed.","Actually 4 pm works.","6 pm.",
+                  "Actually make that 6 pm?","Should we make that 6 pm?","Actually make that 4 pm."] {
+            let test = result([("A",first),("A",s),("A",followup)])
+            expect(test.actions.count == 2 && test.actions.contains { $0.turnIDs == ["row-1"] && $0.entry?.due == "Friday 4 pm" },s)
+            expect(test.actions.contains { $0.turnIDs == ["row-3"] && $0.entry?.due == "Monday" },s)
+        }
+        let related = result([("A",first),("A",correction),("A",followup)])
+        expect(related.actions.count == 2 && related.actions.contains { $0.turnIDs == ["row-1","row-2"] && $0.entry?.due == "Friday 6 pm" },
+               "A later related promise cannot absorb the correction")
+        expect(related.actions.contains { $0.turnIDs == ["row-3"] && $0.entry?.due == "Monday" },"No evidence drift")
+        let stale = result([("A",first),("A","The studio opens at 8 pm."),("A",correction)])
+        expect(stale.actions.first?.entry?.due == "Friday 4 pm" && stale.actions.first?.turnIDs == ["row-1"],
+               "Do not reach back over unrelated speech")
+        let dayOnly = result([("A","I will send the deck by Friday."),("A",correction)])
+        expect(dayOnly.actions.first?.entry?.due == "Friday" && dayOnly.actions.first?.turnIDs == ["row-1"],
+               "The original commitment did not specify a clock")
+        let cancelled = result([("A",first),("A",correction),("B","Cancel the deck.")])
+        expect(cancelled.actions.isEmpty && cancelled.notes.contains { $0.category == "dropped" && $0.evidence == [1,2,3] },
+               "Post-correction cancellation retains all evidence")
+        print("Clock-only checks \(checked). Failures \(failures).")
+
     }
 }

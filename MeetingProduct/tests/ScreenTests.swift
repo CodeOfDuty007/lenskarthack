@@ -42,6 +42,22 @@ import Foundation
         lead.items[1].review = false
         lead.overview = "The briefing includes two workshops. [1]"
         check(outcome() == nil,"Keep the existing descriptive lead")
+        let recordedAt = Date(timeIntervalSince1970: 1_700_000_000)
+        let recordedZone = "Asia/Kolkata"
+        func topic(_ line:ReviewLine) -> String {
+            MeetingTopic.title(overview:nil, decision:nil, task:nil, rows:[line], blocked:[],
+                               date:recordedAt,timeZone:recordedZone)
+        }
+        var unclearClip = ReviewLine(id:"unclear",start:0,end:2,text:"For the spring market, we chose blue tents.",
+                                   person:"A",uncertainWords:true)
+        check(topic(unclearClip) == "Spring market", "A caption dispute alone must preserve the topic")
+        unclearClip.decoderWarning = true
+        check(topic(unclearClip) == MeetingTopic.dateTitle(recordedAt,timeZone:recordedZone),
+              "A fully degraded clip must not acquire an unreliable title")
+        let persisted = try! JSONDecoder().decode(ReviewLine.self,from:JSONEncoder().encode(unclearClip))
+        check(persisted.decoderWarning == true && topic(persisted) == topic(unclearClip), "Wording check after relaunch")
+        unclearClip.uncertainWords = false
+        check(topic(unclearClip) == "Spring market", "A corrected line restores the subject")
         check(UI.cardPreview("For the spring market, we agreed to use blue tents.",title:"Spring market")
               == "We agreed to use blue tents.", "Remove exact repeated heading on tiles")
         check(UI.cardPreview("For the autumn market, we agreed to use blue tents.",title:"Spring market")
@@ -59,6 +75,16 @@ import Foundation
             check(readback.split(whereSeparator: \.isWhitespace) == text.split(whereSeparator: \.isWhitespace),
                   "Live reading preserves all words including corrected prefixes")
             check(paragraphs.current.split(whereSeparator: \.isWhitespace).count <= 30, "Current live paragraph is bounded")
+        }
+
+        let settled = String(repeating: "We’ll meet at the café. कल सुबह दस बजे। ", count: 60)
+        for text in [settled, settled.decomposedStringWithCanonicalMapping + "👩🏽‍💻",
+                     settled + "okay", "Done.", ""] {
+            paragraphs.update(text)
+            let result = (paragraphs.settled + [paragraphs.current]).joined(separator:" ")
+            let actual = result.split(whereSeparator:\.isWhitespace).joined(separator:" ")
+            let expected = text.split(whereSeparator:\.isWhitespace).joined(separator:" ")
+            check(actual.utf8.elementsEqual(expected.utf8), "A settled caption changed Unicode form or became shorter")
         }
 
         check(UI.reviewHeading("negation").contains("missing"), "A dropped negation has a dedicated warning")

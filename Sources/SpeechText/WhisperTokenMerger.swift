@@ -120,7 +120,9 @@ public enum WhisperTokenMerger {
             for slot in first..<index {
                 // If adjacent words touch, there is no defensible narrower
                 // interval. Untimed words keep their original source slots.
-                tokens[slot] = word(tokens[slot].text, nil, lower < upper ? lower..<upper : nil)
+                var bounded = word(tokens[slot].text, nil, lower < upper ? lower..<upper : nil)
+                bounded.uncertainWording = tokens[slot].uncertainWording
+                tokens[slot] = bounded
             }
         }
     }

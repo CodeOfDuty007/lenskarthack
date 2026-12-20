@@ -77,7 +77,7 @@ private struct JoinedRig: Sendable {
     let trace: RunTrace?
 
     func models(_ options: CaptureOptions, progress: InferenceProgress,
-                reading: @escaping SessionInference.Reading) -> SessionInference {
+                reading: @escaping SessionInference.Reading, sections: SessionInference.Section? = nil) -> SessionInference {
         let base: SessionInference.LiveFactory = {
             try JoinedSpeech.checked([.liveRecognition], rig: self) {
                 try WhisperLiveRecognizer(assets: assets, threads: 4).configured(for: options.language)
@@ -85,7 +85,7 @@ private struct JoinedRig: Sendable {
         }
         return SessionInference(preview: options.language.usesTurboPreview ? nil : base, final: {
             try JoinedSpeech.checked([.finalRecognition], rig: self) {
-                try WhisperFinalRecognizer(assets: assets, threads: 4, progress: progress).configured(for: options.language)
+                try WhisperFinalRecognizer(assets: assets, threads: 4, progress: progress, sections:sections).configured(for: options.language)
             }
         }, speaker: {
             try JoinedSpeech.checked([.segmentation, .embedding], rig: self) {
@@ -138,7 +138,7 @@ private struct CaptureOptions: Sendable {
         return SessionStart(
             meetingID: MeetingID(rawValue: id.uuidString), localStart: date,
             timeZoneID: TimeZone.current.identifier,
-            configurationID: "b27-\(path)-turboQ50-\(language.rawValue)-\(label)-adaptive-speakers-on300-off500"
+            configurationID: "b28-\(path)-turboQ50-\(language.rawValue)-\(label)-adaptive-speakers-on300-off500"
         )
     }
 }
@@ -307,6 +307,14 @@ final class JoinedHost: ObservableObject {
         let product = MeetingProduct(backgroundReads:true)
         self.product = product
         adapter = HandoffAdapter(product: product)
+        product.requestFinishingTime = { expired in
+            let application = UIApplication.shared
+            let handle = application.beginBackgroundTask(withName:"Finish meeting") {
+                Task { @MainActor in expired() }
+            }
+            guard handle != .invalid else { return nil }
+            return { application.endBackgroundTask(handle) }
+        }
         product.beforeDelete = { [weak self] id in await self?.drainBeforeDelete(id) }
         #if DEVICE_KIT
         product.onScreenUpdate = { [weak self] id, stage in
@@ -485,7 +493,12 @@ final class JoinedHost: ObservableObject {
                 let request = options.request(id, date: recordedAt, imported: true)
                 self.adapter.begin(id, configuration: request.configurationID)
                 self.product.processing(id, message: "Transcribing recording…")
-                let models = rig.models(options, progress: self.progress(for: id), reading: self.reading(for: id))
+                let sections: SessionInference.Section = { @MainActor [weak self] throughMS, passages in
+                    guard let self, self.importID == id, !Task.isCancelled else { return }
+                    self.product.offerSection(id, throughMS: throughMS, passages: passages)
+                }
+                let models = rig.models(options, progress:self.progress(for:id), reading:self.reading(for:id),
+                                        sections:sections)
                 let outcome = await ImportedSpeech.transcribe(
                     request, samples: file.samples, final: models,
                     diarizer: models, mode: options.mode, trace: rig.trace

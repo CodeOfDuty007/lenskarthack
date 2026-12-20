@@ -563,6 +563,33 @@ enum BriefTests {
         precondition(highlights.count == 3 && highlights.contains { $0.ids == [2] } &&
                      highlights.contains { $0.ids == [4,5] && $0.text == "The capacity is 36 visitors." } &&
                      highlights.contains { $0.ids == [11] })
+        let constraints = dialogue([("A","Welcome to the session."),("B","Our objective is to compare two displays."),
+            ("A","We have a blue prototype."),("B","We have another surface option."),
+            ("A","We should all introduce ourselves."),("A","It is really nice to see everyone again."),
+            ("B","For example, the display should be at least six inches wide."),
+            ("A","If the supplier agrees the corners should be identical."),
+            ("B","Brightness should remain constant across both versions."),
+            ("A","The last comparison was interesting."),("B","I have a new type of backlight."),
+            ("A","The test application must run offline on each device."),
+            ("B","We do have different manufacturers."),("A","It looks nice in the office."),
+            ("B","The manual is in the drawer."),("A","The color options are interesting."),
+            ("B","My hypothesis is that glare will decrease when we change the coating.")])
+        let criteria = LocalBrief.sourceDigest(constraints,items:checked(constraints).items)
+        precondition(criteria.count <= 4 && criteria.contains { $0.ids == [9] } && criteria.contains { $0.ids == [12] })
+        precondition(!criteria.contains { $0.ids.contains(7) || $0.ids.contains(8) })
+        var ambiguous = constraints
+        ambiguous[8].uncertainWords = true
+        let guarded = LocalBrief.sourceDigest(ambiguous,items:checked(ambiguous).items)
+        precondition(guarded.count <= 3 && !guarded.contains { $0.ids == [9] })
+        let related = dialogue([("A","The battery affects brightness."),("B","Brightness changes the battery."),("B","I checked the battery."),("A","The battery lasts."),("B","Brightness matters.")] +
+            Array(repeating:("A","Thank you."),count:20))
+        precondition(LocalBrief.recurringTitle(related)?.lowercased() == "battery and brightness")
+        var separate = related
+        separate[1] = Turn(id:2,speaker:"B",text:"Brightness changes.",uncertainSpeaker:false)
+        precondition(LocalBrief.recurringTitle(separate)?.lowercased() == "battery")
+        var disputedTopics = related
+        disputedTopics[1].uncertainWords = true
+        precondition(LocalBrief.recurringTitle(disputedTopics)?.lowercased() == "battery")
         for work in ["I’ll be sure to call the venue.", "I will wait and send the draft.",
                      "I’ll ask someone to test the projector.", "I will, I will check and reply on that thread."] {
             let items = checked(dialogue([("A",work)])).items

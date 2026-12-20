@@ -9,6 +9,9 @@ public struct RecognizedToken: Sendable, Codable, Equatable {
     public var startMS: Int?
     public var endMS: Int?
     public var timing: TimingQuality
+    /// Local decoder signal. Missing for older traces or when there is no
+    /// warning. Persisted turns use the existing unclearWords review reason.
+    public var uncertainWording: Bool?
     public init(text: String, startMS: Int? = nil, endMS: Int? = nil, timing: TimingQuality) {
         self.text = text; self.startMS = startMS; self.endMS = endMS; self.timing = timing
     }

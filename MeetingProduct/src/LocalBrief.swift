@@ -139,6 +139,27 @@ enum LocalBrief {
         return chosen
     }
 
+    /// A single, frequent noun can be too broad to identify a discussion.
+    /// Pair it only with a similarly prominent subject that two distinct
+    /// source turns discuss with it. Do not infer a causal relationship.
+    static func recurringTitle(_ rows: [Turn]) -> String? {
+        let topics = recurringSubjects(rows)
+        guard let main = topics.first else { return nil }
+        let title = capitalizedFirst(main.text)
+        guard !main.text.contains(" ") else { return title }
+        let citations = Set(main.ids)
+        for other in topics.dropFirst() where other.score * 3 >= main.score * 2 {
+            guard citations.intersection(other.ids).count >= 2,
+                  title.count + other.text.count <= 41 else { continue }
+            let first = main.text.lowercased(), second = other.text.lowercased()
+            guard first + "s" != second && second + "s" != first,
+                  !["campus","office","room","location","building","house","school","city"].contains(second)
+            else { continue }
+            return title + " and " + other.text
+        }
+        return title
+    }
+
     private static func context(_ rows: [Turn], topics: [SubjectPhrase]) -> [Turn] {
         guard !topics.isEmpty else { return highlights(rows) }
         var selected = [Turn]()
@@ -597,10 +618,32 @@ enum LocalBrief {
 
     // Keep an unqualified spoken hour literal. Do not supply a meridiem
     // or mistake the beginning of a quantity for a clock time.
-    private static let wordClock = #"(?:at|by)\s+(?:(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)(?:\s+(?:o['’]?clock|[ap]\.?m\.?))?|[1-9]|1[0-2])(?=[,.;!?।]|$)"#
+    private static let englishHour = #"(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)"#
+    private static let wordClock = #"(?:at|by)\s+(?:"# + englishHour + #"(?:\s+(?:o['’]?clock|[ap]\.?m\.?))?|[1-9]|1[0-2])(?=[,.;!?।]|$)"#
     private static let deadline = day + #"(?:[, ]+?(?:"# + wordClock + #"|(?:(?:at|by|ko|को)\s+)?(?:"# + clock + "|" + spokenMinutes + "|" + spokenHour + "|" + period + #")(?=\W|$)))?"#
     private static let deadlineRule = compile(deadline)
     private static let dayRule = compile(day)
+    // A day can govern two alternative clocks. Also keep an explicitly
+    // zoned clock out of Calendar until the meeting-zone assumption is safe.
+    private static let statedZone = #"utc|gmt|ist|bst|[ecmp][sd]?t|cest|cet|jst|sgt|ae[sd]t|(?:new york|london|india|eastern|pacific|central|mountain)(?: daylight| standard)? time"#
+    private static let uncertainClock = compile(
+        #"\b(?:"# + clock + #")[, ]+(?:(?:or|and|ya|या|actually|make that|rather than) (?:(?:at|by) )?(?:"# +
+        clock + #")|"# + statedZone + #")\b"#)
+    // A time-only correction can replace an explicit clock, never supply
+    // the day, meridiem or zone. Bare 6:15 needs a check, unlike 06:15.
+    private static let exactTime = #"(?:(?:(?:0?[1-9]|1[0-2])(?::[0-5]\d)?\s*|"# + englishHour + #"\s+)[ap]\.?m\.?|(?:0\d|1[3-9]|2[0-3]):[0-5]\d|noon|midnight)"#
+    private static let timedDay = compile("^(" + day + ") (?:at |by |ko |को )?(" + exactTime + ")$")
+    private static let clockToken = "(?:" + clock + "|" + englishHour + #"(?:\s+[ap]\.?m\.?)?|[01]?\d|2[0-3])"#
+    // “I meant” is a correction only with a complete clock reply. It must
+    // never turn “I meant the call at six” into a new task deadline.
+    private static let meantClock = WordRule(("i meant",""))
+    private static let clockVerb = #"(?:make that|change it to|move it to|(?:(?:no|sorry|nahi[n]?|नहीं|नही)[, ]+)?i meant)"#
+    private static let clockChange = compile(
+        #"^(?:(?:actually|correction|maybe|possibly)[,: ]+)?(?:"# + clockVerb + #" )?(?:at |by )?"# +
+        #"((?:(?:maybe|possibly|around|about) )?"# + clockToken + #"(?:[, ]+(?:(?:or|and|ya|या) (?:at |by )?(?:"# +
+        clockToken + #"|earlier|later)|(?:"# + statedZone + #")(?:[+-]\d{1,2}(?::?\d\d)?)?|(?:[\p{L}]+ ){1,3}time|maybe|i think|if possible))?)(?: instead)?[.!।]*$"#)
+    private static let joinedTimeChange = compile(
+        "^(" + promise + #".+\b"# + exactTime + #")[,;:— –-]+((?:actually[,: ]+)?(?:"# + clockVerb + #"|correction)\b.{1,72})$"#)
     private static func dates(_ text: String) -> [String] {
         return deadlineRule.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap { hit in
             guard let span = Range(hit.range, in: text) else { return nil }
@@ -623,6 +666,20 @@ enum LocalBrief {
             due = due.replacingOccurrences(of: #"(?i)(\d)\s*a\.?m\.?$"#, with: "$1 am", options: .regularExpression)
             return due.replacingOccurrences(of: #"(?i)(\d)\s*p\.?m\.?$"#, with: "$1 pm", options: .regularExpression)
         }
+    }
+
+    // Compare only the explicit clocks accepted by timedDay. A restatement
+    // as 16:00, 4 pm or four pm is one time, not a scheduling conflict.
+    private static func clockMinute(_ due:String) -> (day:String,minute:Int)? {
+        guard let parts = captures(timedDay,due), let day = parts.first, let raw = parts.last else { return nil }
+        let time = raw.lowercased().filter { !$0.isWhitespace && $0 != "." }
+        if time == "noon" { return (day,720) }
+        if time == "midnight" { return (day,0) }
+        let pm = time.hasSuffix("pm"), meridiem = pm || time.hasSuffix("am")
+        let digits = time.dropLast(meridiem ? 2 : 0).split(separator:":")
+        guard let word = digits.first, let hour = Int(word) ?? numerals[String(word)],
+              let minute = digits.count == 2 ? Int(digits[1]) : 0 else { return nil }
+        return (day,(meridiem ? hour % 12 + (pm ? 12 : 0) : hour) * 60 + minute)
     }
 
     private static func dayMatches(_ old: String, _ cue: String) -> Bool {
@@ -782,6 +839,11 @@ enum LocalBrief {
 
     private static let promise = #"\bi(?:['’]ll|\s+will|\s+shall|\s+am going to|['’]m going to)\s+"#
     private static let promiseRule = compile(promise)
+    // Quoted first-person language belongs to the quoted speaker. Detect it
+    // before splitting a quoted list into independent apparent promises.
+    private static let reportedWork = compile(
+        #"\b(?:said|says|asked|quoted|wrote|told (?:me|us)|reported|mentioned|texted|emailed|(?:email|message|text|letter) reads)\b.*\bi(?:['’]ll| will| shall| can| am going to|['’]m going to| promise to| own|['’]m taking| am taking)\b|[,\"”'’]\s*(?:she|he|they) (?:said|says?|wrote|texted)\b"#)
+    private static let negatedWork = #"\bi(?:(?:['’]ll| will| shall| can| am going to|['’]m going to) (?:never|no longer)|(?: am|['’]m) not going to)\b"#
     // First-person singular only. A collective intention ("hum karenge")
     // or someone else's future action never assigns work to this voice.
     private static let hindiPromise = #"\b(?:(?:kar|bhej|bana|likh|la|le|l|d|de|aa?|lagaa?|bataa?|bol|dekh|rakh|pahunch|jamaa?|kharid|bula|mil|nikaal|dal|daal|padh|jaa?|mangaa?|bhijwa|laga|sambhal|samjha|dikha|pooch|puch|laa)(?:u|oo)ng[ai]|[\p{Devanagari}\p{M}]+[ुूउऊ][ंँ]ग[ाी])\b"#
@@ -896,7 +958,7 @@ enum LocalBrief {
         // ASR often supplies one sentence for two distinct promises. Require
         // an explicit subject on each side, never a shared inferred owner.
         guard maySplit(fragment), matches(fragment, promiseRule) || matches(fragment, hindiPromiseRule),
-              !matches(fragment, tentativeCue),
+              !matches(fragment, tentativeCue), !matches(fragment, reportedWork),
               !matches(fragment, #"\b(said|asked|quoted|reported|wrote|bola|kaha|बोला|कहा)\b"#) else { return [fragment] }
         // The Hindi first-person ending also encodes a subject. Split only
         // if both halves contain their own verb, never on a list of objects.
@@ -987,6 +1049,12 @@ enum LocalBrief {
     private static let retractionCue = WordRule(
         ("withdraw|withdrawn|withdrew|take back|no longer approved|approval is off|रद्द|वापस ले ली|wapas le li", ""),
         ("retract|rescind|revok|revers|cancel", #"\w*"#))
+    // Explicit requirements are worth keeping alongside the purpose of a
+    // discussion. A source quotation is never a task, a decision or a due date.
+    private static let requirement = WordRule(
+        ("must|should|needs to|has to|have to", #"\s+(?:also |always |all |each |both )?(?:be|stay|remain|happen|use|include|match|follow|fit|run|keep|work)"#),
+        ("होना चाहिए|होनी चाहिए|रहना चाहिए|hona chahiye|honi chahiye", ""))
+    private static let method = compile(#"\b(?:same|equal(?:ly)?|constant|identical|uniform(?:ly)?|consistent(?:ly)?|fixed|separate(?:ly)?|independent(?:ly)?|automatically|manually|digitally|online|offline|twice|anonymously|random(?:ly)?|within|at (?:least|most)|no (?:more|less) than|per (?:day|week|person|group)|समान|बराबर|अलग|एक जैसा|barabar|alag|ek jaisa)\b"#)
     private static let costCue = WordRule(
         ("cost|limit|unit|fee", #"s?"#),
         ("price|profit|budget|revenue|capacity|volume|minimum|maximum|target|deadline|estimate|बजट|कीमत|लागत|लक्ष्य|सीमा", ""))
@@ -1340,6 +1408,10 @@ enum LocalBrief {
         let introductions = ambiguousNames(rows)
         let original = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var priorRevision: (id: Int, old: String?, new: String?, uncertain: Bool, target: Int?)?
+        var lastPart: (id: Int, text: String)?
+        // Only the immediately following phrase can clarify a disputed
+        // clock. The common day is never displayed as a confirmed deadline.
+        var pendingClock: (index:Int, due:String)?
         func priorApproval(_ text: String, category: String) -> Int? {
             let target = approvalTopic(text)
             let eligible = items.indices.filter { i in
@@ -1398,6 +1470,14 @@ enum LocalBrief {
                 .components(separatedBy: "\n")
             var parts = [String]()
             for fragment in fragments.flatMap(splitPromises) {
+                // ASR can omit the stop after “4 pm”. Only split an exact
+                // clock followed by a complete, explicit correction.
+                if fragment.first == "I" || fragment.first == "i", let pair = captures(joinedTimeChange,fragment),
+                   matches(pair[1],clockChange), !matches(pair[0],negatedWork),
+                   !matches(pair[0],#"\b(?:not|if|or|unless)\b"#), dates(pair[0]).count == 1 {
+                    parts.append(contentsOf:pair)
+                    continue
+                }
                 if let prior = parts.last, !prior.contains("?"), !fragment.contains("?"),
                    (matches(prior, #"^(?:final decision|decision|final call|our decision|faisla|फैसला)[.!:।]*$"#) ||
                     ((matches(prior, hindiNoRule) || matches(prior, #"\bnot\b"#)) && dates(prior).count == 1 &&
@@ -1406,6 +1486,10 @@ enum LocalBrief {
                 } else { parts.append(fragment) }
             }
             for text in parts {
+                let previous = lastPart
+                lastPart = (row.id,text)
+                let disputedClock = pendingClock
+                pendingClock = nil
                 let s = text.lowercased().replacingOccurrences(of: "’", with: "'")
                 let sentence = Sentence(s)
                 let list = dates(text)
@@ -1433,7 +1517,8 @@ enum LocalBrief {
                 let commit = acceptedOffer || hindiCommit || matches(s, #"\b(i'll|i will|i shall|i am going to|i'm going to|i promise to|i can take|i own|i'm taking|i am taking)\b"#)
                 let negativeWork = hindiNegative && (commit || matches(s, #"\b(?:main|mein|mai|मैं)\b"#))
                     && !(list.count == 2 && matches(s,deadline + #"(?:\s+(?:ko|tak|को|तक))?\s+"# + hindiNo))
-                let refused = negativeWork || matches(s, #"\b(won't|cannot|can't|i am not|i'm not|will not|i'll not|never agreed|refuse|not approving|not approve|don't approve|decline to approve)\b"#)
+                let negated = matches(s,negatedWork)
+                let refused = negativeWork || negated || matches(s, #"\b(won't|cannot|can't|i am not|i'm not|will not|i'll not|never agreed|refuse|not approving|not approve|don't approve|decline to approve)\b"#)
                 // A reference to "someone" is neither a request nor a missing
                 // owner by itself. "I'll ask someone" still belongs to the caller.
                 let needsVolunteer = !commit && sentence.has(volunteerCue)
@@ -1512,7 +1597,7 @@ enum LocalBrief {
                     } else { add("review", text, row, review:true) }
                     continue
                 }
-                if commit && matches(s, #"\b(said|asked|quoted|wrote|told me|reported|mentioned)\b.*\bi(?:'ll| will| shall| can)\b"#) {
+                if commit && matches(s,reportedWork) {
                     add("review", text, row, review: true)
                     continue
                 }
@@ -1558,11 +1643,11 @@ enum LocalBrief {
                     continue
                 }
                 let offerWithdrawal = matches(s, #"^i (?:withdraw|retract|take back) (?:my |that |the )?(?:offer|promise|commitment)[.!।]*$"#)
-                let selfRefusal = negativeWork || matches(s, #"^i (?:cannot|can't|won't|will not|can no longer|refuse to)\b"#)
+                let selfRefusal = negativeWork || negated || matches(s, #"^i (?:cannot|can't|won't|will not|can no longer|refuse to)\b"#)
                 if !isQuestion, let voice = row.speaker, selfRefusal || offerWithdrawal {
                     if offerWithdrawal && items.contains(where: { $0.evidence.last == row.id &&
                         ($0.category == "dropped" || $0.category == "review") }) { continue }
-                    let operation = workTerms(text)
+                    let operation = workTerms(negated ? stripping(negatedWork,from:text) : text)
                     let candidates = items.indices.filter { i in
                         let item = items[i]
                         guard item.category == "task", item.owner == voice, !resolved.contains(i) else { return false }
@@ -1610,7 +1695,7 @@ enum LocalBrief {
                 }
                 if !isQuestion, !commit, sentence.has(assignmentCue), let name = namedAssignment(text) {
                     let collisions = introductions[name.lowercased()] ?? []
-                    let uncertainDate = list.count > 1 || (provisional && !list.isEmpty)
+                    let uncertainDate = list.count > 1 || (!list.isEmpty && (provisional || matches(s,uncertainClock)))
                     let uncertainOwner = provisional || !collisions.isEmpty
                     items.append(SummaryEntry(category:uncertainOwner ? "review" : "task", text:text, owner:nil,
                         due:uncertainDate ? nil : list.first, evidence:Array(Set(collisions + [row.id])).sorted(),
@@ -1623,7 +1708,20 @@ enum LocalBrief {
                     // confirmed task just because both mention the same project.
                     let proposalOnly = matches(s, #"\b(idea|proposal|suggestion|option)\b"#) ||
                         proposals.contains { $0.0 >= row.id - 3 && !words($0.1).isDisjoint(with: words(text)) }
-                    let candidates = items.indices.filter { !proposalOnly && items[$0].category == "task" && !words(items[$0].text).isDisjoint(with: words(text)) }
+                    // “Cancel dinner” can identify the dinner menu. “Cancel
+                    // the dinner reservations” names a more specific object.
+                    let object = captures(#"^(?:(?:actually|please|just|now)[, ]+)*cancel (?:sending )?(.+)$"#,s)?.first
+                        ?? captures(#"^(.+?) (?:is|was|are|were|has been|have been) cancell?ed[.!।]*$"#,s)?.first
+                    func objectWords(_ phrase:String) -> Set<String> {
+                        let terms = workTerms(phrase).subtracting(["previous","revised","original","now","instead"])
+                        return Set(terms.map { $0.count > 3 && $0.hasSuffix("s") && !$0.hasSuffix("ss") ? String($0.dropLast()) : $0 })
+                    }
+                    let required = object.map(objectWords) ?? []
+                    let cue = words(text)
+                    let candidates = items.indices.filter { i in
+                        guard !proposalOnly, items[i].category == "task", !words(items[i].text).isDisjoint(with:cue) else { return false }
+                        return required.count < 2 || required.isSubset(of:objectWords(items[i].text))
+                    }
                     if candidates.count == 1, let i = candidates.first {
                         items[i].category = "dropped"
                         items[i].owner = nil
@@ -1634,6 +1732,45 @@ enum LocalBrief {
                         items[i].evidence = Array(Set(items[i].evidence + [row.id])).sorted()
                         items[i].review = true
                     } else { add("dropped", text, row) }
+                    continue
+                }
+                if !commit, list.isEmpty, !isQuestion, revised || sentence.has(meantClock),
+                   let change = captures(clockChange,s)?.first {
+                    // A clock reply belongs only to an adjacent timed task.
+                    // Do not carry it into a later promise if it cannot bind.
+                    priorRevision = nil
+                    guard let previous, previous.id >= row.id-1 else { continue }
+                    if sentence.has(meantClock), matches(s,#"\b(?:call|meeting|appointment|session) time\b"#) ||
+                        matches(previous.text,#"\b(?:before|after|during|for) (?:[\p{L}\p{M}'’-]+ ){0,3}(?:call|meeting|appointment|session) (?:on |at )?"# + day) { continue }
+                    let continued = (matches(previous.text,revisionCue) || matches(previous.text,meantClock)) &&
+                        matches(previous.text,clockChange)
+                    let nearby = items.indices.compactMap { i -> (Int,String)? in
+                        guard !resolved.contains(i), items[i].category == "task",
+                              let id = items[i].evidence.last, id == previous.id ||
+                                (id == previous.id-1 && original[id]?.speaker == original[previous.id]?.speaker),
+                              let old = items[i].due ?? (disputedClock?.index == i ? disputedClock?.due : nil),
+                              let day = captures(timedDay,old)?.first else { return nil }
+                        return (i,day)
+                    }
+                    guard nearby.contains(where: { i,_ in
+                        items[i].evidence.last == previous.id &&
+                            (continued || disputedClock?.index == i || items[i].text.hasSuffix(previous.text))
+                    }) else { continue }
+                    let precise = nearby.count == 1 && !sentence.has(tentativeCue) && matches(change,"^" + exactTime + "$")
+                    for (i,day) in nearby {
+                        let same = !provisional && row.speaker != nil && row.speaker == items[i].owner
+                        let title = withoutDeadline(items[i].text)
+                        let clear = precise && same && (!items[i].review || disputedClock?.index == i) && !title.contains("?") &&
+                            !matches(title,#"\b"# + exactTime + #"\b"#)
+                        let replacement = clear ? dates(day + " at " + change.trimmingCharacters(in:.punctuationCharacters)).first : nil
+                        if let replacement, replacement == items[i].due { continue }
+                        items[i].due = replacement
+                        if !same { items[i].owner = nil }
+                        items[i].review = fallback || replacement == nil
+                        items[i].dateNeedsReview = replacement == nil ? true : nil
+                        items[i].text = title
+                        if items[i].evidence.last != row.id { items[i].evidence.append(row.id) }
+                    }
                     continue
                 }
                 if open || ownerless || isQuestion || suggested {
@@ -1647,7 +1784,8 @@ enum LocalBrief {
 
                 let old = list.first
                 let withdrawn = list.count == 1 && (hindiNegative || matches(s, #"\bnot\s+"#))
-                let ambiguous = list.count > 2 || (list.count == 2 && (!revised || matches(s, #"\b(or|either|maybe|possibly|ya|या)\b"#)))
+                let ambiguous = list.count > 2 || (list.count == 2 && (!revised || matches(s, #"\b(or|either|maybe|possibly|ya|या)\b"#))) ||
+                    (!list.isEmpty && matches(s,uncertainClock))
                 let rejectedLast = list.count == 2 && matches(s, replacedDate)
                 let due = withdrawn || ambiguous ? nil : (rejectedLast ? list.first : list.last)
                 if let pending = priorRevision, row.id > pending.id + 2 { priorRevision = nil }
@@ -1670,7 +1808,8 @@ enum LocalBrief {
                     continue
                 }
                 if !commit && revised && list.isEmpty {
-                    priorRevision = (row.id, nil, nil, provisional, nil)
+                    // A confirmation such as “Actually, 4 pm works” is complete.
+                    priorRevision = matches(s,#"\b"# + exactTime + #"\b"#) ? nil : (row.id, nil, nil, provisional, nil)
                     continue
                 }
                 if commit || (revised && !list.isEmpty) {
@@ -1689,12 +1828,44 @@ enum LocalBrief {
                               !revisionTerms(prior).isDisjoint(with:revisionTerms(terms)) else { return false }
                         return revisedPromise(text,replacing:items[$0].text) != nil
                     }
+                    // Only two adjacent deliveries of the identical work can
+                    // dispute the same deadline. Keep numbers, recipients,
+                    // qualifiers and explicit repeat deliveries distinct.
+                    if !revision, commit, !provisional, let voice = row.speaker, active.count >= 2,
+                       let i = commitments[voice]?[active], !resolved.contains(i),
+                       items[i].category == "task", items[i].owner == voice,
+                       let prior = previous, prior.id >= row.id-1, items[i].evidence.last == prior.id,
+                       (!items[i].review && (items[i].text == prior.text || matches(prior.text,clockChange))) || disputedClock?.index == i,
+                       let old = items[i].due ?? (disputedClock?.index == i ? disputedClock?.due : nil),
+                       let new = due, new != items[i].due,
+                       let first = clockMinute(old), let next = clockMinute(new), dayMatches(first.day,next.day),
+                       matches(text,"^" + promise + #"(?:send|share|submit|deliver|upload|publish|finish|complete)\b"#) ||
+                         (hindiCommit && matches(text,#"\b(?:tak|तक)\b"#)),
+                       !matches(items[i].text,#"\b(?:before|after|until)\b"#),
+                       !matches(text,#"\b(?:again|also|another|before|after|until|each|every)\b"#) {
+                        func operation(_ line:String) -> String {
+                            normalizedSpacing(stripping("^" + promise,from:withoutDeadline(line)))
+                                .lowercased().trimmingCharacters(in:CharacterSet(charactersIn:".!।"))
+                        }
+                        if operation(text) == operation(items[i].text) {
+                            if items[i].evidence.last != row.id { items[i].evidence.append(row.id) }
+                            if first.minute != next.minute || disputedClock?.index == i {
+                                pendingClock = (i,new)
+                                items[i].text = withoutDeadline(items[i].text)
+                                items[i].due = nil
+                                items[i].review = true
+                                items[i].dateNeedsReview = true
+                            }
+                            continue
+                        }
+                    }
                     if !revision && commit, let voice = row.speaker, active.count >= 2,
                        let i = commitments[voice]?[active], !resolved.contains(i),
                        items[i].category == "task", items[i].owner == voice,
                        workTerms(items[i].text) == active,
                        let before = items[i].due, let after = due,
-                       dayMatches(after,before) || dayMatches(before,after) {
+                       dayMatches(after,before) || dayMatches(before,after),
+                       matches(text,#"\bagain\b"#) == matches(items[i].text,#"\bagain\b"#) {
                         items[i].evidence = Array(Set(items[i].evidence + [row.id])).sorted()
                         if provisional {
                             items[i].review = true
@@ -2045,6 +2216,8 @@ extension LocalBrief {
         // wording of a revised task. Keep unrelated sentences in that turn.
         let commitment = #"\b(?:i|we)(?:['’]ll| (?:will|shall|can|am going to))\b"#
         var ranked = [(passage: DigestPassage, score: Int)]()
+        let allowDetails = groups.count >= 16 && tasks.isEmpty && current.isEmpty
+        var details = Set<Int>()
         var status = [Set<String>:(id:Int, affirmative:Bool)]()
         var superseded = Set<Int>()
         for passage in groups {
@@ -2144,6 +2317,13 @@ extension LocalBrief {
                     if matches(line,#"\b(?:(?:my|our|the|working|initial|null|research) (?:hypothesis|assumption|finding|recommendation|conclusion|objective|expectation|prediction) (?:is|was)|(?:aim|goal|objective|purpose|outcome|conclusion|result|focus|finding) of (?:this|the|our) (?:study|trial|discussion|session|pilot|experiment|analysis|research|meeting|project) (?:is|was|would|will)|हमारा (?:उद्देश्य|मानना)|इस (?:अध्ययन|प्रयोग) का (?:नतीजा|लक्ष्य))\b"#) {
                         quality += 95
                     }
+                    if allowDetails && !tentative && length >= 6 && sentence.has(requirement) &&
+                        matches(line,method) && !matches(line,ownershipCue) && dates(line).isEmpty &&
+                        replaced.isDisjoint(with:passage.ids) &&
+                        passage.ids.allSatisfy({ byID[$0]?.uncertainWords == false }) {
+                        details.insert(passage.id)
+                        quality += 90
+                    }
                     if sentence.has(costCue),
                        !matches(line,#"\b(?:hopefully|roughly speaking|only guessing|unsure|uncertain|not sure|or maybe|might be)\b"#),
                        matches(line, #"[\p{N}₹$€£%]|\b(?:hundred|thousand|million|crore|lakh|dollars?|euros?|rupees?|लाख|करोड़|हजार|रुपये)\b"#) {
@@ -2198,6 +2378,7 @@ extension LocalBrief {
         var topics = [Set<String>]()
         for (excerpt, score) in ranked {
             if superseded.contains(excerpt.id) { continue }
+            if picked.count == 3 && !details.contains(excerpt.id) && score < 100 { break }
             if score <= 30 && (!picked.isEmpty || !tasks.isEmpty) { break }
             guard seen.insert(excerpt.text.lowercased()).inserted else { continue }
             let tokens = Set(excerpt.text.lowercased().split { !$0.isLetter && !$0.isNumber }
@@ -2205,7 +2386,10 @@ extension LocalBrief {
             if tokens.count >= 2 && topics.contains(where: { $0 == tokens }) { continue }
             topics.append(tokens)
             picked.append(excerpt)
-            if picked.count == 3 { break }
+            // Give one additional detail space only if a substantial
+            // discussion includes two distinct, supported constraints.
+            if picked.count >= 3 && (picked.count == 4 || details.count < 2 ||
+                !picked.contains(where: { details.contains($0.id) })) { break }
         }
         // A meeting may contain only promises. Retain a short verbatim
         // excerpt for that case, only if present in the current transcript.

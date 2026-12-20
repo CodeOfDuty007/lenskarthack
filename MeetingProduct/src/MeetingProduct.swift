@@ -11,7 +11,55 @@ import UIKit
 final class MeetingProduct: ObservableObject {
     enum Phase: Equatable { case idle, asking, recording, processing, done, failed }
     typealias Generator = @Sendable ([LocalBrief.Turn]) async throws -> MeetingSummary
-    @Published private(set) var phase = Phase.idle
+    /// Protect the Stop handoff synchronously. The SwiftUI view may already
+    /// be suspended when a lock or a lost input ends a live recording.
+    typealias RequestFinishingTime = (@escaping @MainActor @Sendable () -> Void) -> (() -> Void)?
+    var requestFinishingTime: RequestFinishingTime?
+
+    @MainActor private final class FinishingTime {
+        private var end: (() -> Void)?
+        private var expired = false
+        init(_ request: RequestFinishingTime) {
+            let release = request { [self] in finish() }
+            if expired { release?() }
+            else { end = release }
+        }
+        func finish() {
+            guard !expired else { return }
+            expired = true
+            let release = end
+            end = nil
+            release?()
+        }
+    }
+
+    private var finishingTime: FinishingTime?
+    private func phaseChanged() {
+        if phase == .done {
+            releaseTimeIfSettled()
+            return
+        }
+        finishingTime?.finish()
+        finishingTime = nil
+        if phase == .processing, let requestFinishingTime {
+            finishingTime = FinishingTime(requestFinishingTime)
+        }
+    }
+
+    private func releaseTimeIfSettled() {
+        guard let current = finishingTime else { return }
+        // Transitioning to .done can start the optional summary in the
+        // same turn. An expired request can never end the next meeting's.
+        Task { @MainActor [weak self] in
+            guard let self, self.finishingTime === current, self.phase == .done, !self.notesBusy else { return }
+            self.finishingTime = nil
+            current.finish()
+        }
+    }
+
+    @Published private(set) var phase = Phase.idle {
+        didSet { if oldValue != phase { phaseChanged() } }
+    }
     @Published private(set) var seconds = 0.0
     @Published private(set) var meter: Float = 0
     @Published private(set) var hadHiddenCaptions = false
@@ -19,6 +67,7 @@ final class MeetingProduct: ObservableObject {
     @Published private(set) var subtitle = ""
     @Published private(set) var draft = ""
     @Published private(set) var earlyReading: [String] = []
+    private(set) var readingThroughMS = 0
     @Published private(set) var lines: [ReviewLine] = []
     @Published private(set) var reviewItems: [SpeechReview] = []
     @Published private(set) var deletingID: UUID?
@@ -55,7 +104,9 @@ final class MeetingProduct: ObservableObject {
     @Published private(set) var notesPanel: MeetingSummary?
     private(set) var overviewPassages: [LocalBrief.DigestPassage] = []
     @Published private(set) var notesStatus = ""
-    @Published private(set) var notesBusy = false
+    @Published private(set) var notesBusy = false {
+        didSet { if oldValue && !notesBusy { releaseTimeIfSettled() } }
+    }
     @Published private(set) var aliases: [String:String] = [:]
     @Published private(set) var editedRows: Set<Int> = []
     @Published private(set) var canUndo = false
@@ -252,12 +303,11 @@ final class MeetingProduct: ObservableObject {
                     var entries = Catalog(), batch = Catalog()
                     var limit = 1
                     var nextUpdate = ProcessInfo.processInfo.systemUptime + 1.5
-                    let unreadable = try await storage.scanRecords { record, last in
+                    let unreadable = try await storage.scanIndexes { index, last in
                         try Task.checkCancellation()
-                        let index = MeetingSearchIndex(record)
-                        entries[record.id] = index
+                        entries[index.meeting.id] = index
                         guard progressive, !last else { return }
-                        batch[record.id] = index
+                        batch[index.meeting.id] = index
                         // Show the newest immediately. Amortize later list
                         // rebuilds while still making progress on long files.
                         if batch.count >= limit || ProcessInfo.processInfo.systemUptime >= nextUpdate {
@@ -551,9 +601,17 @@ final class MeetingProduct: ObservableObject {
     }
     /// This temporary text is never indexed, saved, sent to agents or used
     /// to make notes. Only a completed handoff can populate the library.
+    func offerSection(_ id: UUID, throughMS: Int, passages: [String]) {
+        guard meetingID == id, phase == .processing, !preparingTranscript, !passages.isEmpty,
+              earlyReading.isEmpty || readingThroughMS > 0, throughMS > readingThroughMS else { return }
+        readingThroughMS = throughMS
+        earlyReading.append(contentsOf: passages)
+    }
+
     func offerReading(_ id: UUID, passages: [String]) {
         guard meetingID == id, phase == .processing, !preparingTranscript,
-              earlyReading.isEmpty, !passages.isEmpty else { return }
+              earlyReading.isEmpty || readingThroughMS > 0, !passages.isEmpty else { return }
+        readingThroughMS = 0
         earlyReading = passages
     }
     func inferenceProgress(_ id: UUID, order: Int, message: String) {
@@ -576,6 +634,7 @@ final class MeetingProduct: ObservableObject {
         guard id == meetingID, [.asking,.recording,.processing].contains(phase) else { return }
         cancelPreparation()
         phase = .failed
+        readingThroughMS = 0
         earlyReading = []
         draft = ""
         canRetry = retryable && retryCapture != nil
@@ -648,7 +707,22 @@ final class MeetingProduct: ObservableObject {
             notesStatus = "Partial transcript. Check the gaps before using this record."
             record?.notesState = notesStatus
         }
-        if backgroundReads, storage.localNotes, !hostGenerating, let initial = record {
+        if backgroundReads, storage.localNotes, !hostGenerating, var source = record {
+            // Once a microphone recording has returned a validated terminal
+            // transcript, persist that original before generating excerpts.
+            // A fresh launch can reconstruct notes from the exact saved rows.
+            // Imports can still be cancelled here and retain their source file.
+            if began != nil {
+                do {
+                    try storage.save(&source)
+                } catch {
+                    // A locked device may defer protected writes. The normal
+                    // publication path retries, handles conflicts and shows
+                    // any remaining error. Preserve even a post-write token.
+                }
+                record = source
+            }
+            let initial = source
             // The source is immutable until publication. No background worker
             // may write a file or resurrect a cancelled recording.
             phase = .processing
@@ -682,6 +756,7 @@ final class MeetingProduct: ObservableObject {
     }
 
     private func publishTranscript(_ id: UUID, hostGenerating: Bool, index: MeetingSearchIndex? = nil) {
+        readingThroughMS = 0
         earlyReading = []
         guard persistChanges(prepared: index) else { return }
         redraw()
@@ -742,6 +817,7 @@ final class MeetingProduct: ObservableObject {
         return index
     }
 
+    var savingLiveTranscript: Bool { phase == .processing && began != nil && record?.storageVersion == nil }
     var hasPendingSave: Bool { phase == .done && unsaved }
 
     /// An old screen can outlive a replacement in another window. A task is
@@ -1450,6 +1526,7 @@ final class MeetingProduct: ObservableObject {
         seconds = 0
         meter = 0
         draft = ""
+        readingThroughMS = 0
         earlyReading = []
         lines = []
         reviewItems = []

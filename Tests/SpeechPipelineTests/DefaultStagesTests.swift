@@ -166,8 +166,8 @@ private final class TraceClock: @unchecked Sendable {
     #expect(report.minCoverage == nil && report.minLead == nil)
     #expect(report.voiceCheckMinimumMS == nil && report.competingVoiceCutoffMS == nil)
     #if DEBUG || DEVICE_KIT
-    let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-        .deletingLastPathComponent().appendingPathComponent(".build/\(UUID().uuidString).json")
+    // A fresh checkout may place all build products in --scratch-path.
+    let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).json")
     defer { try? FileManager.default.removeItem(at: file) }
     try trace.export(to: file)
     let data = try Data(contentsOf: file)

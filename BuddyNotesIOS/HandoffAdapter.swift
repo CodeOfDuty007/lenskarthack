@@ -153,7 +153,8 @@ final class HandoffAdapter {
                               end: turn.endMS.map { Double($0) / 1_000 }, text: turn.text,
                               person: unclearVoice ? nil : sourceID, sourceSpeakerID: sourceID, overlap: overlap,
                               uncertainWords: unclearWords, reviewReason: reasons.isEmpty ? nil : reasons.joined(separator: " · "),
-                              wordIDs: turn.wordIDs)
+                              wordIDs: turn.wordIDs,
+                              decoderWarning: !recovered && turn.wordReviewReasons.contains(.unclearWords))
         }
         if !rows.contains(where: { !$0.voiceUnclear && Self.hasSpeech($0.text) }) && messages.isEmpty {
             messages.append("No speakers could be confirmed. Check the transcript.")
