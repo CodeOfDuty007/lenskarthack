@@ -214,12 +214,50 @@ enum RepetitionRecovery {
         // meeting. The remainder, including any good tail, stays untouched.
         var next = 0, lastSample = samplesInPage.lowerBound, loss = RecognitionLoss()
         let paged = LongFormRecognition.isNeeded(sampleCount: samples.count, language: language)
-        for run in intervals {
+        var tinyBudget = max(1,samplesInPage.count / (300 * rate))
+        for (index,run) in intervals.enumerated() {
             try Task.checkCancellation()
+            let previous = next
+            let nextFailure = index+1 < intervals.count ? intervals[index+1].lowerBound : original.count
             output.append(contentsOf:original[next..<run.lowerBound])
             next = run.upperBound
             let before = run.lowerBound == 0 ? pageStart : original[run.lowerBound-1].endMS
             let after = next == original.count ? pageEnd : original[next].startMS
+            if let before, let after, language == .automatic || language == .english,
+               run.lowerBound - previous >= 4, original.count - next >= 4, tinyBudget > 0,
+               before >= pageStart, after <= pageEnd, after >= before, after - before < 600,
+               original[run.lowerBound - 1].timing == .word, original[next].timing == .word {
+                let left = before - min(8_000,before - pageStart)
+                let right = after + min(8_000,pageEnd - after)
+                let range = ((left-offsetMS)*16)..<((right-offsetMS)*16)
+                if range.lowerBound >= lastSample, right-left >= 4_000,
+                   HindiRecognition.audible(samples[range]) {
+                    tinyBudget -= 1
+                    let retry: [RecognizedToken]
+                    do {
+                        retry = try await decode(samples[range],left,language,true)
+                    } catch {
+                        try Task.checkCancellation()
+                        guard error is PartialRecognitionFailure || error is HindiRecognition.Repetition ||
+                              (error as? SpeechFailure) == .recognitionFailed else { throw error }
+                        loss.unknown()
+                        continue
+                    }
+                    try Task.checkCancellation()
+                    if let cut = CollapsedLoopRecovery.boundary(original,run:run,retry:retry,window:left..<right),
+                       cut.upperBound + 4 <= nextFailure {
+                        // Both sides need a wording check, even when no
+                        // replacement word remains between the anchors.
+                        output[output.count-1].uncertainWording = true
+                        var first = original[cut.upperBound]
+                        first.uncertainWording = true
+                        output.append(first)
+                        next = cut.upperBound+1
+                        lastSample = (after-offsetMS)*16
+                        continue
+                    }
+                }
+            }
             guard let before, let after, before >= pageStart, after <= pageEnd, after > before,
                   after - before >= 600 else { loss.unknown(); continue }
             let low = (before - offsetMS) * 16
@@ -251,6 +289,66 @@ enum RepetitionRecovery {
         output.append(contentsOf:original[next...])
         try Task.checkCancellation()
         return try loss.checked(output)
+    }
+}
+
+/// Sometimes the decoder inserts a whole repeated sentence at the boundary
+/// of two adjacent words. There is too little audio between those words for
+/// the ordinary repair. Remove only a loop whose surrounding phrases are
+/// heard back-to-back on a fresh, independent local read.
+enum CollapsedLoopRecovery {
+    static func boundary(_ source: [RecognizedToken], run: Range<Int>, retry: [RecognizedToken],
+                         window: Range<Int>) -> Range<Int>? {
+        let count = 4
+        guard !run.isEmpty, run.lowerBound >= count, run.upperBound <= source.count - count,
+              window.lowerBound >= 0, (4_000...16_600).contains(window.count),
+              (8...128).contains(retry.count), !HindiRecognition.repeated(retry) else { return nil }
+        let punctuation = CharacterSet(charactersIn: " .,?!।॥…“”\"")
+        func key(_ token: RecognizedToken) -> String {
+            token.text.lowercased().trimmingCharacters(in:punctuation)
+        }
+        func timed(_ words:ArraySlice<RecognizedToken>) -> Bool {
+            var last = window.lowerBound
+            for word in words {
+                guard word.timing == .word, word.uncertainWording != true,
+                      let start = word.startMS, let end = word.endMS, start >= last,
+                      end > start, end <= window.upperBound, end - start <= 2_000 else { return false }
+                last = end
+            }
+            return true
+        }
+        let heard = retry.map(key)
+        func match(_ index:Int) -> Int? {
+            let words = source[index..<(index + count)]
+            guard timed(words) else { return nil }
+            let keys = words.map(key)
+            guard keys.allSatisfy({ !$0.isEmpty }), Set(keys).count >= 3 else { return nil }
+            var hit: Int?
+            for j in 0...(heard.count - count) where heard[j] == keys[0] {
+                guard heard[j..<(j+count)].elementsEqual(keys) else { continue }
+                guard hit == nil else { return nil }
+                hit = j
+            }
+            guard let hit else { return nil }
+            let found = retry[hit..<(hit + count)]
+            guard timed(found), zip(words,found).allSatisfy({ a,b in
+                guard let a0=a.startMS, let b0=b.startMS, let a1=a.endMS, let b1=b.endMS else { return false }
+                return abs(a0-b0) <= 1_200 && abs(a1-b1) <= 1_200
+            }) else { return nil }
+            return hit
+        }
+        let l = run.lowerBound, r = run.upperBound
+        guard let end = source[l-1].endMS, let start = source[r].startMS,
+              window.contains(end), window.contains(start), start >= end, start-end < 600,
+              let left = match(l-count) else { return nil }
+        let right = left+count
+        guard right + count <= retry.count, timed(retry[left..<(right+count)]) else { return nil }
+        if match(r) == right { return run }
+        // A word can appear on both sides of the broken segment. Keep it
+        // once only if the second reading actually joins the two phrases.
+        guard r + count < source.count, key(source[l-1]) == key(source[r]),
+              timed(source[r..<(r+1+count)]), match(r+1) == right else { return nil }
+        return l..<(r+1)
     }
 }
 

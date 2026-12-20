@@ -5,7 +5,7 @@ import Foundation
 /// synchronous and may fire hundreds of times during a long recording.
 public final class InferenceProgress: @unchecked Sendable {
     public enum Stage: Int, Sendable {
-        case transcribing, separating, refining, matching
+        case transcribing, rechecking, separating, refining, matching
     }
     public struct Update: Sendable, Equatable {
         public let stage: Stage

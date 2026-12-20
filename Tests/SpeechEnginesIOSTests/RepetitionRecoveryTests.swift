@@ -337,3 +337,184 @@ struct SparseSpeechRecoveryTests {
         } catch is CancellationError { }
     }
 }
+
+// A decoder can stamp an entire loop with a coarse 30-second segment
+// even though its neighboring words are only a third of a second apart.
+struct CollapsedLoopRecoveryTests {
+    private static func line(_ text:String, _ start:Int) -> [RecognizedToken] {
+        text.split(separator:" ").enumerated().map { i,word in
+            RecognizedToken(text:String(word),startMS:start + i*300,endMS:start + i*300+260,timing:.word)
+        }
+    }
+    private static let left = line("Please bring the blue folder", 12_000)
+    private static let right = line("folder when we meet tomorrow.", 13_790)
+    private static let run = (0..<114).map {
+        RecognizedToken(text:["will","we","go","back","to","work"][$0 % 6],
+                        startMS:9_000,endMS:13_600,timing:.segment)
+    }
+    private static let broken = left + run + right
+    private static let repaired = left + Array(right.dropFirst())
+    private static let region = left.count..<(left.count+run.count)
+
+    @Test func removesOnlyVerifiedLoopAndDoubledWord() async throws {
+        let audio = [Float](repeating:0.03,count:24*16_000)
+        let result = try await RepetitionRecovery.recover(Self.broken,samples:audio,offsetMS:500,
+                                                            language:.automatic) { pcm, at, lang, strict in
+            #expect(lang == .automatic && strict && at == 5_460)
+            #expect(pcm.startIndex == (at-500)*16 && pcm.count == 16_330*16)
+            return Self.repaired
+        }
+        #expect(result.map(\.text) == Self.repaired.map(\.text))
+        #expect(result.map(\.startMS) == Self.repaired.map(\.startMS))
+        #expect(result.indices.filter{ result[$0].uncertainWording == true } == [4,5])
+    }
+
+    @Test func needsTwoUniqueMeasuredPhrasesAndNoExtraSpeech() {
+        func check(_ words:[RecognizedToken], source:[RecognizedToken] = Self.broken) -> Bool {
+            CollapsedLoopRecovery.boundary(source,run:Self.region,retry:words,window:5_460..<21_790) != nil
+        }
+        #expect(check(Self.repaired))
+        #expect(check(Self.left + Self.right))
+        #expect(!check(Self.repaired + Self.repaired))
+        #expect(!check(Self.left + Self.line("not",13_490) + Array(Self.right.dropFirst())))
+        for index in [1,4,5,8] {
+            var changed = Self.repaired
+            changed[index].text = "different"
+            #expect(!check(changed))
+            changed = Self.repaired
+            changed[index].uncertainWording = true
+            #expect(!check(changed))
+            changed = Self.repaired
+            changed[index].timing = .segment
+            #expect(!check(changed))
+        }
+        var ambiguous = Self.broken
+        ambiguous[Self.region.upperBound].text = "not"
+        #expect(!check(Self.repaired,source:ambiguous))
+        let later = Self.line("Please bring the blue folder when we meet tomorrow.",16_000)
+        #expect(!check(later))
+    }
+
+    @Test func inconclusiveCheckKeepsUnboundedLoss() async throws {
+        do {
+            _ = try await RepetitionRecovery.recover(Self.broken,samples:[Float](repeating:0.1,count:24*16_000),
+                                                      offsetMS:500,language:.english) { _,_,_,_ in [] }
+            Issue.record("An unverified deletion reached the saved transcript")
+        } catch let failure as PartialRecognitionFailure {
+            #expect(failure.missingMS.isEmpty && failure.tokens == Self.left + Self.right)
+        }
+    }
+}
+
+struct UnlocatedSpeechRecoveryTests {
+    private static let words = (0..<64).map {
+        RecognizedToken(text:"word\($0)",startMS:$0*1_000+50,endMS:$0*1_000+320,timing:.word)
+    }
+    private actor Passes {
+        var ranges:[Range<Int>] = []
+        func add(_ range:Range<Int>) { ranges.append(range) }
+    }
+
+    @Test func confirmsIndependentPagesAndProtectsChangedDeadline() async throws {
+        let old = PartialRecognitionFailure(tokens:Self.words)
+        let input = [Float](repeating:0.1,count:64*16_000+7)
+        let seen = Passes()
+        let result = try await UnlocatedSpeechRecovery.recover(old,samples:input,offsetMS:0,
+                                                                 language:.english) { slice, at, lang, strict in
+            await seen.add(slice.indices)
+            #expect(at == slice.startIndex/16 && lang == .english && !strict)
+            var selected = [RecognizedToken]()
+            for (i,var t) in Self.words.enumerated() where slice.indices.contains(t.startMS! * 16) {
+                if i == 41 { t.text = "Friday" }
+                selected.append(t)
+            }
+            return selected
+        }
+        let parts = await seen.ranges
+        #expect(parts.count == 2 && parts[0].lowerBound == 0 && parts[0].upperBound == parts[1].lowerBound)
+        #expect(parts.last?.upperBound == input.count)
+        #expect(result[41].text == "Friday")
+        #expect(result.indices.filter{ result[$0].uncertainWording == true } == [40,41,42])
+    }
+
+    @Test func removedNegationCannotLeaveUnflaggedNeighbors() throws {
+        var source = Self.words
+        source[14].text = "not"
+        var retry = source
+        retry.remove(at:14)
+        let checked = try #require(try UnlocatedSpeechRecovery.checked(source,retry,within:0..<64_000))
+        #expect(checked[13].uncertainWording == true && checked[14].uncertainWording == true)
+        #expect(checked[16].uncertainWording != true)
+        var name = source
+        name[32].text = "Ravi"
+        let other = try #require(try UnlocatedSpeechRecovery.checked(source,name,within:0..<64_000))
+        #expect(other[32].uncertainWording == true)
+    }
+
+    @Test func lowAgreementOrALostPassageCannotReplaceOriginal() throws {
+        let source = Self.words
+        let different = source.map { t in
+            RecognizedToken(text:"other",startMS:t.startMS,endMS:t.endMS,timing:.word)
+        }
+        #expect(try UnlocatedSpeechRecovery.checked(source,different,within:0..<64_000) == nil)
+        #expect(try UnlocatedSpeechRecovery.checked(source,Array(source.reversed()),within:0..<64_000) == nil)
+        let distant = source.map { t in
+            RecognizedToken(text:t.text,startMS:t.startMS!+4_000,endMS:t.endMS!+4_000,timing:.word)
+        }
+        #expect(try UnlocatedSpeechRecovery.checked(source,distant,within:0..<68_000) == nil)
+        let prefix = (0..<200).map {
+            RecognizedToken(text:"w\($0)",startMS:$0*100,endMS:$0*100+80,timing:.word)
+        }
+        let late = source.filter{ $0.startMS! >= 30_000 && $0.startMS! < 59_000 }
+        #expect(try UnlocatedSpeechRecovery.checked(prefix+late,prefix,within:0..<64_000) == nil)
+    }
+
+    @Test func recheckRequiresLongUnboundedAndTimedOrdinarySpeech() async throws {
+        let cases:[(PartialRecognitionFailure,WhisperLanguage,Int)] = [
+            (.init(tokens:Self.words,missingMS:[3_000..<4_000]),.automatic,64),
+            (.init(tokens:Self.words),.hinglish,64),
+            (.init(tokens:Self.words),.automatic,59),
+            (.init(tokens:Array(Self.words.prefix(16))),.english,64),
+            (.init(tokens:Array(repeating:.init(text:"unknown",timing:.unknown),count:100)),.english,64)
+        ]
+        for (old,language,seconds) in cases {
+            do {
+                _ = try await UnlocatedSpeechRecovery.recover(old,samples:Array(repeating:0.03,count:seconds*16_000),
+                                                              offsetMS:0,language:language) { _,_,_,_ in
+                    Issue.record("Unexpected retry")
+                    return []
+                }
+                Issue.record("Unexpected completion")
+            } catch let failure as PartialRecognitionFailure {
+                #expect(failure.tokens == old.tokens && failure.missingMS == old.missingMS)
+            }
+        }
+    }
+
+    @Test func abortAndOriginalPartialSurviveRetryErrors() async throws {
+        let old = PartialRecognitionFailure(tokens:Self.words)
+        let input = [Float](repeating:0.05,count:64*16_000)
+        let calls = Passes()
+        do {
+            _ = try await UnlocatedSpeechRecovery.recover(old,samples:input,offsetMS:0,
+                                                          language:.automatic) { part,_,_,_ in
+                await calls.add(part.indices)
+                throw PartialRecognitionFailure(tokens:Array(Self.words.prefix(10)))
+            }
+            Issue.record("A second failure should never replace the original")
+        } catch let partial as PartialRecognitionFailure {
+            #expect(partial.tokens == Self.words && partial.missingMS.isEmpty)
+            #expect(await calls.ranges.count == 1)
+        }
+        await #expect(throws:CancellationError.self) {
+            try await UnlocatedSpeechRecovery.recover(old,samples:input,offsetMS:0,language:.automatic) { _,_,_,_ in
+                throw CancellationError()
+            }
+        }
+        await #expect(throws:SpeechFailure.invalidAsset(.finalRecognition)) {
+            try await UnlocatedSpeechRecovery.recover(old,samples:input,offsetMS:0,language:.automatic) { _,_,_,_ in
+                throw SpeechFailure.invalidAsset(.finalRecognition)
+            }
+        }
+    }
+}

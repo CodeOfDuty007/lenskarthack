@@ -350,6 +350,24 @@ import Foundation
                   "A source was treated as a personal assignment")
         try check(draft.quotes.count == 1 && draft.quotes[0].speaker == rows[2].detail &&
                   draft.quotes[0].start == 10 && draft.quotes[0].id == "map", "The quote lost its speaker or clock")
+        try check(draft.sourceID == rows[2].id && model.changeSource(for:draft)?.id == source.id,
+                  "The editor could not locate its selected quote")
+        let changed = try need(model.changingSource(of:draft,to:rows[0]),"Could not switch quotes")
+        try check(changed.id == draft.id && changed.sourceID == rows[0].id &&
+                  changed.quotes.count == 1 && changed.quotes[0].id == "forms" &&
+                  changed.quotes[0].start == 0 && changed.quotes[0].speaker.contains("Check wording"),
+                  "Changing the linked quote must keep identity, time and warning")
+        let another = try Fixture(f.root.appending(path:"other-meeting"))
+        let separate = try await another.open()
+        let otherSource = try need(separate.transcriptSources(for:.task),"Missing other meeting")
+        let elsewhere = try need(otherSource.index.documents.first(where:{ $0.hit.kind == .transcript }),"Missing other quote")
+        try check(model.changingSource(of:draft,to:elsewhere.hit) == nil &&
+                  separate.changingSource(of:draft,to:elsewhere.hit) == nil,
+                  "A quote picker crossed meeting boundaries")
+        let returned = try need(model.changingSource(of:changed,to:rows[2]),"Could not restore quote")
+        try check(returned.id == draft.id && returned.sourceID == draft.sourceID &&
+                  returned.quotes[0].id == "map" && returned.quotes[0].start == 10,
+                  "The draft changed when returning to the original line")
         let uncertain = try need(model.personalDraft(rows[0]),"Missing uncertain quote")
         try check(uncertain.quotes.first?.speaker.contains("Check wording") == true &&
                   uncertain.quotes.first?.start == 0, "The editor dropped the warning or the true zero start")
@@ -366,6 +384,16 @@ import Foundation
         let matches = try fresh.matching("spare passes")
         try check(fresh.id != source.id && matches.isEmpty,"A task was returned as spoken text")
         try check(model.currentPersonalTasks.first?.turnIDs == ["map"],"Saved link missed the selected quote")
+        try check(model.changeSource(for:draft) == nil && model.changingSource(of:draft,to:rows[1]) == nil,
+                  "Changing the quote accepted an old revision")
+        let saved = try need(model.currentPersonalTasks.first,"No saved task")
+        let editing = try need(model.personalDraft(saved),"No saved edit")
+        try check(editing.sourceID == nil && model.changeSource(for:editing) == nil &&
+                  model.changingSource(of:editing,to:rows[1]) == nil,
+                  "An already saved task could silently change its transcript link")
+        let freshDraft = try need(model.personalDraft(turnID:"plans"),"Missing fresh draft")
+        let duplicate = try need(model.changingSource(of:freshDraft,to:rows[2]),"Couldn't choose original quote")
+        try check(duplicate.otherTitles == ["Bring spare passes"],"Changing the line lost the duplicate check")
     }
 
     private static func repeatedClock(_ root:URL) async throws {

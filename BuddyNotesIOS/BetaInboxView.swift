@@ -7,7 +7,21 @@ import UIKit
 struct TranscriptPicker: View {
     let model: MeetingProduct
     let source: MeetingProduct.TranscriptSources
+    struct Change {
+        let originalID: String
+        let choose: (MeetingSearchHit) -> Bool
+    }
     let openLine: (Int) -> Void
+    let change: Change?
+    @State private var positioned = false
+
+    init(model:MeetingProduct, source:MeetingProduct.TranscriptSources, change:Change? = nil,
+         openLine:@escaping (Int) -> Void) {
+        self.model = model
+        self.source = source
+        self.change = change
+        self.openLine = openLine
+    }
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
     @State private var result: (query:String,rows:[MeetingProduct.TranscriptSources.Match])?
@@ -24,52 +38,75 @@ struct TranscriptPicker: View {
                         if result.rows.isEmpty {
                             ContentUnavailableView.search(text:query)
                         } else {
-                            List(result.rows) { row in
-                                let hit = source.index.documents[row.id].hit
-                                Button {
-                                    guard result.query == query else { return }
-                                    switch source.purpose {
-                                    case .find:
-                                        guard let row = model.currentTranscriptRow(hit) else { stale = true; return }
-                                        openLine(row)
-                                        dismiss()
-                                    case .task:
-                                        guard let draft = model.personalDraft(hit) else { stale = true; return }
-                                        selected = draft
-                                    }
-                                } label: {
-                                    VStack(alignment:.leading,spacing:6) {
-                                        HStack(alignment:.firstTextBaseline,spacing:12) {
-                                            Text(verbatim:hit.detail)
-                                            Spacer(minLength:0)
-                                            if let time = row.start {
-                                                Text(MeetingPresentation.clock(time))
-                                                    .monospacedDigit().layoutPriority(1)
-                                            }
+                            ScrollViewReader { position in
+                                List(result.rows) { row in
+                                    let hit = source.index.documents[row.id].hit
+                                    Button {
+                                        guard result.query == query else { return }
+                                        if let change {
+                                            guard change.choose(hit) else { stale = true; return }
+                                            dismiss()
+                                            return
                                         }
-                                        .font(.subheadline.weight(.medium)).foregroundStyle(Color(white:0.69))
-                                        Text(verbatim:hit.title)
-                                            .font(.body).lineSpacing(3)
-                                            .fixedSize(horizontal:false,vertical:true)
+                                        switch source.purpose {
+                                        case .find:
+                                            guard let row = model.currentTranscriptRow(hit) else { stale = true; return }
+                                            openLine(row)
+                                            dismiss()
+                                        case .task:
+                                            guard let draft = model.personalDraft(hit) else { stale = true; return }
+                                            selected = draft
+                                        }
+                                    } label: {
+                                        VStack(alignment:.leading,spacing:6) {
+                                            HStack(alignment:.firstTextBaseline,spacing:12) {
+                                                if hit.id == change?.originalID {
+                                                    Image(systemName:"checkmark.circle.fill")
+                                                        .accessibilityLabel("Current quote")
+                                                }
+                                                Text(verbatim:hit.detail)
+                                                Spacer(minLength:0)
+                                                if let time = row.start {
+                                                    Text(MeetingPresentation.clock(time))
+                                                        .monospacedDigit().layoutPriority(1)
+                                                }
+                                            }
+                                            .font(.subheadline.weight(.medium)).foregroundStyle(Color(white:0.69))
+                                            Text(verbatim:hit.title)
+                                                .font(.body).lineSpacing(3)
+                                                .fixedSize(horizontal:false,vertical:true)
+                                        }
+                                        .multilineTextAlignment(.leading)
+                                        .padding(.vertical,9)
+                                        .frame(maxWidth:.infinity,minHeight:44,alignment:.leading)
+                                        .contentShape(Rectangle())
                                     }
-                                    .multilineTextAlignment(.leading)
-                                    .padding(.vertical,9)
-                                    .frame(maxWidth:.infinity,minHeight:44,alignment:.leading)
-                                    .contentShape(Rectangle())
+                                    .buttonStyle(.plain)
+                                    .accessibilityHint(change != nil ? "Use this line instead and return to your draft." :
+                                        (source.purpose == .task ? "Open a blank task linked to this line." :
+                                            "Open this part of the transcript."))
                                 }
-                                .buttonStyle(.plain)
-                                .accessibilityHint(source.purpose == .task
-                                    ? "Use this line as the source of a new task." : "Open this part of the transcript.")
+                                .listStyle(.plain)
+                                .scrollDismissesKeyboard(.immediately)
+                                .onAppear {
+                                    guard let change, result.query.isEmpty, !positioned,
+                                          let row = result.rows.first(where:{
+                                              source.index.documents[$0.id].hit.id == change.originalID
+                                          }) else { return }
+                                    positioned = true
+                                    position.scrollTo(row.id,anchor:.center)
+                                }
                             }
-                            .listStyle(.plain)
-                            .scrollDismissesKeyboard(.immediately)
                         }
                     } else {
                         ProgressView().accessibilityLabel("Finding transcript lines")
                     }
                 }
-                .navigationTitle(source.purpose == .task ? "Choose a line" : "Find in transcript")
+                .navigationTitle(change != nil ? "Change line" :
+                                    (source.purpose == .task ? "Choose a line" : "Find in transcript"))
                 .navigationBarTitleDisplayMode(.inline)
+                .toolbarBackground(Color(uiColor:.systemBackground), for:.navigationBar)
+                .toolbarBackground(.visible, for:.navigationBar)
                 .searchable(text:$query,placement:.navigationBarDrawer(displayMode:.always),
                             prompt:"Search words or speakers")
                 .toolbar {
@@ -104,7 +141,8 @@ struct TranscriptPicker: View {
 @MainActor
 struct PersonalTaskEditor: View {
     let model: MeetingProduct
-    let draft: PersonalTaskDraft
+    @State private var draft: PersonalTaskDraft
+    @State private var changing: MeetingProduct.TranscriptSources?
     @Environment(\.dismiss) private var dismiss
     @State private var title: String
     @State private var date: Date
@@ -118,7 +156,7 @@ struct PersonalTaskEditor: View {
 
     init(model: MeetingProduct, draft: PersonalTaskDraft) {
         self.model = model
-        self.draft = draft
+        _draft = State(initialValue:draft)
         _title = State(initialValue:draft.title)
         _scheduled = State(initialValue:draft.due != nil)
         _timed = State(initialValue:draft.includeTime)
@@ -202,6 +240,19 @@ struct PersonalTaskEditor: View {
                         .padding(.vertical,4)
                         .accessibilityElement(children:.combine)
                     }
+                    if draft.sourceID != nil {
+                        Button {
+                            writing = false
+                            if let source = model.changeSource(for:draft) { changing = source }
+                            else { failed = true }
+                        } label: {
+                            Label("View or change line",systemImage:"text.quote")
+                                .font(.subheadline.weight(.medium))
+                                .frame(maxWidth:.infinity,alignment:.leading)
+                                .contentShape(Rectangle())
+                        }
+                        .accessibilityHint("Read nearby lines. Choosing another line keeps your title and date.")
+                    }
                 }
                 if draft.isEditing {
                     Section {
@@ -229,6 +280,15 @@ struct PersonalTaskEditor: View {
                         Button("Save") { commit(remove:false) }
                             .disabled(clean == nil || duplicate || (ambiguousTime && !keepingClock))
                     }
+                }
+            }
+            .sheet(item:$changing) { source in
+                if let originalID = draft.sourceID {
+                    TranscriptPicker(model:model,source:source,change:.init(originalID:originalID) { hit in
+                        guard !saving, let replacement = model.changingSource(of:draft,to:hit) else { return false }
+                        draft = replacement
+                        return true
+                    },openLine:{ _ in })
                 }
             }
             .alert("This task is open in another editor",isPresented:$destinationOpen) {

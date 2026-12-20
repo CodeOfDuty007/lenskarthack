@@ -72,13 +72,32 @@ public struct WhisperFinalRecognizer: FinalRecognizer, LiveRecognizer {
     }
 
     public func recognize(samples: [Float], startMS: Int) async throws -> [RecognizedToken] {
-        let words = try await HindiRecognition.finish(samples, offsetMS: startMS, language: language,
-                                                        sections: sections,
-                                                        probe: { try await decoder.detectLanguage($0) }) {
-            pcm, offset, mode, checkGap in
-            try await decoder.recognize(pcm, offsetMS: offset, language: mode, checkGap: checkGap,
-                                        mixedRetry: language == .hinglish && mode == .automatic,
-                                        progress: progress, sampleCount: samples.count)
+        let words: [RecognizedToken]
+        do {
+            words = try await HindiRecognition.finish(samples, offsetMS: startMS, language: language,
+                                                       sections: sections,
+                                                       probe: { try await decoder.detectLanguage($0) }) {
+                pcm, offset, mode, checkGap in
+                try await decoder.recognize(pcm, offsetMS: offset, language: mode, checkGap: checkGap,
+                                            mixedRetry: language == .hinglish && mode == .automatic,
+                                            progress: progress, sampleCount: samples.count)
+            }
+        } catch let failure as PartialRecognitionFailure {
+            try Task.checkCancellation()
+            guard ProcessInfo.processInfo.thermalState.rawValue < ProcessInfo.ThermalState.serious.rawValue else {
+                throw failure
+            }
+            let secondary = progress.map { target in
+                InferenceProgress { target.report(.rechecking, percent: $0.percent) }
+            }
+            words = try await UnlocatedSpeechRecovery.recover(failure, samples:samples, offsetMS:startMS,
+                                                                 language:language) { pcm, offset, mode, checkGap in
+                guard ProcessInfo.processInfo.thermalState.rawValue < ProcessInfo.ThermalState.serious.rawValue
+                else { throw failure }
+                secondary?.report(.transcribing)
+                return try await decoder.recognize(pcm, offsetMS:offset, language:mode, checkGap:checkGap,
+                                                   progress:secondary, sampleCount:samples.count)
+            }
         }
         // Inspect the joined result, including any short repair passes.
         // A legitimate spoken passage anywhere keeps the full transcript.
@@ -244,6 +263,13 @@ private actor WhisperDecoder {
             return Unmanaged<AbortFlag>.fromOpaque(pointer).takeUnretainedValue().isCancelled
         }
         params.abort_callback_user_data = Unmanaged.passUnretained(flag).toOpaque()
+        // Catch a cancellation that arrived while computing features, before
+        // asking the native engine to start another expensive encoder call.
+        params.encoder_begin_callback_user_data = params.abort_callback_user_data
+        params.encoder_begin_callback = { _, _, pointer in
+            guard let pointer else { return false }
+            return !Unmanaged<AbortFlag>.fromOpaque(pointer).takeUnretainedValue().isCancelled
+        }
         if flag.progress != nil {
             params.progress_callback_user_data = params.abort_callback_user_data
             params.progress_callback = { _, _, percent, pointer in

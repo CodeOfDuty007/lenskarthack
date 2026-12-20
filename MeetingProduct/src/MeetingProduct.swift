@@ -22,6 +22,7 @@ struct PersonalTaskDraft: Identifiable, Sendable {
     let quotes: [Quote]
     let otherTitles: [String]
     var meetingID: UUID { hit.meeting.id }
+    var sourceID: String? { !isEditing && inMeeting && hit.kind == .transcript ? hit.id : nil }
     var zone: TimeZone { TimeZone(identifier:hit.meeting.timeZone) ?? .current }
     fileprivate let hit: MeetingSearchHit
     fileprivate let version: UUID
@@ -1001,6 +1002,24 @@ final class MeetingProduct: ObservableObject {
             otherTitles:index.personalTasks.filter {
                 $0.entry?.personalID != editing && Set($0.turnIDs) == selected
             }.map(\.title),hit:hit,version:version,inMeeting:phase == .done)
+    }
+
+    /// Re-selecting a quote is navigation, never an instruction to save.
+    /// Keep this draft's identity and require the exact same saved revision.
+    func changeSource(for draft:PersonalTaskDraft) -> TranscriptSources? {
+        guard !draft.isEditing, draft.inMeeting, draft.hit.kind == .transcript,
+              draft.meetingID == meetingID, let source = transcriptSources(for:.task),
+              source.id == draft.version, source.index.contains(draft.hit) else { return nil }
+        return source
+    }
+
+    func changingSource(of draft:PersonalTaskDraft, to hit:MeetingSearchHit) -> PersonalTaskDraft? {
+        guard hit.kind == .transcript, hit.meeting.id == draft.meetingID,
+              let source = changeSource(for:draft), source.index.contains(hit),
+              let updated = personalDraft(hit), updated.version == source.id else { return nil }
+        return PersonalTaskDraft(id:draft.id, title:draft.title, due:draft.due, includeTime:draft.includeTime,
+            isEditing:false,quotes:updated.quotes,otherTitles:updated.otherTitles,
+            hit:hit,version:source.id,inMeeting:true)
     }
 
     // Personal tasks are separate from edits. They cannot confirm a speaker,

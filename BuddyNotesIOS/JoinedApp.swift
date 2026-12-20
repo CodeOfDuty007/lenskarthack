@@ -447,6 +447,7 @@ final class JoinedHost: ObservableObject {
             let label: String
             switch update.stage {
             case .transcribing: label = "Transcribing"
+            case .rechecking: label = "Rechecking speech"
             case .separating: label = "Separating voices"
             case .refining: label = "Checking speaker changes"
             case .matching: label = "Matching voices"

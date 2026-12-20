@@ -211,6 +211,24 @@ The first two rows reuse the same audio and the earlier captured first reads. Th
 
 The [speaker checks](Speaker-evaluation.md) give the separate results for reassignment on long recordings.
 
+## Guarding recovery and editing a task in build 33
+
+**A short loop with no usable gap.** Some decoder failures contain dozens of repeated words between two correctly timed phrases less than 600 ms apart. Automatic and English can now check up to eight seconds of context on either side. The original loop must already have failed the repetition tests. A fresh read must put two unique four-word phrases next to each other with compatible word times. A duplicate boundary word can be removed only if both sides still match. The words at the join need review. The local budget allows one check per full five minutes in each processing section, with a minimum of one. An inconclusive check leaves the failure unresolved.
+
+On one native Mac trace, 114 repeated tokens appeared between anchors 330 ms apart. A 16.33-second reread took 1.08 seconds. It removed the loop and a duplicated boundary word, leaving 1,466 of 1,581 words in the affected section. This tests an isolated defect. It does not establish the accuracy of the other words.
+
+**When the first read fails without a location.** A partial transcript without reliable gap boundaries cannot safely use the speaker timeline. For a 1–30 minute Automatic or English recording with at least 24 timed words, the app can try one independent reading in two or three sections of at most ten minutes. It uses the original audio and stops on the first unrecoverable section. The check skips serious thermal pressure. A clean first pass avoids this additional work.
+
+Each matched word needs the same two neighbors, a compatible start time within three seconds and an unused occurrence in the first read. At least 70% of the longer word count must match. Each 30-second interval with at least ten usable original words needs some support. Disagreements and the edges of deletions stay marked for review. Failure to corroborate the new reading preserves the initial partial result. These checks can still miss an omission or an error common to both decodes.
+
+A 23-minute recording intermittently produced 4,197 words, no speaker attribution and no notes. The initial failure was observed once. Its cause is unconfirmed. In a controlled replay with the same incomplete result as input, the three fresh sections produced 4,248 words. The comparison marked 533 words for wording review. Speaker processing yielded six anonymous labels across 100 turns. The combined recovery pass added 183 seconds on the Mac, including 115 seconds for speaker separation. Neither the number of real participants nor the transcript accuracy was independently labeled. The device cost is unknown.
+
+**Stopping work.** Whisper now checks cancellation before entering the next encoder call. In four paired native Mac runs with a cancellation at the first progress callback, median time to return fell from 634 ms to 0.041 ms. This result covers one particular cancellation point. Speaker separation can still finish an in-flight native call.
+
+**Task evidence.** A draft started from a transcript can show the surrounding conversation and change its source without discarding the entered title or date. The picker requires the same meeting and revision. Saved tasks and suggestions keep their own edit rules.
+
+Two proposals were rejected. Ranking up to three extra quotes per meeting selected 42 lines across 35 AMI transcripts. Five lines intersected the sources of ten of 71 human action references. The rule also highlighted a withdrawn plan in a separate multilingual exercise. A second proposal would have cleared overlap warnings on apparently isolated sentences. Alternate AMI decodes exposed incorrect speaker assignments. In scripted examples, separating a quote from its setup promoted a practice sentence to an assigned task. Both failures are reasons to keep the surrounding conversation available.
+
 ## Device checks before release
 
 1. On an existing installation, preserve the library and compare meeting IDs, titles, transcript counts and confirmed tasks before and after an in-place update. Confirm a manual rename and a corrected deadline survive relaunch.
