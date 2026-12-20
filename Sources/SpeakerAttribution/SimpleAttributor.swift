@@ -39,6 +39,12 @@ public struct SimpleAttributor: Sendable {
         // A leading untimed word has no predecessor. Seed it from the first
         // segment so only an empty diarization leaves words unresolved.
         var previous = segs.first?.localSpeaker
+        // Native segments normally arrive in start order. Preserve the original
+        // order on other inputs, including how ties are settled. Only timed
+        // words advance the cursor, and Word.ordered sorts those by start.
+        let chronological = zip(segs,segs.dropFirst()).allSatisfy { $0.startMS <= $1.startMS }
+        var first = 0
+        var nearestLeft: DiarizationSegment?
         for word in ordered {
             var label = previous
             var overlap = false
@@ -46,7 +52,17 @@ public struct SimpleAttributor: Sendable {
             if let s = word.startMS, let e = word.endMS, e > s, !segs.isEmpty {
                 var covered: [String: Int] = [:]
                 var labels: [String] = []
-                for seg in segs {
+                if chronological {
+                    while first < segs.count && segs[first].endMS <= s {
+                        let done = segs[first]
+                        // Nested speech may end earlier than a preceding span.
+                        // A tie still belongs to the earlier segment.
+                        if done.endMS > (nearestLeft?.endMS ?? Int.min) { nearestLeft = done }
+                        first += 1
+                    }
+                }
+                for seg in segs[first...] {
+                    if chronological && seg.startMS >= e { break }
                     let ms = min(e, seg.endMS) - max(s, seg.startMS)
                     guard ms > 0 else { continue }
                     if covered[seg.localSpeaker] == nil { labels.append(seg.localSpeaker) }
@@ -60,7 +76,18 @@ public struct SimpleAttributor: Sendable {
                 } else {
                     inGap = true
                     let mid = s + (e - s) / 2
-                    label = segs.min(by: { distance(mid, $0) < distance(mid, $1) })?.localSpeaker
+                    if chronological {
+                        // With no overlap, the first remaining segment is the
+                        // nearest one to the right. Prefer the left on a tie.
+                        let right = first < segs.count ? segs[first] : nil
+                        if let left = nearestLeft, let right {
+                            label = (distance(mid,left) <= distance(mid,right) ? left : right).localSpeaker
+                        } else {
+                            label = (nearestLeft ?? right)?.localSpeaker
+                        }
+                    } else {
+                        label = segs.min(by: { distance(mid, $0) < distance(mid, $1) })?.localSpeaker
+                    }
                 }
             }
             previous = label

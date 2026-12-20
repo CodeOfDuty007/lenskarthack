@@ -10,6 +10,7 @@ struct BetaExternal: View {
     @State private var retryQuestion: String?
     @State private var pending: Task<Void,Never>?
     @FocusState private var typing: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private struct Bubble: Identifiable {
         let id = UUID()
@@ -102,7 +103,7 @@ struct BetaExternal: View {
                 }
                 .scrollDismissesKeyboard(.interactively)
                 .onChange(of:chat.count) { _,_ in
-                    withAnimation(.easeOut(duration:0.2)) { proxy.scrollTo("bottom",anchor:.bottom) }
+                    withAnimation(reduceMotion ? nil : .easeOut(duration:0.2)) { proxy.scrollTo("bottom",anchor:.bottom) }
                 }
             }
             VStack(spacing:9) {
@@ -146,6 +147,7 @@ struct BetaExternal: View {
         typing = false
         question = ""
         let expected = ids
+        let source = QuestionSource(model)
         retryQuestion = nil
         replyProblem = nil
         if retry && chat.last?.user == true && chat.last?.text == ask { chat.removeLast() }
@@ -153,23 +155,76 @@ struct BetaExternal: View {
         chat.append(Bubble(user:true,text:ask,source:""))
         pending = Task {
             defer { if !Task.isCancelled { pending = nil } }
-            let index = await Task.detached(priority:.userInitiated) { try? MeetingHistory().records() }.value
+            let tools = await Self.prepare(expected:expected, ask:ask,
+                                           previous:recent.last?["content"] ?? "", source:source)
             guard !Task.isCancelled else { return }
-            let saved = index?.items.filter { expected.contains($0.id) }.sorted { $0.date > $1.date } ?? []
-            guard index?.unreadable == 0, ids == expected, model.deletingID == nil,
-                  Set(saved.map(\.id)) == expected else {
+            guard let tools, ids == expected, source.isCurrent else {
                 retryQuestion = ask
                 return
             }
-            let tools = library(saved,ask:ask,previous:recent.last?["content"] ?? "")
             let answer = await reply(ask,tools:tools,history:recent)
-            guard !Task.isCancelled, ids == expected, model.deletingID == nil else { return }
+            guard !Task.isCancelled, ids == expected else { return }
+            guard source.isCurrent else {
+                replyProblem = "Your meetings or tasks changed. Ask again for the latest answer."
+                retryQuestion = ask
+                return
+            }
             if let answer { chat.append(answer) } else { retryQuestion = ask }
         }
     }
 
 
-    private struct Highlight {
+    // A correction or task update can leave the set of meeting IDs unchanged.
+    // Check the versions between meetings and before using the result.
+    @MainActor private struct QuestionSource {
+        let model: MeetingProduct
+        let revision: Int
+        let ledger: Int
+
+        init(_ model: MeetingProduct) {
+            self.model = model
+            revision = model.libraryChange
+            ledger = BetaTaskState.shared.version
+        }
+
+        var isCurrent: Bool {
+            model.deletingID == nil && model.libraryChange == revision && BetaTaskState.shared.version == ledger
+        }
+
+        func taskLines(_ actions: [MeetingSearchHit]) async -> [String]? {
+            guard !Task.isCancelled, isCurrent else { return nil }
+            var lines = [String]()
+            for (i,hit) in actions.enumerated() {
+                if i > 0 && i.isMultiple(of: 16) {
+                    await Task.yield()
+                    guard !Task.isCancelled, isCurrent else { return nil }
+                }
+                guard let note = hit.entry, let owner = hit.ownerName, !note.review, note.dateNeedsReview != true else { continue }
+                let state = BetaTaskState.shared.state(note:note,meeting:hit.meeting).status
+                let status = state == "done" ? "Done" : state == "in_progress" ? "In progress" : state == "open" ? "Open" : "Status unclear"
+                let due = note.due.map { " · Due \($0)" } ?? ""
+                lines.append("\(owner) — \(note.text) (\(status)\(due))")
+            }
+            return lines
+        }
+    }
+
+    private nonisolated static func prepare(expected: Set<UUID>, ask: String, previous: String,
+                                            source: QuestionSource) async -> [Highlight]? {
+        guard !Task.isCancelled else { return nil }
+        let worker = Task.detached(priority: .userInitiated) { () -> [Highlight]? in
+            guard !Task.isCancelled, let index = try? await MeetingHistory().recordsForQuestion(),
+                  !Task.isCancelled, index.unreadable == 0 else { return nil }
+            let saved = index.items.filter { expected.contains($0.id) }.sorted { $0.date > $1.date }
+            guard !Task.isCancelled, Set(saved.map(\.id)) == expected, await source.isCurrent else { return nil }
+            return await library(saved,ask:ask,previous:previous,source:source)
+        }
+        return await withTaskCancellationHandler {
+            await worker.value
+        } onCancel: { worker.cancel() }
+    }
+
+    private struct Highlight: Sendable {
         let date: String
         let text: String
         let score: Int
@@ -180,7 +235,8 @@ struct BetaExternal: View {
 
     // Speaker boundaries can fall inside a word group. Join adjacent fragments only
     // within the same meeting. A joined quote never establishes who owns a task.
-    private func library(_ saved: [ReviewRecord], ask: String, previous: String) -> [Highlight] {
+    private nonisolated static func library(_ saved: [ReviewRecord], ask: String, previous: String,
+                                            source: QuestionSource) async -> [Highlight]? {
         let ignored = Set("the what which are about happening tell latest our who did was from have and with that this show exact words recap meeting".split(separator:" ").map(String.init))
         let terms = Set(ask.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init))
             .filter { $0.count > 2 && !ignored.contains($0) }
@@ -189,7 +245,11 @@ struct BetaExternal: View {
         let wantsQuote = specific.contains("exact") || specific.contains("said")
         var found = [Highlight]()
         for (i,record) in saved.enumerated() {
-            let date = record.item.title + " · " + record.date.formatted(date:.abbreviated,time:.shortened)
+            guard !Task.isCancelled else { return nil }
+            let index = MeetingSearchIndex(record)
+            guard let tasks = await source.taskLines(index.group?.actions ?? []) else { return nil }
+            let date = index.meeting.title + " · " + record.date.formatted(date:.abbreviated,time:.shortened)
+            let snapshot = record.snapshot
             let partial = record.isPartial || !record.gaps.isEmpty
             func add(_ text: String, unsure: Bool, task: Bool = false, summary: Bool = false) {
                 let clean = text.replacingOccurrences(of:#"\s+"#,with:" ",options:.regularExpression)
@@ -212,22 +272,16 @@ struct BetaExternal: View {
                 if let summary = BetaExchange.safeSummary(record) {
                     add(summary,unsure:false,summary:true)
                 } else {
-                    for passage in record.overviewPassages {
-                        add(passage.text,unsure:!record.clearEvidence(passage.ids),summary:true)
+                    // Only transcript-only notes index the complete digest.
+                    // Generated leads may have a narrower display selection.
+                    let full = snapshot.validated?.citedRows == [] ? index.overviewPassages : nil
+                    for passage in full ?? snapshot.overviewPassages {
+                        add(passage.text,unsure:!snapshot.clearEvidence(passage.ids),summary:true)
                     }
                 }
             }
-            func readTasks() {
-                for hit in MeetingSearchIndex(record).group?.actions ?? [] {
-                    guard let note = hit.entry, let owner = hit.ownerName, !note.review, note.dateNeedsReview != true else { continue }
-                    let state = BetaTaskState.shared.state(note:note,meeting:hit.meeting).status
-                    let status = state == "done" ? "Done" : state == "in_progress" ? "In progress" : state == "open" ? "Open" : "Status unclear"
-                    let due = note.due.map { " · Due \($0)" } ?? ""
-                    add("\(owner) — \(note.text) (\(status)\(due))",unsure:false,task:true)
-                }
-            }
             func readTranscript() {
-                let view = record.view
+                let view = snapshot.view
                 var people = Set<String>()
                 var sentence = ""
                 var uncertain = false
@@ -242,7 +296,9 @@ struct BetaExternal: View {
                     uncertain = false
                 }
                 for line in view.lines {
+                    guard !Task.isCancelled else { return }
                     for word in line.text.split(whereSeparator:{ $0.isWhitespace }) {
+                        guard !Task.isCancelled else { return }
                         people.insert(line.person)
                         uncertain = uncertain || line.uncertainWords || line.voiceUnclear || line.overlap || line.reviewReason?.isEmpty == false
                         if !sentence.isEmpty && !word.allSatisfy({ $0.isPunctuation }) { sentence += " " }
@@ -255,18 +311,20 @@ struct BetaExternal: View {
                 if !sentence.isEmpty { uncertain = true; finish() }
             }
             readSummary()
-            readTasks()
+            for task in tasks { add(task,unsure:false,task:true) }
             readTranscript()
         }
+        guard !Task.isCancelled else { return nil }
         found.sort { a,b in
             if a.score != b.score { return a.score > b.score }
             return a.order < b.order
         }
+        guard !Task.isCancelled else { return nil }
         var seen = Set<String>()
         return found.filter { seen.insert($0.date + $0.text.lowercased()).inserted }
     }
 
-    private func rawOutput(_ text:String) -> Bool {
+    private nonisolated static func rawOutput(_ text:String) -> Bool {
         text.range(of:#"(?i)\[(?:m\s*\d+|\d+|review|partial|needs review)[^\]]*\]|#\s*\d+|unidentified\s*:|speaker\s*\d+\s*:|list_(?:meetings|tasks)|search_transcripts|tool[_ ]?(?:result|call)|\b\d{1,3}(?:\.\d{1,3}){3}\b"#,options:.regularExpression) != nil
     }
 
@@ -274,7 +332,7 @@ struct BetaExternal: View {
         let text = raw.replacingOccurrences(of:"**",with:"").replacingOccurrences(of:"__",with:"")
             .replacingOccurrences(of:#"(?m)^\s*#{1,5}\s+"#,with:"",options:.regularExpression)
             .trimmingCharacters(in:.whitespacesAndNewlines)
-        guard !rawOutput(text), !text.isEmpty, text.count < 1700, !text.hasPrefix("{"),
+        guard !Self.rawOutput(text), !text.isEmpty, text.count < 1700, !text.hasPrefix("{"),
               !text.contains("~~~"), text.split(separator:"\n").count < 12,
               !text.contains("Conversation excerpts:"), !text.contains("Confirmed task:") else { return nil }
         return text

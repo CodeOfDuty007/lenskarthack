@@ -11,16 +11,46 @@ private final class ModelEvents: @unchecked Sendable {
     func add(_ event: String) { lock.withLock { events.append(event) } }
 }
 
+/// Keep a native call alive after cancellation without relying on a timer.
+private actor SuspendedPreview {
+    private let (entered, signal) = AsyncStream<Void>.makeStream()
+    private var continuation: CheckedContinuation<Void, Never>?
+
+    func pause() async {
+        await withCheckedContinuation {
+            continuation = $0
+            signal.yield(())
+        }
+    }
+
+    func untilEntered() async {
+        var iterator = entered.makeAsyncIterator()
+        _ = await iterator.next()
+    }
+
+    func resume() {
+        continuation?.resume()
+        continuation = nil
+    }
+}
+
 private final class MockDecoder: Sendable, LiveRecognizer, FinalRecognizer, VoiceAnalyzingDiarizer {
     let events: ModelEvents, label: String
-    init(_ label: String, _ events: ModelEvents) {
+    let pauses: [Int: SuspendedPreview]
+    init(_ label: String, _ events: ModelEvents, pauses: [Int: SuspendedPreview] = [:]) {
         self.events = events
         self.label = label
+        self.pauses = pauses
         events.add("create " + label)
     }
     deinit { events.add("release " + label) }
     func recognize(samples: [Float], windowStartMS: Int) async throws -> [RecognizedToken] {
         events.add("preview \(windowStartMS)")
+        if let pause = pauses[windowStartMS] {
+            await pause.pause()
+            events.add("return \(windowStartMS)")
+            try Task.checkCancellation()
+        }
         return []
     }
     func recognize(samples: [Float], startMS: Int) async throws -> [RecognizedToken] {
@@ -33,6 +63,74 @@ private final class MockDecoder: Sendable, LiveRecognizer, FinalRecognizer, Voic
     }
     func analyzeVoices(meetingID: MeetingID, samples: [Float], turns: [Turn], segments: [DiarizationSegment]) async {
         events.add("match")
+    }
+}
+
+@Suite struct SessionInferenceTests {
+    private func models(_ audit: ModelEvents, shared: Bool, pauses: [Int: SuspendedPreview]) -> SessionInference {
+        let live: SessionInference.LiveFactory = { MockDecoder("live", audit, pauses: pauses) }
+        return SessionInference(preview: shared ? nil : live,
+                                final: { MockDecoder("final", audit, pauses: pauses) },
+                                speaker: { MockDecoder("speaker", audit) })
+    }
+
+    @Test(arguments: [false, true])
+    func stopReusesSharedModelWhileHiddenPreviewsDrain(reentered: Bool) async throws {
+        let audit = ModelEvents(), first = SuspendedPreview(), second = SuspendedPreview()
+        let session = models(audit, shared: true, pauses: [0: first, 1000: second])
+        let old = Task { try await session.recognize(samples: [0.1], windowStartMS: 0) }
+        await first.untilEntered()
+        old.cancel()
+        await session.releasePreview()
+        if reentered {
+            let newer = Task { try await session.recognize(samples: [0.2], windowStartMS: 1000) }
+            await second.untilEntered()
+            newer.cancel()
+            await session.releasePreview()
+            await second.resume()
+            await #expect(throws: CancellationError.self) { try await newer.value }
+        }
+        // The older decoder call is still blocked. Stop must be able to
+        // take ownership immediately without constructing a second model.
+        _ = try await session.recognize(samples: [0.1, 0.2], startMS: 0)
+        #expect(audit.log.filter { $0 == "create final" }.count == 1)
+        #expect(audit.log.last == "final 0")
+        await first.resume()
+        await #expect(throws: CancellationError.self) { try await old.value }
+        #expect(audit.log.filter { $0 == "release final" }.count == 1)
+    }
+
+    @Test(arguments: [false, true])
+    func visibleDemandReclaimsPreviewBeforeOldCallReturns(shared: Bool) async throws {
+        let audit = ModelEvents(), gate = SuspendedPreview()
+        let session = models(audit, shared: shared, pauses: [0: gate])
+        let old = Task { try await session.recognize(samples: [0.1], windowStartMS: 0) }
+        await gate.untilEntered()
+        old.cancel()
+        await session.releasePreview()
+        _ = try await session.recognize(samples: [0.2], windowStartMS: 1000)
+        await gate.resume()
+        await #expect(throws: CancellationError.self) { try await old.value }
+        _ = try await session.recognize(samples: [0.3], windowStartMS: 2000)
+        let name = shared ? "final" : "live"
+        #expect(audit.log == ["create " + name, "preview 0", "preview 1000", "return 0", "preview 2000"])
+        await session.releasePreview()
+        #expect(audit.log.last == "release " + name)
+    }
+
+    @Test(arguments: [false, true])
+    func hiddenPreviewReleasesAfterCancelledCallExits(shared: Bool) async {
+        let audit = ModelEvents(), gate = SuspendedPreview()
+        let session = models(audit, shared: shared, pauses: [0: gate])
+        let old = Task { try await session.recognize(samples: [0.1], windowStartMS: 0) }
+        await gate.untilEntered()
+        old.cancel()
+        await session.releasePreview()
+        await session.releasePreview()
+        await gate.resume()
+        await #expect(throws: CancellationError.self) { try await old.value }
+        let name = shared ? "final" : "live"
+        #expect(audit.log == ["create " + name, "preview 0", "return 0", "release " + name])
     }
 }
 

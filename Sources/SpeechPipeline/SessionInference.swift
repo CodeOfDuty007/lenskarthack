@@ -26,6 +26,8 @@ public actor SessionInference: LiveRecognizer, FinalRecognizer, VoiceAnalyzingDi
     private let makeSpeaker: SpeakerFactory
     private var preview: (any LiveRecognizer)?
     private var sharedDecoder: (any FinalRecognizer)?
+    private var activePreviews = 0
+    private var previewReleasePending = false
     private var analyzer: (any VoiceAnalyzingDiarizer)?
     private var finalStarted = false
     private var previewLoadFailed = false
@@ -101,6 +103,14 @@ public actor SessionInference: LiveRecognizer, FinalRecognizer, VoiceAnalyzingDi
         }
         try Task.checkCancellation()
         guard let preview else { throw SpeechFailure.recognitionFailed }
+        // A visible request can reclaim a decoder while an older, cancelled
+        // call is returning. Only the last caller may release a hidden model.
+        previewReleasePending = false
+        activePreviews += 1
+        defer {
+            activePreviews -= 1
+            if activePreviews == 0 && previewReleasePending { releasePreview() }
+        }
         let result = try await preview.recognize(samples: samples, windowStartMS: windowStartMS)
         guard !finalStarted else { throw CancellationError() }
         return result
@@ -108,6 +118,10 @@ public actor SessionInference: LiveRecognizer, FinalRecognizer, VoiceAnalyzingDi
 
     func releasePreview() {
         guard !finalStarted else { return }
+        // An in-flight preview still owns its native model. Preserve the
+        // shared handle so Stop can reuse it without loading a second copy.
+        previewReleasePending = activePreviews > 0
+        guard !previewReleasePending else { return }
         preview = nil
         sharedDecoder = nil
     }
@@ -115,6 +129,7 @@ public actor SessionInference: LiveRecognizer, FinalRecognizer, VoiceAnalyzingDi
     public func recognize(samples: [Float], startMS: Int) async throws -> [RecognizedToken] {
         guard !finalStarted else { throw SpeechFailure.duplicateStart }
         finalStarted = true
+        previewReleasePending = false
         preview = nil
         defer { sharedDecoder = nil }
         try Task.checkCancellation()

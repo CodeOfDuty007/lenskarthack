@@ -19,6 +19,7 @@ struct CaptionAssembler: Sendable {
     private var draftPrefix = ""
     private var draftPrefixEnd = 0
     private var stopped = false
+    private var heldLastReading = false
     private var previousWindow: Range<Int>?
 
     var stable: [RecognizedToken] { units.prefix(committed).flatMap(\.pieces) }
@@ -45,6 +46,17 @@ struct CaptionAssembler: Sendable {
 
         let visible = tokens.filter { $0.interval?.overlaps(window) ?? true }
         let incoming = CaptionUnit.hypothesis(visible, window: window, sequence: next)
+        if !heldLastReading, !units.isEmpty, let previousWindow, window.upperBound > previousWindow.upperBound,
+           previousWindow.upperBound - window.lowerBound >= 2_000,
+           window.count <= 8_000, repeatedTail(incoming) {
+            // Keep one clock update, but do not add a second lexical vote.
+            // Always consider the following window, even on fast speech.
+            heldLastReading = true
+            self.previousWindow = window
+            sequence = next
+            return true
+        }
+        heldLastReading = false
         if incoming.isEmpty {
             // A punctuation-only update has no lexical vote. Repeated
             // updates replace that suffix without changing committed text.
@@ -64,6 +76,21 @@ struct CaptionAssembler: Sendable {
         return true
     }
 
+    /// A very dense eight-second preview with coarse timing can restart
+    /// a whole earlier phrase. Only hold an exact, varied eight-word tail.
+    /// Short repetitions and precisely timed speech keep every occurrence.
+    private func repeatedTail(_ incoming: [CaptionUnit]) -> Bool {
+        guard incoming.count >= 32,
+              incoming.lazy.filter({ $0.pieces.first?.timing == .segment }).prefix(4).count == 4
+        else { return false }
+        let words = incoming.suffix(8).map(\.key)
+        guard Set(words).count >= 5 else { return false }
+        for start in 0...(incoming.count-16) where incoming[start].key == words[0] {
+            if words.indices.allSatisfy({ incoming[start+$0].key == words[$0] }) { return true }
+        }
+        return false
+    }
+
     /// Clip the search to the shared audio. A decoder can report a word or
     /// segment starting before the requested edge. Its center can extend the
     /// search left, without using duration as an identity test.
@@ -78,6 +105,35 @@ struct CaptionAssembler: Sendable {
             let unit = units[start - 1]
             guard (unit.interval ?? unit.window).upperBound > left else { break }
             start -= 1
+        }
+        // A decoder can time the first words across a quiet lead-in.
+        // When that edge slides, exact repeated words just outside the
+        // inferred overlap may still belong to the same spoken phrase.
+        // Require a time match inside a multi-word anchor, and bound the
+        // search independently of the length of the meeting.
+        if let previousWindow, previousWindow.lowerBound < window.lowerBound,
+           window.upperBound > previousWindow.upperBound,
+           previousWindow.upperBound - window.lowerBound >= 2_000, incoming.count >= 3, start > 0 {
+            let bound = max(0, start - 12)
+            var best = 0, closest = start
+            for index in (bound..<start).reversed() {
+                guard units[index].window.upperBound > window.lowerBound else { break }
+                guard units[index].key == incoming[0].key else { continue }
+                var n = 0, anchored = false, varied = false
+                while n < incoming.count && index + n < units.count && n < 16 {
+                    let older = units[index + n], newer = incoming[n]
+                    if older.key != newer.key || older.window.upperBound <= window.lowerBound { break }
+                    if let a = older.interval, let b = newer.interval,
+                        a.overlaps(b) { anchored = true }
+                    if older.key != incoming[0].key { varied = true }
+                    n += 1
+                }
+                if n >= 3 && anchored && varied && index + n >= start && n > best {
+                    closest = index
+                    best = n
+                }
+            }
+            start = closest
         }
         // Once a known anchor is beyond this retry, preserve its entire
         // suffix, including any untimed fragments following the anchor.
@@ -95,7 +151,26 @@ struct CaptionAssembler: Sendable {
         // Keep slices temporary so replacing a rolling suffix can mutate
         // the backing array in place, even on long recordings.
         let sharedEnd = units[range].lazy.map(\.window.upperBound).max() ?? window.lowerBound
-        let count = incoming.prefix { ($0.interval?.lowerBound ?? window.lowerBound) < sharedEnd }.count
+        var count = incoming.prefix { ($0.interval?.lowerBound ?? window.lowerBound) < sharedEnd }.count
+        // Tokens can start just beyond the earlier window's reported end.
+        // Let the alignment see a matching suffix if a shared phrase runs
+        // over that edge. Two distinct occurrences separated by a clear
+        // interval must remain distinct.
+        if count > 0, count < incoming.count, range.count >= 2,
+           window.upperBound > previous.upperBound, previous.upperBound - window.lowerBound >= 2_000 {
+            let last = range.upperBound - 1
+            for extra in 1...min(3, incoming.count-count, range.count-1) {
+                let a = last-extra, b = count-1
+                guard a >= committed - 1, units[a].key != units[last].key,
+                      units[a].key == incoming[b].key, let left = units[a].interval,
+                      let right = incoming[b].interval, left.overlaps(right),
+                      let before = units[last].interval, sharedEnd - before.upperBound <= 240,
+                      let after = incoming[b+extra].interval, after.lowerBound - sharedEnd <= 220,
+                      (1...extra).allSatisfy({ units[a+$0].key == incoming[b+$0].key }) else { continue }
+                count += extra
+                break
+            }
+        }
         let steps = CaptionAlignment.steps(units[range], Array(incoming.prefix(count)),
                                            sliding: window.lowerBound > previous.lowerBound,
                                            extending: window.upperBound > previous.upperBound)

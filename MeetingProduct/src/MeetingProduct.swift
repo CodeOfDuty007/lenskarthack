@@ -145,6 +145,7 @@ final class MeetingProduct: ObservableObject {
     private var activeRead: LibraryRead?
     private var readObserver: AnyCancellable?
     private var openID = UUID()
+    private var openReader: Task<Result<Opened,Error>,Never>?
     private var changedDuringScan = Set<UUID>()
     private var preparation: Task<Void, Never>?
     var preparingTranscript: Bool { preparation != nil }
@@ -166,7 +167,7 @@ final class MeetingProduct: ObservableObject {
     // Keep other open windows in this process current without another on-disk index.
     private static let changes = PassthroughSubject<SavedChange,Never>()
     private var catalogObserver: AnyCancellable?
-    private let generate: Generator
+    private let generate: Generator?
     private let engineName: String
     private let notesAvailability: String
     private var startCapture: ((UUID,Int) -> Void)?
@@ -216,7 +217,7 @@ final class MeetingProduct: ObservableObject {
     init(storage: MeetingHistory = MeetingHistory(), engine: String = "Apple Foundation Models",
          availability: String? = nil, notesTimeout: Duration = .seconds(55),
          backgroundReads: Bool = false, sharingHistoryFrom source: MeetingProduct? = nil,
-         generator: @escaping Generator = { try await LocalBrief.extract($0) }) {
+         generator: Generator? = nil) {
         self.storage = storage
         self.backgroundReads = backgroundReads
         self.notesTimeout = notesTimeout
@@ -766,23 +767,28 @@ final class MeetingProduct: ObservableObject {
             // may write a file or resurrect a cancelled recording.
             phase = .processing
             subtitle = isPartial ? "Organizing transcript…" : "Finding decisions and tasks…"
-            let worker = Task.detached(priority: .userInitiated) {
+            let worker = Task.detached(priority: .userInitiated) { () -> (ReviewRecord,MeetingSearchIndex,LocalBrief.Prepared?)? in
+                guard !Task.isCancelled else { return nil }
                 var prepared = initial
-                if !prepared.isPartial { prepared.prepareLocalNotes() }
-                return (prepared, MeetingSearchIndex(prepared))
+                let brief = prepared.prepareLocalBrief()
+                guard !Task.isCancelled else { return nil }
+                return (prepared, MeetingSearchIndex(prepared), brief)
             }
             preparation = Task { [weak self] in
-                let (prepared, index) = await worker.value
+                let value = await withTaskCancellationHandler {
+                    await worker.value
+                } onCancel: { worker.cancel() }
+                guard let (prepared,index,brief) = value else { return }
                 guard let self, !Task.isCancelled, self.meetingID == id, self.phase == .processing,
                       self.deletingID == nil, !self.deleted.contains(id) else { return }
                 self.preparation = nil
                 self.record = prepared
-                self.publishTranscript(id, hostGenerating: false, index: index)
+                self.publishTranscript(id, hostGenerating: false, index: index, brief:brief)
             }
             return
         }
-        if !isPartial, storage.localNotes { record?.prepareLocalNotes() }
-        publishTranscript(id, hostGenerating: hostGenerating)
+        let brief = storage.localNotes ? record?.prepareLocalBrief() : nil
+        publishTranscript(id, hostGenerating: hostGenerating, brief:brief)
     }
 
     private func cancelPreparation() {
@@ -794,7 +800,8 @@ final class MeetingProduct: ObservableObject {
         #endif
     }
 
-    private func publishTranscript(_ id: UUID, hostGenerating: Bool, index: MeetingSearchIndex? = nil) {
+    private func publishTranscript(_ id: UUID, hostGenerating: Bool, index: MeetingSearchIndex? = nil,
+                                   brief:LocalBrief.Prepared? = nil) {
         readingThroughMS = 0
         earlyReading = []
         guard persistChanges(prepared: index) else { return }
@@ -808,7 +815,7 @@ final class MeetingProduct: ObservableObject {
             notesStatus = "Writing notes on this iPhone…"
             watchNotes(id:id,revision:0)
         } else {
-            writeNotes(initial:true)
+            writeNotes(initial:true,brief:brief)
         }
     }
     /// A host-generated response must identify the exact original transcript.
@@ -1189,15 +1196,15 @@ final class MeetingProduct: ObservableObject {
             }
             // An ordinary save failure has no committed version to index.
             // Keep the complete edited copy available for the unlock retry.
-            record?.prepareLocalNotes()
+            let brief = record?.prepareLocalBrief()
             redraw()
-            writeNotes(initial:false,debounce:true)
+            writeNotes(initial:false,debounce:true,brief:brief)
             return
         }
-        if storage.localNotes { record?.prepareLocalNotes() }
+        let brief = storage.localNotes ? record?.prepareLocalBrief() : nil
         guard persistChanges() else { return }
         redraw()
-        if !isPartial { writeNotes(initial:false,debounce:true) }
+        if !isPartial { writeNotes(initial:false,debounce:true,brief:brief) }
     }
 
     private func indexEdit(_ saved: ReviewRecord, version: UUID) {
@@ -1209,19 +1216,19 @@ final class MeetingProduct: ObservableObject {
         // browsers, even if its sheet has gone away. Never write from a worker.
         editIndexing[id] = Task { [self] in
             guard !Task.isCancelled else { return }
-            let worker = Task.detached(priority:.userInitiated) { () -> (ReviewRecord, MeetingSearchIndex)? in
+            let worker = Task.detached(priority:.userInitiated) { () -> (ReviewRecord, MeetingSearchIndex,LocalBrief.Prepared?)? in
                 guard !Task.isCancelled else { return nil }
                 var copy = saved
-                copy.prepareLocalNotes()
+                let brief = copy.prepareLocalBrief()
                 guard !Task.isCancelled else { return nil }
-                return (copy,MeetingSearchIndex(copy))
+                return (copy,MeetingSearchIndex(copy),brief)
             }
             let result = await withTaskCancellationHandler {
                 await worker.value
             } onCancel: { worker.cancel() }
             guard !Task.isCancelled else { return }
             editIndexing[id] = nil
-            guard let (prepared,index) = result, !deleted.contains(id),
+            guard let (prepared,index,brief) = result, !deleted.contains(id),
                   catalog[id]?.storageVersion == version else {
                 if generationID == token, meetingID == id, phase == .done {
                     cancelNotes()
@@ -1240,7 +1247,7 @@ final class MeetingProduct: ObservableObject {
             record = prepared
             redraw()
             if generationID == token, deletingID == nil {
-                writeNotes(initial:false,debounce:true)
+                writeNotes(initial:false,debounce:true,brief:brief)
             } else {
                 notesStatus = prepared.notesState
             }
@@ -1275,7 +1282,7 @@ final class MeetingProduct: ObservableObject {
         }
     }
 
-    private func writeNotes(initial: Bool, debounce: Bool = false) {
+    private func writeNotes(initial: Bool, debounce: Bool = false, brief:LocalBrief.Prepared? = nil) {
         guard deletingID == nil, phase == .done, !isPartial, let id = meetingID, let revision = record?.revision, !lines.isEmpty else { return }
         cancelNotes()
         let token = generationID
@@ -1293,9 +1300,19 @@ final class MeetingProduct: ObservableObject {
             }
             let start = Self.clock
             let worker = Task.detached(priority: .userInitiated) { () -> (MeetingSummary?, MeetingSearchIndex?) in
-                guard let answer = try? await run(input), !Task.isCancelled,
-                      let value = LocalBrief.validated(answer, against: input),
-                      !Task.isCancelled else { return (nil,nil) }
+                let value: MeetingSummary
+                if let run {
+                    // A caller-supplied generator never inherits a validation
+                    // receipt. Compare every card with this exact input.
+                    guard let answer = try? await run(input), !Task.isCancelled,
+                          let checked = LocalBrief.validated(answer, against:input) else { return (nil,nil) }
+                    value = checked
+                } else {
+                    guard let checked = try? await LocalBrief.checkedExtraction(input,reusing:brief)
+                    else { return (nil,nil) }
+                    value = checked
+                }
+                guard !Task.isCancelled else { return (nil,nil) }
                 // Building a generated overview used to rescore and index the
                 // entire recording on the UI thread just as the user opened it.
                 // Only prepare an index for this exact immutable revision.
@@ -1566,19 +1583,23 @@ final class MeetingProduct: ObservableObject {
         let record: ReviewRecord
         let index: MeetingSearchIndex
         init(_ storage:MeetingHistory, _ id:UUID) throws {
-            record = try storage.load(id)
-            index = MeetingSearchIndex(record)
+            (record,index) = try storage.loadIndexed(id)
         }
     }
 
     private func cancelOpen() {
         guard openingID != nil else { return }
+        openReader?.cancel()
+        openReader = nil
         openID = UUID()
         openingID = nil
     }
 
     private func open(_ id: UUID, turnIDs: [String], result: MeetingSearchHit?) {
         guard deletingID == nil, phase == .idle, !deleted.contains(id) else { return }
+        // Multiple taps can target different search results in one meeting.
+        // Share the immutable read, but only the latest navigation may win.
+        if openingID != id { cancelOpen() }
         let token = UUID()
         openID = token
         openingID = id
@@ -1587,7 +1608,8 @@ final class MeetingProduct: ObservableObject {
             applyOpen(Result { try Opened(storage,id) },id:id,turnIDs:turnIDs,result:result,token:token)
             return
         }
-        let worker = Task.detached(priority:.userInitiated) { Result { try Opened(storage,id) } }
+        let worker = openReader ?? Task.detached(priority:.userInitiated) { Result { try Opened(storage,id) } }
+        openReader = worker
         Task { [weak self] in
             let read = await worker.value
             self?.applyOpen(read,id:id,turnIDs:turnIDs,result:result,token:token)
@@ -1597,6 +1619,7 @@ final class MeetingProduct: ObservableObject {
     private func applyOpen(_ read:Result<Opened,Error>, id:UUID, turnIDs:[String],
                            result:MeetingSearchHit?, token:UUID) {
         guard openID == token, openingID == id else { return }
+        openReader = nil
         openingID = nil
         guard deletingID == nil, phase == .idle, !deleted.contains(id) else { return }
         do {

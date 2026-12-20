@@ -157,6 +157,27 @@ In a native Mac replay with a 1,250-turn synthetic transcript, a 4 ms timer meas
 
 I tested a wider analysis stride on three additional AMI meetings totaling about 37 minutes. Pooled speaker error fell from 29.10% to 24.51% and CPU time from 482 to 278 seconds. On IS1000b, however, error rose from 20.94% to 29.57% and one participant’s recall fell from 85.2% to 55.6%. The released setting keeps the 0.25 window shift. The 0.40 experimental setting could make quiet participants disappear.
 
+## Capture and review in build 30
+
+| Mac test | Earlier | Revised |
+|---|---:|---:|
+| Stop while a shared preview is still returning, median peak footprint | 1,396 MiB | 772 MiB |
+| Live caption edits on 12 reserved clips, 1,062 reference words | 345 | 287 |
+| Map 18,000 words to 1,440 speaker intervals, median | 63 ms | 26 ms |
+| Prepare and verify local notes for 1,250 fictional turns, median | 1,817 ms | 332 ms |
+| Reopen and index the same size meeting after a scan, median | 254 ms | 30 ms |
+| Longest main thread delay during local question preparation, 60 fictional meetings | 2,177 ms | 4.3 ms |
+
+### What the measurements include
+
+- **Stopping a recording.** For three runs per version I suspended a real Turbo preview just after decoding, hid the preview, then finalized the same 18-second clip. This forces an overlap in a mode that shares the preview and final model. The older path loaded two instances. The revised path loaded one. All six final outputs matched across 47 timed word records. The result describes this race. It does not predict typical recording memory.
+- **Live captions.** The comparison replays identical rolling Base recognition results. It scores the last preview before Stop. Four AMI excerpts and eight scripted clips were held aside while changing the alignment. Substitutions went from 96 to 92, insertions from 212 to 153 and deletions from 37 to 42. Eleven clips improved on total edits and one tied. Across all 30 clips, edits fell from 845 to 679 over 2,523 reference words. The revised preview may wait one refresh before displaying an unusually dense repetition. The full recording still goes to the final recognizer.
+- **Speaker labels.** A cursor skips intervals that end before the next word. Unsorted data keeps the general path. Six timings per version cover word assignment only, after voice analysis. A separate 20,000-case comparison matched the prior turns, including ties, gaps and overlapping voices.
+- **Local notes and search.** Four runs per input used a deterministic transcript with no generated prose. Results matched on 18, 120, 480 and 1,250 turns. Reopening used four alternating pairs with and without the validated excerpt positions. Exact file bytes and extraction version still gate reuse. Tests cover same-length speaker edits, corrupt receipts, interrupted reads and deletion.
+- **Questions.** Two runs per version ranked 3,840 rows and selected the same 44,999 bytes of evidence. Mean wall time went from 2.12 to 1.60 seconds. A main-thread timer measured the largest added wait while the work ran. These runs used in-memory meetings and deterministic statuses, excluding disk, sign-in, network, cloud inference and rendering. Separate tests cover cancellation and stale task or transcript edits.
+
+A clock with an explicit time zone or an alternative time now needs review, including a short qualifier split into the next turn. A date in a title like “Friday’s report” does not override an actual deadline. None of the Mac measurements establishes phone battery life or thermal performance.
+
 ## Device checks before release
 
 1. On an existing installation, preserve the library and compare meeting IDs, titles, transcript counts and confirmed tasks before and after an in-place update. Confirm a manual rename and a corrected deadline survive relaunch.

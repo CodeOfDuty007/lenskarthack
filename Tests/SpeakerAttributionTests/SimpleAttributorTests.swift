@@ -64,6 +64,29 @@ struct SimpleAttributorTests {
         #expect(result.turns.map(\.wordIDs) == [["one", "two"], ["three"]])
     }
 
+    @Test func orderedNestedSegmentsKeepNearestLeftAndOriginalTieOrder() {
+        let attributor = SimpleAttributor(maxIslandWords:0)
+        let words = [word("left",0,50),word("tie",680,720),word("right",840,900),
+                     word("late",1200,1290)]
+        // The smaller nested interval is not the closest to the gap. The
+        // midpoint of "tie" is equidistant from A's end and B's start.
+        let a = segment("A",0,600), nested = segment("C",110,180), b = segment("B",800,1050)
+        let chronological = attributor.attribute(words:words,segments:[a,nested,b])
+        #expect(chronological.turns.map(\.wordIDs) == [["left","tie"],["right","late"]])
+        let reversed = attributor.attribute(words:words,segments:[b,nested,a])
+        #expect(reversed.turns.map(\.wordIDs) == [["left"],["tie","right","late"]])
+    }
+
+    @Test func advancingWordsKeepEarlierOverlapsAndIgnoreUntimedSlots() {
+        let input = [word("after",530,580), Word(id:"unknown",text:"now"),
+                     word("before",0,30),word("middle",300,360),word("end",1100,1200)]
+        let spans = [segment("A",0,480),segment("B",240,440),segment("B",250,480),
+                     segment("C",480,980),segment("D",1010,1100),segment("D",1100,1200)]
+        let result = SimpleAttributor(maxIslandWords:0).attribute(words:input,segments:spans)
+        #expect(result.turns.map(\.wordIDs) == [["before","unknown"],["middle"],["after"],["end"]])
+        #expect(result.turns.map(\.overlap) == [false,true,false,false])
+    }
+
     @Test func untimedWordFollowsPrevious() {
         let words = [word("one", 0, 100), Word(id: "two", text: "two"), word("three", 400, 600)]
         let result = simple.attribute(words: words, segments: [segment("A", 0, 1000)])

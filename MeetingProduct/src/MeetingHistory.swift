@@ -246,7 +246,7 @@ struct ReviewRecord: Codable, Sendable, Equatable {
     var summarySources: [[String]] = []
     var overviewSources: [String] = []
     var localNotesVersion: Int?
-    static let extractionVersion = 8
+    static let extractionVersion = 9
     var originalNotes: MeetingSummary?
     var originalStatus: String?
     var knownSpeakerIDs: [String]?
@@ -586,14 +586,17 @@ struct ReviewRecord: Codable, Sendable, Equatable {
     /// Rebuild only from this revision's final transcript. Never reuse a previous
     /// revision's task, owner or date, or infer commitments across a gap.
     @discardableResult
-    mutating func prepareLocalNotes() -> Bool {
+    mutating func prepareLocalNotes() -> Bool { prepareLocalBrief() != nil }
+
+    mutating func prepareLocalBrief() -> LocalBrief.Prepared? {
         guard !isPartial, gaps.isEmpty, !original.isEmpty,
-              let result = LocalBrief.quickSummary(ReviewLine.turns(view.lines)),
-              result.citedRows == [],
+              let prepared = LocalBrief.Prepared(ReviewLine.turns(view.lines)) else { return nil }
+        let result = prepared.summary
+        guard result.citedRows == [],
               result.items.allSatisfy({ !$0.evidence.isEmpty &&
                   Set($0.evidence).count == $0.evidence.count &&
                   $0.evidence.allSatisfy { original.indices.contains($0-1) } })
-        else { return false }
+        else { return nil }
         summary = result
         summaryRevision = revision
         notesSource = sourceRevision
@@ -603,7 +606,7 @@ struct ReviewRecord: Codable, Sendable, Equatable {
         notesState = "Key points and actions from the transcript"
         notesEngine = "On-device transcript"
         localNotesVersion = Self.extractionVersion
-        return true
+        return prepared
     }
 
     /// Fail closed on corrupted evidence but preserve the original transcript.
@@ -718,9 +721,11 @@ private struct HistoryChecks {
         let environment = ProcessInfo.processInfo.operatingSystemVersionString
         let region = "\(Locale.current.identifier)|\(TimeZone.current.identifier)|\(Calendar.current.identifier)"
         scope = Data("history-2|\(build)|\(ReviewRecord.extractionVersion)|\(localNotes)|\(environment)|\(region)|".utf8)
-        guard let file, let size = try? file.resourceValues(forKeys:[.fileSizeKey]).fileSize,
-              size > 32, size <= Self.maximumBytes,
-              let data = try? Data(contentsOf:file), data.count == size,
+        // URL caches fileSizeKey across atomic replacements. A scan can
+        // expand the receipt with excerpts, so check the current file here.
+        guard let file, let attributes = try? FileManager.default.attributesOfItem(atPath:file.path),
+              let size = attributes[.size] as? NSNumber, size.intValue > 32, size.intValue <= Self.maximumBytes,
+              let data = try? Data(contentsOf:file), data.count == size.intValue,
               SHA256.hash(data:data.dropFirst(32)).elementsEqual(data.prefix(32)),
               let loaded = try? JSONDecoder().decode([String:HistorySelections].self,from:data.dropFirst(32)),
               loaded.count <= Self.maximum else { previous = [:]; return }
@@ -941,6 +946,19 @@ struct MeetingHistory {
         let entry = try pending(id, checks:checks)
         return resolve(entry,checks:&checks)
     }
+
+    /// Reuse an earlier scan's verified excerpt positions only for the exact
+    /// bytes we just read. A single open must never replace the library cache.
+    func loadIndexed(_ id: UUID) throws -> (ReviewRecord,MeetingSearchIndex) {
+        try Task.checkCancellation()
+        var checks = HistoryChecks(file:validationFile,localNotes:localNotes)
+        let entry = try pending(id,checks:checks)
+        try Task.checkCancellation()
+        let record = resolve(entry,checks:&checks)
+        try Task.checkCancellation()
+        return (record,checks.index(record,key:entry.fingerprint))
+    }
+
     private func checked(_ stored: ReviewRecord) -> ReviewRecord {
         var record = stored
         // A rules upgrade would otherwise run the same reconciliation for
@@ -1012,7 +1030,19 @@ struct MeetingHistory {
         try await scan(prepare:{ checks,record,key in checks.index(record,key:key) }, accept)
     }
 
-    private func scan<Value>(prepare: (inout HistoryChecks,ReviewRecord,String?) -> Value,
+    /// A cancelled question should stop reading the library between records.
+    /// Read existing validations without publishing a competing cache revision.
+    func recordsForQuestion() async throws -> (items:[ReviewRecord], unreadable:Int) {
+        try Task.checkCancellation()
+        var items = [ReviewRecord]()
+        let errors = try await scan(updateCache:false, prepare:{ _,record,_ in record }) { record,_ in
+            items.append(record)
+        }
+        return (items,errors)
+    }
+
+    private func scan<Value>(updateCache:Bool = true,
+                             prepare: (inout HistoryChecks,ReviewRecord,String?) -> Value,
                              _ accept:(Value,Bool) async throws -> Void) async throws -> Int {
         var checks = HistoryChecks(file:validationFile,localNotes:localNotes)
         var queue = try readQueue(cancellable:true,checks:checks)
@@ -1022,7 +1052,7 @@ struct MeetingHistory {
             try await accept(prepare(&checks,record,next.fingerprint),queue.items.isEmpty)
         }
         try Task.checkCancellation()
-        if queue.unreadable == 0 { checks.finish() }
+        if updateCache && queue.unreadable == 0 { checks.finish() }
         return queue.unreadable
     }
     func remove(_ id: UUID) throws {
@@ -1740,7 +1770,7 @@ enum MeetingTopic {
         }
         // A spoken introduction ("For the …, I'll …") names the meeting.
         // Confirming the first task should not rename it to that task's object.
-        for row in rows.prefix(3) {
+        for row in rows.prefix(3) where LocalBrief.usableForTitle(row.text) {
             let intro = String(row.text.prefix(240))
             if let topic = regionalSubject(intro, introductionOnly:true) { return topic }
             if let range = intro.range(of:#"(?i)(?:^|[.!,]\s+)(?:for|about|regarding|let['’]s discuss|today we['’]re discussing)\s+(?:the\s+)?[\p{L} -]{3,55}(?=[,.:])"#,options:.regularExpression),
@@ -1755,12 +1785,13 @@ enum MeetingTopic {
         }
         if let decision, let topic = subject(decision,supportedBy:rows) { return topic }
         if let task, let topic = subject(task,supportedBy:rows) { return topic }
-        let safe = rows.prefix(40).enumerated().filter { !blocked.contains($0.offset+1) && !$0.element.uncertainWords }.map(\.element)
+        let eligible = rows.prefix(48).enumerated().filter { LocalBrief.usableForTitle($0.element.text) }
+        let safe = eligible.filter { $0.offset < 40 && !blocked.contains($0.offset+1) && !$0.element.uncertainWords }.map(\.element)
         if let question = LocalBrief.cardQuestion(ReviewLine.turns(Array(safe.prefix(12)))),
            subject(question) != nil { return question }
         // Speech revisions can flag every turn, or split one sentence across
         // speakers. Use only the visible words, never private alternate readings.
-        let excerpt = rows.prefix(48).map { $0.text.prefix(400) }.joined(separator:" ")
+        let excerpt = eligible.map { $0.element.text.prefix(400) }.joined(separator:" ")
         if let topic = subject(String(excerpt.prefix(1800))) { return topic }
         return dateTitle(date,timeZone:timeZone)
     }

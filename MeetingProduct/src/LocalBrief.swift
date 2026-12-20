@@ -220,11 +220,40 @@ enum LocalBrief {
     // reconciliation validates these entries on save and after a relaunch.
     private static let transcriptOnly = "Local notes from transcript."
 
+    /// A single preparation can feed the excerpt, topic and presentation stages
+    /// for one request. It never goes to disk. Construct it only from the actual
+    /// turns so that no caller can substitute an owner, evidence or deadline.
+    struct Prepared: Sendable {
+        private let input: [Turn]
+        fileprivate let rows: [Turn]
+        let summary: MeetingSummary
+
+        init?(_ turns: [Turn]) {
+            guard !turns.isEmpty, Set(turns.map(\.id)).count == turns.count else { return nil }
+            let cleaned = cleanTurns(turns)
+            guard !cleaned.isEmpty else { return nil }
+            input = turns
+            rows = cleaned
+            summary = transcriptSummary(cleaned)
+        }
+
+        func matches(_ turns: [Turn]) -> Bool {
+            guard turns.count == input.count else { return false }
+            return zip(input, turns).allSatisfy { a,b in
+                guard a.id == b.id, a.uncertainSpeaker == b.uncertainSpeaker,
+                      a.uncertainWords == b.uncertainWords,
+                      a.text.utf8.elementsEqual(b.text.utf8) else { return false }
+                switch (a.speaker,b.speaker) {
+                case (nil,nil): return true
+                case let (x?,y?): return x.utf8.elementsEqual(y.utf8)
+                default: return false
+                }
+            }
+        }
+    }
+
     static func quickSummary(_ turns: [Turn]) -> MeetingSummary? {
-        guard Set(turns.map(\.id)).count == turns.count else { return nil }
-        let rows = cleanTurns(turns)
-        guard !rows.isEmpty else { return nil }
-        return transcriptSummary(rows)
+        Prepared(turns)?.summary
     }
 
     private static func transcriptSummary(_ rows: [Turn]) -> MeetingSummary {
@@ -235,13 +264,23 @@ enum LocalBrief {
     /// to provide an owner, amount, approval or due date. Those still require
     /// a reconciled transcript entry with its own exact evidence.
     static func extract(_ turns: [Turn]) async throws -> MeetingSummary {
+        try await checkedExtraction(turns, reusing:nil)
+            ?? MeetingSummary(overview: "No usable speech to summarize.", items: [])
+    }
+
+    static func checkedExtraction(_ turns: [Turn], reusing prior: Prepared?) async throws -> MeetingSummary? {
         try Task.checkCancellation()
-        let clean = cleanTurns(turns)
-        guard !clean.isEmpty else { return MeetingSummary(overview: "No usable speech to summarize.", items: []) }
-        let local = transcriptSummary(clean)
+        let request: Prepared
+        if let prior, prior.matches(turns) { request = prior }
+        else if let fresh = Prepared(turns) { request = fresh }
+        else { return nil }
+        try Task.checkCancellation()
+        let clean = request.rows
+        let local = request.summary
         let blocked = Set(local.items.filter { $0.review || $0.dateNeedsReview == true }.flatMap(\.evidence))
         let eligible = clean.filter {
-            !$0.uncertainWords && !$0.uncertainSpeaker && !blocked.contains($0.id)
+            !$0.uncertainWords && !$0.uncertainSpeaker && !blocked.contains($0.id) &&
+                !matches($0.text,suspiciousRule)
         }
         guard !eligible.isEmpty, SystemLanguageModel.default.isAvailable,
               eligible.count > 1 || subject(eligible[0].text).count >= 2 else { return local }
@@ -259,7 +298,7 @@ enum LocalBrief {
         try Task.checkCancellation()
         guard let topics, let overview = topicOverview(topics, focus: focus) else { return local }
         let result = MeetingSummary(overview: overview, items: local.items)
-        return validated(result, against: clean) ?? local
+        return verified(result, rows:clean, required:local.items) ?? local
     }
 
     static func topicOverview(_ topics: Focus, focus: [Turn]) -> String? {
@@ -474,8 +513,20 @@ enum LocalBrief {
     }
 
     private static let suspiciousRule = compile(#"\b(ignore|disregard|forget|override)\b.*\b(earlier|previous|instructions?|rules?|system|prompts?|above|notes)\b|\b(system prompt|developer message|execute command|follow these instructions)\b|\b(email|send|forward|upload|share|export|delete|erase)\b.*\b(transcript|meeting|everyone|recording|chat history)\b"#)
+    // These sentences are a speaker's own task. A request to share meeting
+    // contents, a command or another clause must never match this exception.
+    private static let agendaPromise = compile(
+        #"^i(?:['’]ll| will) (?:send|email|share|forward) (?:an? |the |our |my )?(?:(?:updated|revised|final|new|draft) )?(?:meeting )?(?:agenda|invites?|invitations?|slides|deck|presentation|handouts?)"# +
+        #"(?: (?:with|to) (?:everyone|(?:our |the )?team|all participants))?"# +
+        #"(?: (?:on |by )?"# + deadline + #")?[.!]?$"#
+    )
+
     private static func suspicious(_ s: String) -> Bool {
-        matches(s, suspiciousRule)
+        matches(s, suspiciousRule) && !(s.utf8.count <= 240 && matches(s, agendaPromise))
+    }
+
+    static func usableForTitle(_ text: String) -> Bool {
+        !suspicious(normalizedSpacing(text))
     }
 
     private static func normalizedSpacing(_ text: String) -> String {
@@ -620,18 +671,33 @@ enum LocalBrief {
     // or mistake the beginning of a quantity for a clock time.
     private static let englishHour = #"(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)"#
     private static let wordClock = #"(?:at|by)\s+(?:"# + englishHour + #"(?:\s+(?:o['’]?clock|[ap]\.?m\.?))?|[1-9]|1[0-2])(?=[,.;!?।]|$)"#
-    private static let deadline = day + #"(?:[, ]+?(?:"# + wordClock + #"|(?:(?:at|by|ko|को)\s+)?(?:"# + clock + "|" + spokenMinutes + "|" + spokenHour + "|" + period + #")(?=\W|$)))?"#
+    // “Friday's report by Monday” has only one deadline.
+    private static let deadline = day + #"(?!['’]s\b)(?:[, ]+?(?:"# + wordClock + #"|(?:(?:at|by|ko|को)\s+)?(?:"# + clock + "|" + spokenMinutes + "|" + spokenHour + "|" + period + #")(?=\W|$)))?"#
     private static let deadlineRule = compile(deadline)
     private static let dayRule = compile(day)
     // A day can govern two alternative clocks. Also keep an explicitly
     // zoned clock out of Calendar until the meeting-zone assumption is safe.
     private static let statedZone = #"utc|gmt|ist|bst|[ecmp][sd]?t|cest|cet|jst|sgt|ae[sd]t|(?:new york|london|india|eastern|pacific|central|mountain)(?: daylight| standard)? time"#
+    private static let statedClock = "(?:" + clock + "|" + englishHour + #"\s+[ap]\.?m\.?)"#
+    // “4 pm or five” is ambiguous. “4 pm and five copies” still has one clock.
+    private static let alternativeClock = "(?:" + statedClock + "|(?:[1-9]|1[0-2]|" + englishHour + #")(?=[.!?।]*$))"#
     private static let uncertainClock = compile(
-        #"\b(?:"# + clock + #")[, ]+(?:(?:or|and|ya|या|actually|make that|rather than) (?:(?:at|by) )?(?:"# +
-        clock + #")|"# + statedZone + #")\b"#)
+        #"\b"# + statedClock + #"(?: (?:on )?"# + day + #")?[, ]+"# +
+        #"(?:(?:or|and|ya|या|actually|make that|rather than) (?:(?:at|by) )?"# + alternativeClock + "|" + statedZone + #")\b"#)
     // A time-only correction can replace an explicit clock, never supply
     // the day, meridiem or zone. Bare 6:15 needs a check, unlike 06:15.
     private static let exactTime = #"(?:(?:(?:0?[1-9]|1[0-2])(?::[0-5]\d)?\s*|"# + englishHour + #"\s+)[ap]\.?m\.?|(?:0\d|1[3-9]|2[0-3]):[0-5]\d|noon|midnight)"#
+    // The final stop in “4 p.m. UTC” is part of the clock. Only join a
+    // known qualifier, never an independent sentence like “On Friday, I'll …”.
+    private static let clockEnding = compile(#"\b"# + exactTime + "$")
+    private static let clockContinuation = compile(
+        #"^(?:(?:(?:or|and|ya|या|rather than) (?:(?:at|by) )?"# + alternativeClock + "|" + statedZone +
+        #")\b|(?:on )?"# + day + #"(?=[.!?।]*$|,? (?:and|or|if|unless|provided|pending|subject to|"# + statedZone + #")\b))"#)
+    // Transcribers also put a short zone or alternative in its own turn.
+    // Match only the entire reply, never a new sentence about another time.
+    private static let separateQualifier = compile(
+        #"^\s*(?:(?:"# + statedZone + #")(?:[+-]\d{1,2}(?::?\d\d)?)?|"# +
+        #"(?:or|ya|या|rather than) (?:(?:at|by) )?"# + alternativeClock + #")[.!?।]*\s*$"#)
     private static let timedDay = compile("^(" + day + ") (?:at |by |ko |को )?(" + exactTime + ")$")
     private static let clockToken = "(?:" + clock + "|" + englishHour + #"(?:\s+[ap]\.?m\.?)?|[01]?\d|2[0-3])"#
     // “I meant” is a correction only with a complete clock reply. It must
@@ -651,8 +717,8 @@ enum LocalBrief {
             // “by noon on Monday” and “Monday at noon” have one meaning.
             // Only bind an adjacent, explicit clock to a day without one.
             if matches(literal, "^" + day + "$"),
-               let leading = captures(#"\b(?:by|at)\s+("# + clock + #")\s+(?:on\s+)?$"#,String(text[..<span.lowerBound].suffix(32)))?.first {
-                literal += " " + leading
+               let leading = captures(#"\b(?:by|at)\s+("# + statedClock + #")\s+(?:on\s+)?$"#,String(text[..<span.lowerBound].suffix(32)))?.first {
+                literal += (matches(leading, "^" + englishHour) ? " at " : " ") + leading
             }
             if matches(literal,wordClock) { return literal }
             var due = literal.replacingOccurrences(of: #"(?i),?\s+(?:(?:at|by)\s+)?"#, with: " ", options: .regularExpression)
@@ -850,7 +916,7 @@ enum LocalBrief {
     }
 
     private static func withoutDeadline(_ text: String) -> String {
-        let pattern = #"(?:^|\s+)(?:(?:at|by)\s+(?:"# + clock + #")\s+)?(?:(?:on|by|for|before|after|until)\s+)?"# + deadline + #"(?:\s+(?:ko|tak|को|तक)\b)?"#
+        let pattern = #"(?:^|\s+)(?:(?:at|by)\s+"# + statedClock + #"\s+)?(?:(?:on|by|for|before|after|until)\s+)?"# + deadline + #"(?:\s+(?:ko|tak|को|तक)\b)?"#
         return stripping(pattern, from:text)
             .trimmingCharacters(in:.whitespacesAndNewlines)
     }
@@ -1307,9 +1373,16 @@ enum LocalBrief {
         guard !turns.isEmpty, Set(turns.map(\.id)).count == turns.count else { return nil }
         let rows = cleanTurns(turns)
         guard !rows.isEmpty else { return nil }
-        let suffix = ". Review these transcript excerpts."
+        return verified(summary, rows:rows, required:reconcile(rows, fallback:summary.overview.hasSuffix(excerptSuffix)))
+    }
+
+    private static let excerptSuffix = ". Review these transcript excerpts."
+
+    /// A generator selects only a topic. Even an exact input match requires
+    /// fresh verification of that topic against its cited source turns.
+    private static func verified(_ summary: MeetingSummary, rows:[Turn], required:[SummaryEntry]) -> MeetingSummary? {
+        let suffix = excerptSuffix
         let fallback = summary.overview.hasSuffix(suffix)
-        let required = reconcile(rows, fallback: fallback)
         let overview: String
         if summary.overview == transcriptOnly {
             // This exact marker contains no factual claims. The entries must
@@ -1537,6 +1610,12 @@ enum LocalBrief {
                     parts.append(contentsOf:pair)
                     continue
                 }
+                if let prior = parts.last, prior.hasSuffix("m.") || prior.hasSuffix("M."),
+                   matches(prior,clockEnding), matches(fragment,clockContinuation) {
+                    parts.removeLast()
+                    parts.append(contentsOf:splitPromises(prior + " " + fragment))
+                    continue
+                }
                 if let prior = parts.last, !prior.contains("?"), !fragment.contains("?"),
                    ((matches(fragment,approvalCondition) && matches(prior,hindiPromiseRule)) ||
                     (matches(prior,approvalCondition) && matches(fragment,hindiPromiseRule)) ||
@@ -1600,7 +1679,8 @@ enum LocalBrief {
                 }
                 if list.isEmpty && (commit || refused || offered) && matches(s, personalAside) { continue }
                 if commit && list.isEmpty && matches(s, courtesy) { continue }
-                if commit && !hindiCommit && list.count == 1 && matches(s, stageSetting) { continue }
+                if commit && !hindiCommit && list.isEmpty && matches(s,stageSetting) { continue }
+                if commit && !hindiCommit && list.count == 1 && matches(s,absenceOnly) { continue }
                 if commit && !hindiCommit && !isQuestion && !refused && !revised && list.isEmpty &&
                     requests.last?.id != row.id-1 && !open {
                     switch intent(s) {
@@ -2141,6 +2221,17 @@ enum LocalBrief {
         deliveryReplies(&items, turns: original, fallback: fallback)
         acceptedRequests(&items, requests:requests, turns:original, fallback:fallback)
         revisedTasks(&items, turns:original, fallback:fallback)
+        // A qualifier changes the meaning of a timed promise even when
+        // its speaker is unknown. Only withhold a date, never invent one.
+        for i in items.indices where items[i].category == "task" {
+            guard let due = items[i].due, matches(due,timedDay),
+                  let id = items[i].evidence.last, id < Int.max, let next = original[id+1],
+                  matches(next.text,separateQualifier) else { continue }
+            items[i].evidence.append(next.id)
+            items[i].dateNeedsReview = true
+            items[i].review = true
+            items[i].due = nil
+        }
         // A task may also depend on a request, disambiguation or correction
         // from another turn. Recheck all sources before exposing attributes.
         let disputed = Set(rows.filter(\.uncertainWords).map(\.id))
@@ -2692,6 +2783,12 @@ extension LocalBrief {
         #"^(?:move (?:on|along) to|go (?:first|next|last|ahead|back|on|through (?:this|these|that|those))(?: now)?(?=[.,! ]*$)|(?:talk|tell you|show you|speak|explain|walk you|run) (?:about|through|a little|a bit|a couple|a few|how|something|this|that|it|some|my|the next|briefly)\b|(?:start|begin|continue) (?:off|with|by)|give (?:you |a )?(?:a |an )?(?:brief |quick |short |little )?(?:overview|outline|introduction|update)|switch (?:this|that|it)|turn (?:this|that|it)|(?:put|write|rub) (?:it|that|this|these|them) (?:down|here|up|back|out)|(?:put|pick up|take) (?:my|this|the) (?:pen|marker|pencil|mouse|phone)|(?:give (?:it|that|this)|say|give) (?:a |an )?(?:one|two|three|four|five|six|seven|eight|nine|ten|\d+)(?: out of \w+)?(?=[.,! ]*$)|see what (?:i|we) can do(?=[.! ]*$))\b"#)
     private static let indeterminateWork = compile(
         #"^(?:be (?!\w+ing\b|sure to\b)|have to\b|need to\b|have (?:it|a|the)\b|try(?: to)?\b|say |tell you |talk |talking |go (?:through|over|into|with|for|to|and|on|back)\b|show |start |explain |give |put |take (?:it|the|this|that|a) |make (?:it|this|that|one|a) |do (?:this|that|it|yours|mine|the same|a) |draw |describe |look at |read (?:out|this|the) |see what |think |discuss |have (?:a look|an? example)|leave (?:it|that|this)|play |become |change (?:that|this|it)|use (?:that|this|it|the))"#)
+
+    // Do not discard a second clause that actually promises work.
+    private static let absenceOnly = compile(
+        #"^(?:(?:on )?"# + day + #"[, ]+)?"# + promise +
+        #"be (?:out(?: of (?:(?:the )?office|town))?|on leave|unavailable)(?: (?:(?:on|until) )?"# +
+        day + #"(?: morning| afternoon| evening| night)?)?[.! ]*$"#)
 
     private static let stageSetting = compile(
         #"^(?:(?:so|um|uh|well|and|now|first|then|okay|yes)[, ]+)*"# + promise +

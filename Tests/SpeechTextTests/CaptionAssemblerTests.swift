@@ -11,6 +11,64 @@ func untimed(_ text: String) -> RecognizedToken {
 }
 
 struct CaptionAssemblerTests {
+    @Test func quietLeadInCanShiftTheSamePhraseAcrossTheWindowStart() {
+        var captions = CaptionAssembler()
+        let early = [word("I",90,200),word("can",210,320),word("review",600,1710),word("it",1720,2200)]
+        let later = [word("I",1010,1210),word("can",1210,1350),word("review",1350,1810),
+                     word("it",1840,2290),word("tomorrow",8100,8500)]
+        captions.accept(sequence:1,window:0..<8000,tokens:early)
+        captions.accept(sequence:2,window:1000..<9000,tokens:later)
+        #expect(captions.words.map(\.text) == ["I","can","review","it","tomorrow"])
+        #expect(captions.display.stable + captions.display.draft == "I can review it tomorrow")
+    }
+
+    @Test func twoOccurrencesOfAWholePhraseWithSeparateTimesStaySeparate() {
+        var captions = CaptionAssembler()
+        let first = [word("Please",50,200),word("check",210,360),word("again",380,650)]
+        let second = [word("Please",1110,1200),word("check",1210,1360),word("again",1380,1650)]
+        captions.accept(sequence:1,window:0..<8000,tokens:first)
+        captions.accept(sequence:2,window:1000..<9000,tokens:second)
+        #expect(captions.words == first + second)
+        let correction = word("never",8400,8800)
+        captions.accept(sequence:3,window:9000..<17000,tokens:[word("next",9010,9200)])
+        let stale = captions.accept(sequence:2,window:1000..<9000,tokens:[correction])
+        #expect(!stale)
+        #expect(captions.words.map(\.text) == ["Please","check","again","Please","check","again","next"])
+    }
+
+    @Test func aTailWordCanMovePastTheWindowEndWithoutBecomingTwo() {
+        var captions = CaptionAssembler()
+        let at = word("at",7150,7400), first = word("noon",7790,7990), shifted = word("noon",8050,8310)
+        captions.accept(sequence:1,window:0..<8000,tokens:[at,first])
+        captions.accept(sequence:2,window:1000..<9000,tokens:[at,shifted])
+        #expect(captions.words.map(\.text) == ["at","noon"])
+        var repeated = CaptionAssembler()
+        repeated.accept(sequence:1,window:0..<8000,tokens:[at,first])
+        repeated.accept(sequence:2,window:1000..<9000,tokens:[at,first,shifted])
+        #expect(repeated.words.map(\.text) == ["at","noon","noon"])
+    }
+
+    @Test func repeatedDensePreviewWaitsOnceWithoutConsumingSpeechEvidence() {
+        var captions = CaptionAssembler()
+        let early = word("start",300,460)
+        let tail = ["please","tell","the","team","where","we","should","meet"]
+        let phrase = tail + (0..<16).map { "word\($0)" } + tail
+        let coarse = phrase.map { RecognizedToken(text:$0,startMS:2500,endMS:8400,timing:.segment) }
+        let precise = phrase.enumerated().map { i,s in word(s,2450 + i*180,2550 + i*180) }
+        captions.accept(sequence:1,window:0..<8000,tokens:[early])
+        let held = captions.accept(sequence:2,window:1000..<9000,tokens:coarse)
+        #expect(held)
+        #expect(captions.words == [early])
+        let duplicate = captions.accept(sequence:2,window:1000..<9000,tokens:precise)
+        #expect(!duplicate)
+        captions.accept(sequence:3,window:2000..<10000,tokens:coarse)
+        #expect(captions.words == [early] + coarse)
+        var exact = CaptionAssembler()
+        exact.accept(sequence:1,window:0..<8000,tokens:[early])
+        exact.accept(sequence:2,window:1000..<9000,tokens:precise)
+        #expect(exact.words == [early] + precise)
+    }
+
     @Test func unknownFragmentsStayWithTheirSourceAnchors() {
         var captions = CaptionAssembler()
         let prefix = [untimed("जी"), word("yes", 10, 30)]
