@@ -15,7 +15,8 @@ struct BetaTaskFlow {
 
         init(_ note:SummaryEntry?) {
             guard let note else { self = .unassigned; return }
-            if note.text.contains(where:{ "?？؟".contains($0) }), acceptedRequestTitle(note) == nil { self = .question }
+            if note.personalID != nil { self = .candidate }
+            else if note.text.contains(where:{ "?？؟".contains($0) }), acceptedRequestTitle(note) == nil { self = .question }
             else { self = note.category.lowercased() == "open" ? .unassigned : .candidate }
         }
     }
@@ -53,9 +54,9 @@ struct BetaTaskFlow {
         let answer = String(note.text[note.text.index(after:mark)...])
         guard answer.first?.isWhitespace == true,
               let opening = request.range(of:#"(?i)^(?:can|could|will|would)\s+(?:you|someone|somebody|anyone)\s+(?:please\s+)?"#,
-                                          options:.regularExpression),
-              let acceptance = answer.range(of:#"(?i)^\s+(?:(?:yes|sure|okay|ok|absolutely|agreed),?\s+)?i(?:['’]ll|\s+(?:will|shall))\s+(?:do|take|handle|own|send|check|review)\s+(?:it|this|that)\b"#,
-                                             options:.regularExpression) else { return nil }
+                                          options:.regularExpression) else { return nil }
+        let acceptance = answer.range(of:#"(?i)^\s+(?:(?:yes|sure|okay|ok|absolutely|agreed),?\s+)?i(?:['’]ll|\s+(?:will|shall))\s+(?:do|take|handle|own|send|check|review)\s+(?:it|this|that)\b"#,
+                                     options:.regularExpression)
         let task = clean(String(request[opening.upperBound...]))
         let words = task.split(separator:" ")
         // A date proposed by the requester cannot set or contradict the
@@ -71,8 +72,12 @@ struct BetaTaskFlow {
                 .replacingOccurrences(of:#"(\d)\s*([ap])\.?m$"#,with:"$1 $2m",options:.regularExpression)
                 .trimmingCharacters(in:.whitespaces)
         }
-        guard deadline(String(answer[acceptance.upperBound...])) == deadline(note.due ?? ""),
-              let first = task.first else { return nil }
+        if let acceptance {
+            guard deadline(String(answer[acceptance.upperBound...])) == deadline(note.due ?? "") else { return nil }
+        } else {
+            guard note.due == nil, LocalBrief.isShortAcceptance(answer) else { return nil }
+        }
+        guard let first = task.first else { return nil }
         return first.uppercased() + task.dropFirst()
     }
 
@@ -95,6 +100,7 @@ struct BetaTaskFlow {
     static func taskTitle(_ note: SummaryEntry, meeting: MeetingListItem,
                           precision: MeetingDue.Precision? = nil) -> String? {
         guard isEligible(note,meeting:meeting) else { return nil }
+        if note.personalID != nil { return ReviewRecord.PersonalTask.cleanTitle(note.text) }
         var card = note
         card.text = note.text.replacingOccurrences(
             of: #"(?i)^(?:perfect|great|yes|okay|ok|sure|agreed)[.,!]\s+(?=i(?:['’]ll|\s+will)\s+)"#,
@@ -247,6 +253,16 @@ final class BetaActionReceipts: ObservableObject {
     struct Key: Hashable {
         let meetingID: UUID
         let digest: String
+        private(set) var previousDigests = [String]()
+
+        // Retrieval hints are not part of the editor's identity.
+        static func == (lhs:Self, rhs:Self) -> Bool {
+            lhs.meetingID == rhs.meetingID && lhs.digest == rhs.digest
+        }
+        func hash(into hasher:inout Hasher) {
+            hasher.combine(meetingID)
+            hasher.combine(digest)
+        }
 
         // The first parser stopped at "शाम" before minutes, and converted
         // "रात दो बजे" to "2 pm". Replaying that exact same sentence must
@@ -265,9 +281,35 @@ final class BetaActionReceipts: ObservableObject {
             return words[..<end].joined(separator:" ") + " \(time.hour) pm"
         }
 
+        init(meetingID: UUID, personalID: UUID) {
+            self.init(meetingID:meetingID,evidence:[],title:"personal/"+personalID.uuidString,
+                      due:nil,owner:nil,namedOwner:nil)
+        }
+
         init(note: SummaryEntry, meeting: MeetingListItem) {
+            if let id = note.personalID {
+                // Neither an edited title nor an edited due date makes a new
+                // personal task. Empty evidence is reserved for this namespace.
+                self.init(meetingID:meeting.id,personalID:id)
+                return
+            }
+            // Both turns identify an accepted request, but only its answer
+            // identifies who committed. A label merge can make the requester
+            // appear to be that speaker too. Keep both turns in the digest.
+            var commitment = note
+            if !meeting.combinedOwners.isEmpty, BetaTaskFlow.acceptedRequestTitle(note) != nil {
+                commitment.evidence.removeFirst()
+            }
             self.init(meetingID:meeting.id, evidence:note.evidence, title:note.text, due:note.due,
-                      owner:meeting.receiptOwner(note), namedOwner:note.namedOwner)
+                      owner:meeting.receiptOwner(commitment), namedOwner:note.namedOwner)
+            if let first = note.evidence.first, let pair = meeting.repeatedClocks[first], pair.current == note {
+                var original = note
+                original.evidence = [first]
+                previousDigests = [original,pair.second].map {
+                    Key(meetingID:meeting.id, evidence:$0.evidence, title:$0.text, due:$0.due,
+                        owner:meeting.receiptOwner($0), namedOwner:$0.namedOwner).digest
+                }
+            }
         }
 
         init(meetingID: UUID, evidence: [Int], title: String, due: String?, owner: String?, namedOwner: String?,
@@ -302,10 +344,21 @@ final class BetaActionReceipts: ObservableObject {
         weak var request: BetaTaskFlow.Request?
     }
     private var active: [Key:Editor] = [:]
+    private var writing = Set<Key>()
+
+    /// Never race an in-flight system editor with a title change, new
+    /// deadline or deletion in another window. A successful edit keeps
+    /// previously completed exports and the task's stable status.
+    func beginEdit(_ key:Key) -> Bool {
+        guard active[key]?.request == nil, !removed.contains(key.meetingID) else { return false }
+        return writing.insert(key).inserted
+    }
+
+    func endEdit(_ key:Key) { writing.remove(key) }
 
     func reserve(_ key: Key, request: BetaTaskFlow.Request) throws -> Bool {
         active = active.filter { $0.value.request != nil }
-        guard active[key] == nil, try !saved(for:key).contains(request.target) else { return false }
+        guard !writing.contains(key), active[key] == nil, try !saved(for:key).contains(request.target) else { return false }
         active[key] = Editor(request:request)
         return true
     }
@@ -351,7 +404,10 @@ final class BetaActionReceipts: ObservableObject {
     }
 
     func saved(for key: Key) throws -> Set<BetaTaskFlow.Target> {
-        try entries(key.meetingID)[key.digest] ?? []
+        let rows = try entries(key.meetingID)
+        var targets = rows[key.digest] ?? []
+        for previous in key.previousDigests { targets.formUnion(rows[previous] ?? []) }
+        return targets
     }
 
     private func exclude(_ url: URL) throws {
@@ -408,6 +464,7 @@ struct BetaActionMenu: View {
     private let due: String?
     private let suggestion: BetaTaskFlow.Suggestion
     private let key: BetaActionReceipts.Key
+    private let sourceCurrent: () -> Bool
     @ObservedObject private var receipts = BetaActionReceipts.shared
     @ObservedObject private var tasks = BetaTaskState.shared
     @State private var flow = BetaTaskFlow()
@@ -417,7 +474,8 @@ struct BetaActionMenu: View {
 
     @State private var ticket: UUID?
 
-    init(note: SummaryEntry, meeting: MeetingListItem) {
+    init(note: SummaryEntry, meeting: MeetingListItem, sourceCurrent: @escaping () -> Bool = { true }) {
+        self.sourceCurrent = sourceCurrent
         let precision = MeetingDue.precision(for:note,anchor:meeting.date,timeZone:meeting.timeZone)
         title = BetaTaskFlow.taskTitle(note,meeting:meeting,precision:precision) ?? ""
         due = note.due
@@ -480,7 +538,7 @@ struct BetaActionMenu: View {
                         .presentationDragIndicator(.visible)
                 case .reminder:
                     BetaReminderReview(request:request, current: {
-                        receipts.isCurrent(key,id:request.id) && tasks.canSchedule(key)
+                        sourceCurrent() && receipts.isCurrent(key,id:request.id) && tasks.canSchedule(key)
                     }) {
                         finish(request,$0)
                     }
@@ -534,6 +592,10 @@ struct BetaActionMenu: View {
     private func begin(_ target: BetaTaskFlow.Target) {
         restore()
         guard ticket == nil, !blocked, tasks.canSchedule(key) else { return }
+        guard sourceCurrent() else {
+            issue = "This task changed. Reopen it to use the latest title and date."
+            return
+        }
         // A day skipped entirely by the destination time zone must not
         // open an empty event that Calendar can substitute with today.
         if target == .calendar, suggestion.schedule == .day, suggestion.eventRange(in:.current) == nil {

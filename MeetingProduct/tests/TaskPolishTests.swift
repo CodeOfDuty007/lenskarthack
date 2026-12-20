@@ -270,7 +270,9 @@ import Foundation
         for (ask,reply,label) in [
             ("Can you send the invitations?", "I will do it tomorrow.", "Send the invitations"),
             ("Could someone check the projector?", "I’ll handle it tomorrow at 4 pm.", "Check the projector"),
-            ("Can you please send the invitations?", "Yes, I'll do it.", "Send the invitations")
+            ("Can you please send the invitations?", "Yes, I'll do it.", "Send the invitations"),
+            ("Can you check the speakers?", "Leave it to me.", "Check the speakers"),
+            ("Will you print the passes?", "Sure, I'll get it sorted.", "Print the passes")
         ] {
             let lines = [ReviewLine(id:"ask",start:0,end:3,text:ask,person:"A"),
                          ReviewLine(id:"answer",start:4,end:6,text:reply,person:"B")]
@@ -292,6 +294,24 @@ import Foundation
                   "Use the same concise subject in the app and drafts without the source dialogue")
             check(ledger.toggle(note:note,meeting:item,expectedVersion:1) && !ledger.canSchedule(key) &&
                   BetaTaskState(directory:status).inbox([group]).done == 1,"Completed after reopening")
+            let flags = directory.appending(path:"request-flags")
+            try BetaActionReceipts(directory:flags).record(.reminder,for:key)
+            for change in [ReviewRecord.Change.combineVoice(from:"B",into:"A"), .turnVoice("answer","A")] {
+                let merged = change == .combineVoice(from:"B",into:"A")
+                let store = MeetingHistory(directory:directory.appending(path:merged ? "merge" : "assign"),localNotes:true)
+                var edited = record
+                edited.changes.append(change)
+                edited.revision += 1
+                check(edited.prepareLocalNotes(),"Prepare accepted request after speaker change")
+                try store.save(&edited)
+                guard let updated = MeetingSearchIndex(try store.load(record.id)).group?.actions.first,
+                      let entry = updated.entry else { check(false,"Lost accepted request"); continue }
+                let newKey = BetaActionReceipts.Key(note:entry,meeting:updated.meeting)
+                let saved = try BetaActionReceipts(directory:flags).saved(for:newKey)
+                check(entry.owner == "A" && updated.turnIDs == ["ask","answer"] && (newKey == key) == merged &&
+                      BetaTaskState(directory:status).isCompleted(updated) == merged && saved.contains(.reminder) == merged,
+                      "Preserve the respondent’s status on merge and keep a real reassignment independent")
+            }
             var disputed = note
             disputed.review = true
             check(!BetaTaskFlow.isEligible(disputed,meeting:item),"Disputed wording cannot be accepted")
@@ -320,6 +340,73 @@ import Foundation
         check(BetaTaskFlow.taskTitle(long,meeting:meeting()) == "Meeting follow-up",
               "A long request cannot send an excerpt to the editor")
         print("PASS · explicit request acceptance, retained evidence, concise drafts and question safeguards")
+    }
+
+    static func mergedClockState(_ directory:URL) throws {
+        let storage = MeetingHistory(directory:directory.appending(path:"meetings"),localNotes:true)
+        let status = directory.appending(path:"ledger"), flags = directory.appending(path:"flags")
+        let first = SummaryEntry(category:"task",text:"I will send the deck by Friday at 4 pm.",
+            owner:"A",due:"Friday 4 pm",evidence:[1],review:false)
+        let other = SummaryEntry(category:"task",text:"I will send the deck by Friday at 16:00.",
+            owner:"A",due:"Friday 16:00",evidence:[2],review:false)
+        for mode in ["agree","single","different","mixed-history"] {
+            let rows = [ReviewLine(id:"a",start:0,end:3,text:first.text,person:"A"),
+                        ReviewLine(id:"b",start:3,end:6,text:other.text,person:"A")]
+            var file = ReviewRecord(id:UUID(),date:now,timeZone:"Asia/Kolkata",duration:6,expected:2,
+                original:rows,isPartial:false,gaps:[],configuration:"Synthetic",inputRevision:"one",measurements:[])
+            check(file.prepareLocalNotes(),"Prepare duplicate clock fixture")
+            file.localNotesVersion = 6
+            file.summary?.items = [first,other]
+            file.summarySources = [["a"],["b"]]
+            file.originalNotes = file.summary
+            try storage.save(&file)
+            let old = file.item, ledger = BetaTaskState(directory:status)
+            let saved = BetaActionReceipts(directory:flags)
+            if mode != "single" {
+                check(ledger.setStatus("in_progress",note:first,meeting:old,expectedVersion:1) &&
+                      ledger.toggle(note:first,meeting:old,expectedVersion:2),"Prior completion")
+            }
+            if mode != "mixed-history" {
+                check(ledger.setStatus("in_progress",note:other,meeting:old,expectedVersion:1),"Prior status")
+            }
+            if mode != "different" {
+                check(ledger.toggle(note:other,meeting:old,expectedVersion:mode == "mixed-history" ? 1 : 2),"Second completion")
+            }
+            try saved.record(.calendar,for:.init(note:first,meeting:old))
+            try saved.record(.reminder,for:.init(note:other,meeting:old))
+            var migrated = try storage.load(file.id)
+            let index = MeetingSearchIndex(migrated)
+            guard let group = index.group, let task = group.actions.first?.entry else {
+                check(false,"Missing merged commitment"); continue
+            }
+            let item = index.meeting, current = BetaTaskState(directory:status)
+            let key = BetaActionReceipts.Key(note:task,meeting:item)
+            let conflict = mode == "different"
+            let version = conflict ? 1 : 3
+            check(group.actions.count == 1 && task.evidence == [1,2] &&
+                  current.state(note:task,meeting:item) == (conflict ? "open":"done",version) &&
+                  current.inbox([group]).done == (conflict ? 0:1) && current.canSchedule(key) == conflict,
+                  "Explicit old writes must agree before inheriting completion")
+            check(try BetaActionReceipts(directory:flags).saved(for:key) == [.calendar,.reminder],
+                  "Do not offer a duplicate saved destination")
+            check(!current.toggle(note:task,meeting:item,expectedVersion:2) &&
+                  current.toggle(note:task,meeting:item,expectedVersion:version),"Write against exact inherited version")
+            try storage.save(&migrated)
+            let reloaded = try storage.load(file.id)
+            let expected = conflict ? "done" : (mode == "mixed-history" ? "open":"in_progress")
+            check(BetaTaskState(directory:status).state(note:task,meeting:reloaded.item) == (expected,version+1),
+                  "A later explicit edit wins over old status after reload")
+            migrated.changes.append(.turnText("b","No, I meant 6 pm."))
+            migrated.revision += 1
+            check(migrated.prepareLocalNotes(),"Corrected deadline")
+            guard let new = MeetingSearchIndex(migrated).group?.actions.first?.entry else {
+                check(false,"Missing corrected task"); continue
+            }
+            let previous = try BetaActionReceipts(directory:flags).saved(for:.init(note:new,meeting:migrated.item))
+            check(new.due == "Friday 6 pm" && current.state(note:new,meeting:migrated.item) == ("open",1) &&
+                  previous.isEmpty,"A genuinely changed deadline stays independent")
+        }
+        print("PASS · version 6 simultaneous clock spellings, conflicting edits, stale writes and saved destinations")
     }
 
     static func combinedLabels(_ directory:URL) throws {
@@ -452,6 +539,7 @@ import Foundation
             try edits(scratch.appending(path:"edits",directoryHint:.isDirectory))
             try acceptedRequests(scratch.appending(path:"accepted",directoryHint:.isDirectory))
             try combinedLabels(scratch.appending(path:"merged",directoryHint:.isDirectory))
+            try mergedClockState(scratch.appending(path:"clock-state",directoryHint:.isDirectory))
             try receipts(scratch.appending(path:"receipts",directoryHint:.isDirectory))
         }
         if failures != 0 { exit(1) }

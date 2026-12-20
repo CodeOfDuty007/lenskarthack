@@ -12,6 +12,12 @@ struct SummaryEntry: Codable, Sendable, Equatable {
     var dateNeedsReview: Bool? = nil
     /// Explicit named third parties are independent of meeting-local voice IDs and aliases.
     var namedOwner: String? = nil
+    /// Only for a derived local card. Do not accept this from generated notes
+    /// or include it in meeting exports or an older saved summary.
+    var personalID: UUID? = nil
+    private enum CodingKeys: String, CodingKey {
+        case category, text, owner, due, evidence, review, dateNeedsReview, namedOwner
+    }
 }
 
 extension SummaryEntry {

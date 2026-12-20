@@ -11,6 +11,9 @@ for suite in TaskPolishTests TaskPolishDatesTests; do
   "${compiler[@]}" "${sources[@]}" "MeetingProduct/tests/$suite.swift" -o "$out/$suite"
   "$out/$suite"
 done
+"${compiler[@]}" "${sources[@]}" MeetingProduct/src/MeetingProduct.swift \
+  BuddyNotesIOS/Features/MeetingProjection.swift MeetingProduct/tests/PersonalTaskTests.swift -o "$out/personal"
+"$out/personal"
 "${compiler[@]}" MeetingProduct/src/{NotesTypes,LocalBrief,MeetingHistory}.swift \
   MeetingProduct/tests/TaskPolishHistoryTests.swift -o "$out/history"
 "$out/history"

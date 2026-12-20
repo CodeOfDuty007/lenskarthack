@@ -94,3 +94,58 @@ func continuousCaptureChecksRoomOnceAndPreservesGaps(available: Bool) throws {
     #expect(corrupted.closeContinuous() == nil)
     #expect(corrupted.closeAndDrain().isEmpty)
 }
+
+@Test(arguments: [true, false])
+func continuousDrainRestoresMultipleGapsAndIsolatesSharedCopies(room: Bool) throws {
+    var audio = AudioBufferLedger(sampleRate: 1)
+    let prefix = [Float](repeating: 0.25, count: 59)
+    let taps = [
+        CaptureBuffer(startSample: 0, samples: prefix),
+        CaptureBuffer(startSample: 59, samples: [-0.5]),
+        CaptureBuffer(startSample: 121, samples: [0.5, -0.25])
+    ]
+    for tap in taps {
+        #expect(audio.accept(tap, continuousPCM: true, canReserve: { _ in room }) == true)
+    }
+    var shortCopy = audio
+    let run = (0..<144).map { Float($0 - 72) / 128 }
+    #expect(audio.accept(.init(startSample: 124, samples: run), continuousPCM: true) == true)
+    #expect(audio.accept(.init(startSample: 268, samples: [-1, 1]), continuousPCM: true) == true)
+    #expect(audio.accept(.init(startSample: 269, samples: [1]), continuousPCM: true) == false)
+
+    var expected = prefix + [-0.5]
+    expected += [Float](repeating: 0, count: 61)
+    expected += [0.5, -0.25]
+    let short = shortCopy.closeContinuous()
+    #expect(short?.first?.samples == expected)
+    expected += [0] + run + [-1, 1]
+    let result = audio.closeContinuous()
+    #expect(result == [CaptureBuffer(startSample: 0, samples: expected)])
+    #expect(audio.gaps == [
+        Gap(startMS: 60_000, endMS: 121_000, reason: .bufferLoss),
+        Gap(startMS: 123_000, endMS: 124_000, reason: .bufferLoss)
+    ])
+    #expect(audio.durationMS == 270_000)
+    #expect(audio.closeAndDrain().isEmpty)
+}
+
+@Test func continuousDrainRestoresDeferredPrefixBeforeOverflowTail() throws {
+    var audio = AudioBufferLedger(sampleRate: 1)
+    let prefix = [Float](repeating: 0.75, count: 59)
+    #expect(audio.accept(.init(startSample: 0, samples: prefix), continuousPCM: true) == true)
+    #expect(audio.accept(.init(startSample: 59, samples: [1]), continuousPCM: true,
+                         canReserve: { _ in true }) == true)
+    #expect(audio.accept(.init(startSample: 121, samples: [-1]), continuousPCM: true) == true)
+    var invalid = audio
+    #expect(audio.accept(.init(startSample: 7_200, samples: [0.5, -0.5]), continuousPCM: true) == true)
+    let drained = audio.closeContinuous()
+    let samples = try #require(drained?.first?.samples)
+    var expected = prefix + [1]
+    expected += [Float](repeating: 0, count: 61)
+    expected += [-1]
+    expected += [Float](repeating: 0, count: 7_078)
+    #expect(samples == expected + [0.5, -0.5])
+    #expect(invalid.accept(.init(startSample: 8_000, samples: [1]), continuousPCM: true) == true)
+    #expect(invalid.closeContinuous() == nil)
+    #expect(invalid.closeAndDrain().isEmpty)
+}

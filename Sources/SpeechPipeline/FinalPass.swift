@@ -76,6 +76,7 @@ struct FinalPass: Sendable {
 
         let tokens: [RecognizedToken]
         let loss: RecognitionLoss?
+        var recognitionFailure: SpeechFailure = .recognitionFailed
         let asrStart = elapsed()
         do {
             tokens = try await recognizer.recognize(samples: samples, startMS: 0)
@@ -83,6 +84,12 @@ struct FinalPass: Sendable {
         } catch is CancellationError {
             return .cancelled
         } catch {
+            // Distinguish an unusable bundled model from an ordinary decode failure.
+            // A surviving draft still follows the private unconfirmed-speech path below.
+            if let problem = error as? SpeechFailure,
+               problem == .missingAsset(.finalRecognition) || problem == .invalidAsset(.finalRecognition) {
+                recognitionFailure = problem
+            }
             let partial = error as? PartialRecognitionFailure
             tokens = partial?.tokens ?? []
             loss = RecognitionLoss(partial?.missingMS ?? [], durationMS: capture.durationMS)
@@ -125,7 +132,7 @@ struct FinalPass: Sendable {
                 // speech went. Keep the unconfirmed reading private.
                 return result(reviewed.noWords(preview: capture.lastPreview), failure: .recognitionFailed)
             }
-            if loss?.missing.isEmpty == true { return .failed(.recognitionFailed, partial: nil) }
+            if loss?.missing.isEmpty == true { return .failed(recognitionFailure, partial: nil) }
             return result(reviewed.noWords())
         }
         // Diarize the entire original recording only if a retained word can

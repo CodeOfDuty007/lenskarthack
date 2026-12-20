@@ -84,6 +84,7 @@ private struct RecordingLibrary: View {
 @MainActor
 private struct RecordingBar: View {
     @ObservedObject var model: MeetingProduct
+    @State private var clockAnchor = Date()
     @EnvironmentObject private var host: JoinedHost
     @Environment(\.dynamicTypeSize) private var size
     let restore: () -> Void
@@ -95,27 +96,32 @@ private struct RecordingBar: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Button(action: restore) {
-                HStack(spacing: 12) {
-                    ZStack {
-                        Circle().fill(signal.opacity(0.13)).frame(width: 38,height: 38)
-                        Image(systemName: host.visibleInput?.symbol ?? "waveform").font(.system(size: 18, weight: .semibold))
-                            .foregroundStyle(signal)
-                    }.accessibilityHidden(true)
-                    VStack(alignment:.leading,spacing:2) {
-                        Text(title).font(.subheadline.weight(.semibold)).lineLimit(2)
-                        RecordingClock(model: model).font(.footnote.weight(.medium)).foregroundStyle(.secondary)
+            // The visual clock and VoiceOver value use one tick even when
+            // compact recording has stopped feeding caption or meter changes.
+            TimelineView(.periodic(from: clockAnchor, by: 1)) { _ in
+                let elapsed = MeetingPresentation.clock(model.recordingClock)
+                Button(action: restore) {
+                    HStack(spacing: 12) {
+                        ZStack {
+                            Circle().fill(signal.opacity(0.13)).frame(width: 38,height: 38)
+                            Image(systemName: host.visibleInput?.symbol ?? "waveform").font(.system(size: 18, weight: .semibold))
+                                .foregroundStyle(signal)
+                        }.accessibilityHidden(true)
+                        VStack(alignment:.leading,spacing:2) {
+                            Text(title).font(.subheadline.weight(.semibold)).lineLimit(2)
+                            Text(elapsed).monospacedDigit().font(.footnote.weight(.medium)).foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 0)
+                        if !size.isAccessibilitySize {
+                            Image(systemName: "chevron.up").font(.footnote.bold()).foregroundStyle(.secondary)
+                        }
                     }
-                    Spacer(minLength: 0)
-                    if !size.isAccessibilitySize {
-                        Image(systemName: "chevron.up").font(.footnote.bold()).foregroundStyle(.secondary)
-                    }
+                    .frame(maxWidth:.infinity,minHeight:48)
+                    .contentShape(Rectangle())
                 }
-                .frame(maxWidth:.infinity,minHeight:48)
-                .contentShape(Rectangle())
+                .accessibilityLabel("Show live transcript").accessibilityValue(title + ", " + elapsed)
+                .accessibilityIdentifier("recording.expand")
             }
-            .accessibilityLabel("Show live transcript").accessibilityValue(title + ", " + MeetingPresentation.clock(model.recordingClock))
-            .accessibilityIdentifier("recording.expand")
             Divider().frame(height:28)
             Button {
                 guard model.phase == .recording else { return }

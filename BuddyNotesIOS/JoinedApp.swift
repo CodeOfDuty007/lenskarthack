@@ -259,7 +259,7 @@ private enum JoinedSpeech {
             case .segmentation: name = "speaker segmentation"
             case .embedding: name = "voice comparison"
             }
-            return "The local \(name) model is missing or invalid. Reinstall the full app build."
+            return "The local \(name) model is missing or invalid. Update Buddy without deleting the app."
         case .recognitionFailed:
             return "Local transcription is unavailable. Check the recorder again."
         case .attributionFailed:
@@ -491,7 +491,7 @@ final class JoinedHost: ObservableObject {
                 try Task.checkCancellation()
                 self.standby = nil
                 let request = options.request(id, date: recordedAt, imported: true)
-                self.adapter.begin(id, configuration: request.configurationID)
+                self.adapter.begin(id, configuration: request.configurationID, transcriptionSetting: options.language.title)
                 self.product.processing(id, message: "Transcribing recording…")
                 let sections: SessionInference.Section = { @MainActor [weak self] throughMS, passages in
                     guard let self, self.importID == id, !Task.isCancelled else { return }
@@ -505,11 +505,8 @@ final class JoinedHost: ObservableObject {
                 )
                 try Task.checkCancellation()
                 guard self.product.meetingID == id, self.importID == id else { return }
-                if case .complete(let source) = outcome, source.status == .empty {
-                    self.product.fail(id, reason: "No clear speech was found in this file. Choose another recording.")
-                } else {
-                    self.adapter.receive(.terminal(meetingID: request.meetingID, outcome: outcome), id: id)
-                }
+                // The adapter validates identity and supplies the file-specific recovery hint.
+                self.adapter.receive(.terminal(meetingID: request.meetingID, outcome: outcome), id: id)
             } catch is CancellationError {
                 self.product.cancelled(id)
             } catch {
@@ -563,7 +560,7 @@ final class JoinedHost: ObservableObject {
         }
         stopPending = false
         product.setAvailability("Recorder in use.")
-        adapter.begin(id, configuration: request.configurationID)
+        adapter.begin(id, configuration: request.configurationID, transcriptionSetting: options.language.title)
         consumer = Task { [weak self] in
             // Subscribe before starting. Hold the first buffered event until
             // the capture acknowledgement has put B into its recording phase.

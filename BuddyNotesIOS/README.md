@@ -29,6 +29,8 @@ The generated project, signing settings and local `Inputs` are excluded from sou
 - **Speakers** shows example turns. Name a label, or choose **Same speaker as…** when two labels correspond to one person. This edit updates the meeting and its notes, while uncertain turns remain flagged. Undo restores the earlier labels. Voice memory is an independent choice on this phone. Only a clear recent sample can be explicitly remembered. You can remove a remembered voice in Settings.
 - Correct words or an individual speaker from the transcript. Tapping a source opens the supporting turns, including earlier wording if the deadline changed. **Rename meeting** in the meeting menu overrides the automatic subject and can be undone.
 - The action inbox keeps your filter and search when returning from a meeting. Date searches refresh at the next relevant midnight, based on the original meeting time zones.
+- In a complete saved meeting, press and hold a transcript line and choose **Make task**. You can also long-press a review suggestion. Write a title, optionally choose a date and time, and tap **Save**. **Tasks → My tasks** shows personal follow-ups. Tap the pencil to edit or delete one. A personal task stays on this device, keeps a source link and leaves the quoted speaker’s words untouched.
+- The language selected for a new recording or import appears under **Processing details**. Automatic records the mode selected at capture. It makes no claim about the detected language. Changing the setting applies to the next recording or import.
 - Confirmed tasks appear on the meeting and in Actions. Review suggestions separately. Calendar and Reminders open an editor for the chosen action. A local receipt records completed saves. It does not track later edits or deletions made in the other app.
 - Ask Buddy lives in Settings. It needs a supported cloud account and a network connection. The optional [MCP host](../BuddyConnector/README.md) is a separate integration. Keep it disabled for offline tests. A configured client may receive meeting text and task state. Voice profiles and raw audio are outside the connector payload.
 
@@ -52,6 +54,7 @@ The following commands run on macOS. They use fictional, temporary records and r
 swift test --jobs 2
 bash MeetingProduct/tests/check-b.sh
 bash MeetingProduct/tests/actions.sh
+bash MeetingProduct/tests/check-handoff.sh
 bash MeetingProduct/tests/voices.sh
 ```
 

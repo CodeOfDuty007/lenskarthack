@@ -12,6 +12,7 @@ struct SummaryEntry: Codable, Sendable {
     var review: Bool
     var dateNeedsReview: Bool? = nil
     var namedOwner: String? = nil
+    var personalID: UUID? = nil
 }
 struct MeetingSummary: Codable, Sendable {
     var overview: String
@@ -531,6 +532,59 @@ enum BriefTests {
         precondition(!bilingual[0].text.contains("Friday") && bilingual[0].evidence == [1,2])
         let vague = checked(dialogue([("A","मैं कल तक चार्ट बनाऊँगी।"),("B","Main budget kal tak bhejunga.")]))
         precondition(vague.items.count == 2 && vague.items.allSatisfy(\.review))
+        // A concrete object can survive even when the topic index ignores
+        // both the object and the delivery verb. Preserve script and spelling.
+        for (text,day,review) in [
+            ("Main Thursday tak venue book kar lunga.","Thursday",false),
+            ("Main kal tak budget share kar dungi.","kal",true),
+            ("मैं गुरुवार तक हॉल बुक कर लूँगा।","गुरुवार",false),
+            ("मैं कल तक बजट शेयर कर दूँगी।","कल",true),
+            ("Main Tuesday ko budget bhejdoongi.","Tuesday",false),
+            ("Main Monday tak budget check krungi.","Monday",false),
+            ("Main शुक्रवार तक brochure share kardunga.","शुक्रवार",false),
+            ("Main toh Friday tak budget share kar dungi.","Friday",false),
+            ("Main example sheet Tuesday ko mail kar dungi.","Tuesday",false),
+            ("Main Thursday tak client ko bol dunga.","Thursday",false)
+        ] {
+            let cards = checked(dialogue([("B",text)])).items
+            precondition(cards.count == 1 && cards[0].category == "task" && cards[0].text == text &&
+                         cards[0].owner == "B" && cards[0].evidence == [1] &&
+                         cards[0].due == day && cards[0].review == review, text)
+        }
+        for text in [
+            "Main approval milne par venue book kar lunga.",
+            "Main budget share karunga. Approval milne ke baad.",
+            "मंज़ूरी मिलने पर। मैं बजट शेयर कर दूँगी।",
+            "मैं स्वीकृति दे दूँगा।", "Main budget share ni karungi.",
+            "Main Thursday tak hall book kar lunga na.", "Main file kab tak bhejdungi.",
+            "मैं बिल भेज दूँगी और हॉल बुक कर लूँगी?",
+            "Jaise hi reply aayega main quote bhejdunga.",
+            "Riya said main hall book karlunga aur main invoice bhejdunga.",
+            "राधा बता रही थी कि मैं रिपोर्ट भेज दूँगी।",
+            "Main Monday tak report bhej dungi bol rahi thi.",
+            "Mera plan hai main Monday tak report bhej dunga.",
+            "मैं सोच रही थी कि मैं सोमवार को रिपोर्ट भेज दूँगी।",
+            "Main Friday tak venue book karlunga ya tum karoge.",
+            "Haan, main kal tak bhejdunga."
+        ] {
+            let cards = checked(dialogue([("A",text)])).items
+            precondition(!cards.contains { !$0.review && ["task","decision"].contains($0.category) }, text)
+        }
+        let uncertainBudget = dialogue([(nil,"Main Friday tak budget share kardungi.")])
+        let unknown = checked(uncertainBudget).items
+        precondition(unknown.count == 1 && unknown[0].review && unknown[0].owner == nil)
+        var disputedBudget = dialogue([("B","Main Friday tak budget share kardungi.")])
+        disputedBudget[0].uncertainWords = true
+        let disputedCards = checked(disputedBudget).items
+        precondition(disputedCards.count == 1 && disputedCards[0].review &&
+                     disputedCards[0].owner == nil && disputedCards[0].due == nil)
+        let clarified = checked(dialogue([("A","Main Friday ko report bhejunga."),
+            ("A","Actually main Saturday ko report bhejunga, not Friday.")])).items
+        precondition(clarified.count == 1 && !clarified[0].review && clarified[0].due == "Saturday" &&
+                     clarified[0].evidence == [1,2])
+        let twoDeliveries = checked(dialogue([("A","Main Wednesday tak budget share kardunga aur Thursday tak venue book karlunga.")])).items
+        precondition(twoDeliveries.map(\.due) == ["Wednesday","Thursday"] &&
+                     twoDeliveries.allSatisfy { !$0.review && $0.owner == "A" && $0.evidence == [1] })
         let negative = checked(dialogue([
             ("A","मैं Friday तक proposal नहीं भेजूँगा।"), ("B","Main Monday tak email nahi karunga."),
             ("A","Main agar client approval de toh Wednesday ko invoice bhej dungi."),
@@ -742,6 +796,69 @@ enum BriefTests {
         print("PASS · incomplete promises, small talk, embedded uncertainty and clear assignments")
     }
 
+    private static func revisedCommitments() {
+        typealias Script = [(String?, String)]
+        func checked(_ script: Script) -> MeetingSummary {
+            let turns = dialogue(script)
+            guard let notes = LocalBrief.quickSummary(turns),
+                  let verified = LocalBrief.validated(notes, against:turns) else {
+                preconditionFailure("The summary must be reproducible from its source turns")
+            }
+            return verified
+        }
+        func active(_ script: Script) -> [SummaryEntry] {
+            checked(script).items.filter { $0.category == "task" && !$0.review }
+        }
+
+        let original: Script = [("A","I'll deliver the certificates by Friday.")]
+        let request = original + [("B","Could we move the deadline to Monday instead?")]
+        let change = request + [("A","Yes, Monday works.")]
+        let updated = active(change)
+        precondition(updated.count == 1 && updated[0].owner == "A" && updated[0].due == "Monday" &&
+                     updated[0].evidence == [1,2,3] && !updated[0].text.contains("Friday"))
+        precondition(LocalBrief.validated(checked(original),against:dialogue(change)) == nil)
+        for script in [request, request + [("C","Monday works for me.")]] {
+            let waiting = checked(script).items.filter { $0.category == "task" }
+            precondition(waiting.count == 1 && waiting[0].review && waiting[0].due == nil &&
+                         waiting[0].dateNeedsReview == true)
+        }
+        for script: Script in [
+            [("A","I'll send the slides tomorrow."), ("A","I take that back.")],
+            [("A","I'll mail the client on Monday."), ("B","We don't need that anymore."), ("A","Okay, let's drop it.")],
+            [("A","I'll send the agenda by Friday."), ("B","We already sent the agenda yesterday."), ("A","That's right. Please ignore that.")],
+            [("A","Main Friday tak slides bhej dunga."), ("A","Nahi bhejunga.")]
+        ] {
+            precondition(active(script).isEmpty)
+            precondition(checked(script).items.contains { $0.category == "dropped" && $0.evidence.contains(1) })
+        }
+        let transfer: Script = [("A","I'll send the budget on Monday."), ("A","Sam will do that instead.")]
+        precondition(active(transfer).isEmpty && checked(transfer).items.contains {
+            $0.review && $0.owner == nil && $0.evidence == [1,2]
+        })
+        for script: Script in [
+            [("A","I'll confirm the reservation tomorrow."), ("A","Only if the director signs off.")],
+            [("A","I'll send the file tomorrow. Only if you approve.")],
+            [("A","If we agree. Main aaj report bhej deta hoon.")],
+            [("A","Main aaj invoice bhej deta hoon. Jab approval ho.")],
+            [("A","Main Monday tak budget बना दूँगा।"), ("B","अगर क्लाइंट बोले तो।")],
+            [("A","Woh kehti hai main aaj invoice bhej deta hoon.")],
+            [("A","Main har roz update bhej deta hoon.")],
+            [("A","मैं आज वह फ़ाइल नहीं भेज देता हूँ।")],
+            [("A","I'm going to run through these slides.")],
+            [("A","I'll see what I can do.")]
+        ] { precondition(active(script).isEmpty, script[0].1) }
+        for (line,day) in [
+            ("I'll prepare the handouts on Friday. If everyone could do that too, that would be great.","Friday"),
+            ("Main aaj budget final kar lunga.","aaj"),
+            ("Main aaj invoice bhej deta hoon.","aaj"),
+            ("मैं आज चालान भेज देती हूँ।","आज"),
+            ("Main Monday tak budget बना दूँगा।","Monday")
+        ] {
+            let tasks = active([("A",line)])
+            precondition(tasks.count == 1 && tasks[0].owner == "A" && tasks[0].due == day && tasks[0].evidence == [1], line)
+        }
+    }
+
     static func run() async throws {
         if CommandLine.arguments.contains("--five-minutes") {
             try await fiveMinutes()
@@ -753,6 +870,7 @@ enum BriefTests {
         }
         let short = CommandLine.arguments.contains("--short")
         conversationalNoise()
+        revisedCommitments()
         multilingualBrief()
         try await offlineCommitments()
         try await shortCommitments(useModel:short)

@@ -24,6 +24,7 @@ public struct AudioBufferLedger: Sendable {
     private var closed = false
     private var skipped = 0
     private var continuous: [Float] = []
+    private var deferredGaps: [Range<Int>] = []
 
     public init(sampleRate: Int = 16_000) {
         precondition(sampleRate > 0)
@@ -51,8 +52,8 @@ public struct AudioBufferLedger: Sendable {
         }
         let next = buffer.startSample + buffer.samples.count
         // Limit silence filled during capture. A longer gap waits for drain.
-        let eligible = continuousPCM && sampleRate <= 16_000 &&
-            next <= sampleRate * 7_200 && skipped <= sampleRate * 60
+        let fits = continuousPCM && sampleRate <= 16_000 && next <= sampleRate * 7_200
+        let eligible = fits && skipped <= sampleRate * 60
         if eligible && !pending.isEmpty && endSample < sampleRate * 60 && next >= sampleRate * 60 {
             // At one minute the existing taps contain at most ~4 MB. Reserve
             // once, without initializing unrecorded pages or growing the array
@@ -66,9 +67,15 @@ public struct AudioBufferLedger: Sendable {
         }
         if eligible && !continuous.isEmpty {
             Self.append(buffer, to: &continuous)
+        } else if fits && !continuous.isEmpty {
+            // Keep valid frames in the existing allocation after a long
+            // interruption. Delay silence on the exact sample clock until
+            // Stop, so a large gap cannot stall capture or fill unused pages.
+            if buffer.startSample > endSample {
+                deferredGaps.append(endSample..<buffer.startSample)
+            }
+            continuous.append(contentsOf: buffer.samples)
         } else {
-            // Long interruptions and takes beyond the reservation retain
-            // subsequent taps for the original checked drain.
             sealPrefix()
             pending.append(buffer)
         }
@@ -104,6 +111,28 @@ public struct AudioBufferLedger: Sendable {
         continuous = []
     }
 
+    // The compact prefix holds every real sample in order. Expand each
+    // run backwards before clearing its preceding gap. This preserves
+    // overlapping source and destination ranges without a second array.
+    private mutating func restoreGaps(in samples: inout [Float]) {
+        guard !deferredGaps.isEmpty else { return }
+        var source = samples.count
+        let missing = deferredGaps.reduce(0) { $0 + $1.count }
+        samples.append(contentsOf: repeatElement(0, count: missing))
+        samples.withUnsafeMutableBufferPointer { storage in
+            var end = storage.count
+            for gap in deferredGaps.reversed() {
+                for i in (gap.upperBound..<end).reversed() {
+                    source -= 1
+                    storage[i] = storage[source]
+                }
+                for i in gap { storage[i] = 0 }
+                end = gap.lowerBound
+            }
+        }
+        deferredGaps = []
+    }
+
     /// Pass a contiguous recording through unchanged. For a short recording
     /// or a fallback, release each tap as it is copied. Reject a corrupt clock
     /// before attempting to allocate more than two hours of missing samples.
@@ -114,19 +143,31 @@ public struct AudioBufferLedger: Sendable {
             return closeAndDrain()
         }
         closed = true
-        defer { pending = [] }
+        defer {
+            pending = []
+            deferredGaps = []
+        }
         guard skipped / sampleRate <= 7_200, Int32(exactly:endSample) != nil else { return nil }
         var timeline: [Float] = []
         timeline.reserveCapacity(endSample)
         for i in pending.indices {
             Self.append(pending[i], to: &timeline)
             pending[i] = CaptureBuffer(startSample:0, samples:[])
+            if i == 0 { restoreGaps(in: &timeline) }
         }
         return [CaptureBuffer(startSample:0, samples:timeline)]
     }
 
     public mutating func closeAndDrain() -> [CaptureBuffer] {
         sealPrefix()
+        if !deferredGaps.isEmpty {
+            // Release the sealed prefix before writing to its reserved tail.
+            // Other ledger copies remain isolated by normal copy-on-write.
+            var samples = pending[0].samples
+            pending[0] = CaptureBuffer(startSample: 0, samples: [])
+            restoreGaps(in: &samples)
+            pending[0] = CaptureBuffer(startSample: 0, samples: samples)
+        }
         closed = true
         defer { pending = [] }
         return pending

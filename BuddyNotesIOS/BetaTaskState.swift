@@ -88,6 +88,7 @@ struct BetaTaskDeadline {
 
     static func displayTitle(_ note:SummaryEntry, meeting:MeetingListItem,
                              precision:MeetingDue.Precision) -> String {
+        if note.personalID != nil { return note.text }
         if let title = BetaTaskFlow.acceptedRequestTitle(note) { return title }
         let text = MeetingPresentation.actionTitle(note)
         let value = text.trimmingCharacters(in:CharacterSet(charactersIn:".!।"))
@@ -144,6 +145,7 @@ final class BetaTaskState: ObservableObject {
     private struct Key {
         let meeting: String
         let digest: String
+        let previousDigests: [String]
     }
     typealias Change = (hit: MeetingSearchHit, expectedVersion: Int, status: String, version: Int)
 
@@ -156,7 +158,7 @@ final class BetaTaskState: ObservableObject {
     private func key(_ note: SummaryEntry, _ item: MeetingListItem) -> Key? {
         guard !deleted.contains(item.id), BetaTaskFlow.isEligible(note,meeting:item) else { return nil }
         let receipt = BetaActionReceipts.Key(note:note,meeting:item)
-        return Key(meeting:digest(item.id),digest:receipt.digest)
+        return Key(meeting:digest(item.id),digest:receipt.digest,previousDigests:receipt.previousDigests)
     }
 
     private func read() throws -> [String: Row] {
@@ -194,6 +196,17 @@ final class BetaTaskState: ObservableObject {
 
     private func current(_ key: Key, in rows: [String: Row]) -> Row? {
         guard let row = rows[key.digest] else {
+            // Never rewrite history on read. Explicitly conflicting old edits
+            // cannot settle a merged task. Its next edit uses the current key.
+            if !key.previousDigests.isEmpty {
+                let old = key.previousDigests.compactMap { rows[$0] }
+                guard old.allSatisfy({ $0.meeting == key.meeting }) else { return nil }
+                if var latest = old.max(by:{ $0.version < $1.version }),
+                   old.allSatisfy({ $0.status == latest.status }) {
+                    if old.contains(where:{ $0.reopen != latest.reopen }) { latest.reopen = "open" }
+                    return latest
+                }
+            }
             return Row(meeting:key.meeting,status:"open",version:1,reopen:"open")
         }
         return row.meeting == key.meeting ? row : nil
@@ -218,7 +231,7 @@ final class BetaTaskState: ObservableObject {
     // editor was open. The destination receipt uses the same task digest.
     func canSchedule(_ task:BetaActionReceipts.Key) -> Bool {
         guard !deleted.contains(task.meetingID), let rows = try? read() else { return false }
-        let key = Key(meeting:digest(task.meetingID),digest:task.digest)
+        let key = Key(meeting:digest(task.meetingID),digest:task.digest,previousDigests:task.previousDigests)
         guard let row = current(key,in:rows) else { return false }
         return row.status == "open" || row.status == "in_progress"
     }
@@ -418,9 +431,11 @@ extension BetaTaskState {
         private struct Search {
             let terms: [String]
             let date: MeetingDateQuery?
+            let literal: String
 
             init(_ text:String) {
                 let parts = text.split(whereSeparator:\.isWhitespace).map(String.init)
+                literal = MeetingSearchIndex.normalize(text)
                 // Consume the longest supported date even in a mixed search.
                 // A free-text "2" also matches the year or day in "Dec 20, 2026".
                 for count in stride(from:min(parts.count,3),through:1,by:-1) {
@@ -445,6 +460,10 @@ extension BetaTaskState {
 
             func matches(_ item:Item, now:Date, locale:Locale) -> Bool {
                 let hit = item.hit
+                // A weekday can be a literal part of a task the user wrote.
+                // Keep a full-title match without relaxing mixed date queries.
+                if date != nil, hit.entry?.personalID != nil, !terms.isEmpty,
+                   literal == MeetingSearchIndex.normalize(hit.title) { return true }
                 if let date {
                     guard let due = hit.dueDate, let zone = TimeZone(identifier:hit.meeting.timeZone) else {
                         return false

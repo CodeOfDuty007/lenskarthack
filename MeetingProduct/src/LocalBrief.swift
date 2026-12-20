@@ -446,7 +446,7 @@ enum LocalBrief {
                 previous = byte
             }
             starts = pairs
-            couldPromise = future
+            couldPromise = future || text.hasPrefix("mai ") || text.hasPrefix("main ") || text.hasPrefix("mein ")
         }
 
         func has(_ rule: WordRule) -> Bool {
@@ -682,6 +682,19 @@ enum LocalBrief {
         return (day,(meridiem ? hour % 12 + (pm ? 12 : 0) : hour) * 60 + minute)
     }
 
+    // Older versions exposed two actions for an identical promise spoken
+    // with different clock spellings. Reconstruct only a literal duplicate.
+    static func repeatedClock(_ task: SummaryEntry, restatement: String) -> String? {
+        guard let due = task.due, task.text != restatement, dates(task.text) == [due],
+              let before = clockMinute(due) else { return nil }
+        let other = dates(restatement)
+        guard other.count == 1, let previous = other.first, previous != due,
+              let after = clockMinute(previous), before.day == after.day, before.minute == after.minute,
+              withoutDeadline(task.text).trimmingCharacters(in:.punctuationCharacters) ==
+                withoutDeadline(restatement).trimmingCharacters(in:.punctuationCharacters) else { return nil }
+        return previous
+    }
+
     private static func dayMatches(_ old: String, _ cue: String) -> Bool {
         if old.caseInsensitiveCompare(cue) == .orderedSame { return true }
         guard let range = old.range(of: day, options: [.regularExpression, .caseInsensitive]) else { return false }
@@ -804,9 +817,14 @@ enum LocalBrief {
         // Keep the object and operation even if the auxiliary changes
         // between an offer and a refusal ("भेज दूँगा" / "भेज नहीं पाऊँगा").
         if matches(body,hindiPromiseRule) || matches(body,hindiNoRule) || matches(body,#"\b(?:kaun|kya|कौन|क्या)\b"#) {
+            // Normalize only the comparison key. Preserve the spoken form in the card.
+            if matches(body, joinedHindiRule) {
+                body = joinedHindiRule.stringByReplacingMatches(in:body,
+                    range:NSRange(body.startIndex...,in:body), withTemplate:"$1 $2")
+            }
             body = expression(#"\b(?:bhej(?:(?:u|oo)ng[ai]|eg[ai])?|भेज(?:ू[ँं]ग[ाी]|ेग[ाी])?)\b"#)
                 .stringByReplacingMatches(in:body, range:NSRange(body.startIndex...,in:body),withTemplate:"send")
-            body = stripping(#"\b(?:(?:kar|d|l)(?:(?:u|oo)n|e)g[ai]|(?:कर|द|ल)(?:ू[ँं]|े)ग[ाी]|paa?ung[ai]|aap|kya|sakte|sakti|hain|kya|आप|क्या|सकते|सकती|हैं|जी)\b"#,from:body)
+            body = stripping(#"\b(?:ka?r(?=\s+[dl](?:u|oo)ng[ai]\b)|(?:ka?r|d|l)(?:(?:u|oo)n|e)g[ai]|(?:कर|द|ल)(?:ू[ँं]|े)ग[ाी]|paa?ung[ai]|aap|kya|sakte|sakti|hain|kya|आप|क्या|सकते|सकती|हैं|जी)\b"#,from:body)
         }
         let initialisms = shortTerms(body).filter { $0.count == 2 && !ignoreTerms.contains($0) }
         return Set(body.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
@@ -846,8 +864,41 @@ enum LocalBrief {
     private static let negatedWork = #"\bi(?:(?:['’]ll| will| shall| can| am going to|['’]m going to) (?:never|no longer)|(?: am|['’]m) not going to)\b"#
     // First-person singular only. A collective intention ("hum karenge")
     // or someone else's future action never assigns work to this voice.
-    private static let hindiPromise = #"\b(?:(?:kar|bhej|bana|likh|la|le|l|d|de|aa?|lagaa?|bataa?|bol|dekh|rakh|pahunch|jamaa?|kharid|bula|mil|nikaal|dal|daal|padh|jaa?|mangaa?|bhijwa|laga|sambhal|samjha|dikha|pooch|puch|laa)(?:u|oo)ng[ai]|[\p{Devanagari}\p{M}]+[ुूउऊ][ंँ]ग[ाी])\b"#
-    private static let hindiPromiseRule = compile(hindiPromise)
+    private static let joinedHindi = #"(kar|kr|bhej|bana|likh|dekh|rakh)([dl](?:u|oo)ng[ai])"#
+    private static let joinedHindiRule = compile(#"\b"# + joinedHindi + #"\b"#)
+    private static let hindiPromise = #"\b(?:"# + joinedHindi + #"|(?:kar|kr|bhej|bana|likh|la|le|l|d|de|aa?|lagaa?|bataa?|bol|dekh|rakh|pahunch|jamaa?|kharid|bula|mil|nikaal|dal|daal|padh|jaa?|mangaa?|bhijwa|laga|sambhal|samjha|dikha|pooch|puch|laa)(?:u|oo)ng[ai]|[\p{Devanagari}\p{M}]+[ुूउऊ][ंँ]ग[ाी])\b"#
+    // In an explicitly first-person, time-bound offer "bhej deta hoon"
+    // can mean "I'll send it". Never extend this to general present-tense
+    // narration or habits. Require a bounded object and a concrete verb.
+    private static let presentOffer = #"^(?:main|mai|mein|मैं) (?:aaj|आज|abhi|अभी) (?:(?:shaam|subah|शाम|सुबह) )?(?:(?!(?:usually|always|every|daily|har|roz|hamesha|रोज़?|हर|हमेशा|tab|jo|तब|जो)\b)[\p{L}\p{M}\d-]+ ){1,4}(?:(?:bhej|bana|likh|jama|share kar|mail kar|submit kar) det[ai] (?:hoon|hun)|(?:भेज|बना|लिख|जमा कर|शेयर कर) देत[ाी] (?:हूँ|हूं))[.!। ]*$"#
+    private static let hindiPromiseRule = compile(hindiPromise + "|" + presentOffer)
+    // A first-person ending inside a quote, condition, suggestion or tag
+    // question does not commit this speaker. Check before splitting a list.
+    private static let hindiDoubt = compile(
+        // Approval and dependence on a subsequent event.
+        #"\b(?:permission|sign off|authori[sz]e|sanction|man[jz][ou]+r(?:i|ee)?|स्वीकृति?|अनुमति|अप्रूव(?:ल)?|इजाज़?त"# +
+        #"|jab|tabhi|varna|warna|jaise hi|जब|तभी|वरना|जैसे ही|provided|depends?|depending|when|once"# +
+        #"|(?:aane|milne|hone) (?:par|pe|ke baad)|(?:आने|मिलने|होने) (?:पर|के बाद)|milte hi|मिलते ही|haan ke baad|हाँ के बाद"# +
+        #"|(?:mile|mila|mili|hua|hui|ho|hai|मिले|मिला|मिली|हुआ|हुई|हो|है) (?:toh?|तो)"# +
+        // Alternatives, questions and less common spellings of negation.
+        #"|ya|or|या|kaise|kab|kyun|kyon|kya|kahan|naa?|nai|ni|nhe|nhin|nah(?:ii+|ee)n?|कैसे|कब|क्यों|क्या|कहा[ँं]|ना|न|never"# +
+        // Reported speech, quoted examples and suggestions.
+        #"|said|says?|asked|quoted|reported|wrote|texted|told|mentioned|repeated|promised|claimed|reads|(?:is|was)(?: just)? an example"# +
+        #"|bol[aei]|kaha|kehna|(?:keh|bol)(?:ta|te|ti)|(?:कह|बोल)(?:ता|ती|ते)|bataya|poocha|likha|message kiya|mutaa?bik|कहा|बोल[ाीे]|बताया|पूछा|लिखा|मुताबिक"# +
+        #"|(?:keh|bol|bata|कह|बोल|बता) (?:rah[aei]|रह[ाीे])|(?:hai|tha|thi|the|hoon|है|था|थी|थे|हूँ|हूं) (?:ki|कि)"# +
+        #"|hope|think|thinking|try|possible|soch(?:a|ta|ti)?|lagta|umeed|sujha?v|सोच(?:[ाी]|त[ाी])?|लगता|उम्मीद|सुझाव|चाहिए"# +
+        #"|(?:idea|plan|suggestion|khaya?l|ho sakta|हो सकता|इरादा|विचार|आइडिया|प्रस्ताव) (?:(?:yeh?|यह) )?(?:hai|tha|है|था))\b"# +
+        #"|^(?:toh?|तो)\s+|(?:[“"‘']|\b(?:toh?|तो)\s+)\s*(?:main|mai|mein|मैं)\b|\b(?:right|sahi hai|theek hai|सही है|ठीक है)\s*[.!।]*$"# +
+        #"|^(?:(?:main|mai|mein|मैं) )?(?:ghar|घर) (?:(?:ja|aa)(?:u|oo)ng[ai]|(?:जा|आ)ऊ[ँं]ग[ाी])\b"#)
+    private static func uncertainHindi(_ text: String) -> Bool {
+        text.contains("?") || matches(text,approvalCue) || matches(text,illustrationRule) ||
+            matches(text,hindiDoubt) || (matches(text,#"\bnot\b"#) && !matches(text,replacedDate))
+    }
+    // A short approval dependency can be punctuated as its own sentence.
+    // Keep independent statements of approval separate.
+    private static let approvalCondition = compile(
+        #"^(?:(?:only )?if (?:approved|possible)|(?:(?:sirf|bas|सिर्फ़?) )?(?:approval|permission|man[jz][ou]+ri|मंज़?ूरी|अनुमति) "# +
+        #"(?:ke baad|milne (?:par|pe|ke baad)|milte hi|mil[aei] toh?|के बाद|मिलने (?:पर|के बाद)|मिलते ही|मिल[ाीे] तो))[.!।]*$"#)
     private static let hindiNo = #"\b(?:nahi[n]?|nhi|नहीं|नही|मत|mat)\b"#
     private static let hindiNoRule = compile(hindiNo)
     /// Dependencies are not decisions, even when punctuation was lost.
@@ -964,7 +1015,9 @@ enum LocalBrief {
         // if both halves contain their own verb, never on a list of objects.
         let joined = expression(#"\s+(?:aur|और)\s+"#).stringByReplacingMatches(in:fragment,
             range:NSRange(fragment.startIndex...,in:fragment),withTemplate:"\n").components(separatedBy:"\n")
-        if joined.count > 1 && joined.allSatisfy({ matches($0,hindiPromiseRule) }) { return joined }
+        if joined.count > 1 && joined.allSatisfy({ matches($0,hindiPromiseRule) }) {
+            return uncertainHindi(fragment) ? [fragment] : joined
+        }
         let boundary = #"(?:\s*,?\s+(?:and|aur|और)\s+|\s*[,;]\s+)(?="# + promise + #"|(?:main|mein|mai|मैं)\s+)"#
         let pieces = fragment.replacingOccurrences(of: boundary, with: "\n", options: [.regularExpression, .caseInsensitive])
             .components(separatedBy: "\n")
@@ -975,7 +1028,7 @@ enum LocalBrief {
               (pieces.count == 2 && matches(first, #"\b(?:bhejna|भेजना|bhej do|भेज दो|send it|share it|submit it|deliver it)\W*$"#)
                 && !matches(first, contingent) && !dates(first).isEmpty
                 && (matches(pieces[1], promiseRule) || matches(pieces[1], hindiPromiseRule))) else { return [fragment] }
-        return pieces
+        return matches(fragment,hindiPromiseRule) && uncertainHindi(fragment) ? [fragment] : pieces
     }
 
     // A repeated self-introduction can make a named assignment ambiguous.
@@ -1007,7 +1060,12 @@ enum LocalBrief {
             let re = try! NSRegularExpression(pattern:pattern)
             if let hit = re.firstMatch(in:raw,range:NSRange(raw.startIndex...,in:raw)), let span = Range(hit.range(at:1),in:raw) {
                 let token = String(raw[span])
-                let forbidden = ["the","this","that","they","he","she","we","you","someone","somebody","anyone","nobody","team","no","our","it","main","yes"]
+                // A capitalized pronoun, group reference or hesitation can precede
+                // “will” just as a person's name can. Never assign work to it.
+                let forbidden = ["the","this","that","they","he","she","we","you","someone","somebody",
+                    "anyone","nobody","team","no","our","it","main","yes","mine","ours","yours","theirs",
+                    "his","hers","these","those","which","what","who","people","everyone","everybody",
+                    "uh","um","hmm","okay","yeah"]
                 guard let prefix = token.lowercased().split(separator:" ").first,
                       !forbidden.contains(String(prefix)), dates(token).isEmpty else { continue }
                 return token
@@ -1295,7 +1353,8 @@ enum LocalBrief {
             }
             overview = checked
         }
-        guard required.count == summary.items.count else { return nil }
+        guard required.count == summary.items.count,
+              !summary.items.contains(where: { $0.personalID != nil }) else { return nil }
         var unmatched = required
         for candidate in summary.items {
             guard let i = unmatched.firstIndex(where: { item in
@@ -1479,13 +1538,15 @@ enum LocalBrief {
                     continue
                 }
                 if let prior = parts.last, !prior.contains("?"), !fragment.contains("?"),
-                   (matches(prior, #"^(?:final decision|decision|final call|our decision|faisla|फैसला)[.!:।]*$"#) ||
+                   ((matches(fragment,approvalCondition) && matches(prior,hindiPromiseRule)) ||
+                    (matches(prior,approvalCondition) && matches(fragment,hindiPromiseRule)) ||
+                    matches(prior, #"^(?:final decision|decision|final call|our decision|faisla|फैसला)[.!:।]*$"#) ||
                     ((matches(prior, hindiNoRule) || matches(prior, #"\bnot\b"#)) && dates(prior).count == 1 &&
                      !dates(fragment).isEmpty && matches(fragment, #"^(?:make that |by |on |actually,? )?"# + day))) {
                     parts[parts.count - 1] = prior + " " + fragment
                 } else { parts.append(fragment) }
             }
-            for text in parts {
+            for (part, text) in parts.enumerated() {
                 let previous = lastPart
                 lastPart = (row.id,text)
                 let disputedClock = pendingClock
@@ -1539,6 +1600,15 @@ enum LocalBrief {
                 }
                 if list.isEmpty && (commit || refused || offered) && matches(s, personalAside) { continue }
                 if commit && list.isEmpty && matches(s, courtesy) { continue }
+                if commit && !hindiCommit && list.count == 1 && matches(s, stageSetting) { continue }
+                if commit && !hindiCommit && !isQuestion && !refused && !revised && list.isEmpty &&
+                    requests.last?.id != row.id-1 && !open {
+                    switch intent(s) {
+                    case .narration: continue
+                    case .check: add("review", text, row, review:true); continue
+                    case .action: break
+                    }
+                }
                 let conditional = sentence.has(contingent)
                 let status = matches(s, #"^(?:(?:i|we)(?:'ve| have| had)?\s+)?already confirmed\b"#) ||
                     (matches(s, #"^confirmed\b"#) && original[row.id - 1].map { matches($0.text, #"\balready$"#) } == true)
@@ -1556,7 +1626,17 @@ enum LocalBrief {
                     add("review", text, row, review: true)
                     continue
                 }
-                if commit && (conditional || sentence.has(tentativeCue) || matches(s, #"\b(?:bol[ai]|kaha|कहा|बोला|पूछा|बताया)\b"#)) {
+                // Keep a restrictive clause even when ASR punctuates it
+                // separately within one speaker turn. The adjacent-turn
+                // path below handles the same case across a speaker break.
+                if commit && ((part > 0 && qualifyingClause(parts[part - 1],sameSpeaker:true) &&
+                               !parts[part - 1].contains("?") && !matches(parts[part - 1],dependsOnSignOff)) ||
+                              (part + 1 < parts.count && qualifyingClause(parts[part + 1],sameSpeaker:true))) {
+                    add("review", text, row, review:true)
+                    continue
+                }
+                if commit && (conditional || sentence.has(tentativeCue) || (hindiCommit && !isQuestion && uncertainHindi(s)) ||
+                    matches(s, #"\b(?:bol[ai]|kaha|कहा|बोला|पूछा|बताया)\b"#)) {
                     add("review", text, row, review: true)
                     continue
                 }
@@ -1985,7 +2065,11 @@ enum LocalBrief {
                         var ids = [row.id]
                         if let id = pending?.id { ids.append(id) }
                         let generic = matches(s, #"\b(i'll|i will|i can|i shall)\s+(?:do|take|handle|own|send|check|review)\s+(?:it|this|that)\b"#)
-                        let implicit = terms.isEmpty && hindiCommit
+                        // Topic matching ignores “budget” and common verbs. A
+                        // concrete delivery still has an object without a prior request.
+                        let budgetDelivery = active.contains("budget") && (!active.isDisjoint(with:["share","send","check"]) ||
+                            matches(text, #"\b(?:bana(?:[uo]+ng[ai])?|बना(?:ऊ[ंँ]ग[ाी])?|(?:final|फ़?ाइनल) (?:kar|कर)(?:[dl][uo]+ng[ai])?)\b"#))
+                        let implicit = terms.isEmpty && hindiCommit && !budgetDelivery
                         if generic || implicit {
                             guard let request = requests.last, request.id == row.id - 1 else {
                                 add("review", text, row, review:true)
@@ -2055,6 +2139,8 @@ enum LocalBrief {
             }
         }
         deliveryReplies(&items, turns: original, fallback: fallback)
+        acceptedRequests(&items, requests:requests, turns:original, fallback:fallback)
+        revisedTasks(&items, turns:original, fallback:fallback)
         // A task may also depend on a request, disambiguation or correction
         // from another turn. Recheck all sources before exposing attributes.
         let disputed = Set(rows.filter(\.uncertainWords).map(\.id))
@@ -2147,6 +2233,13 @@ extension LocalBrief {
         return inWord && words >= 2
     }
 
+    private static let digestStops = Set("""
+        were when have having been being does then will from they them these your with into over
+        where here there what about which than some still sort even quite again because cause down
+        back also most wanna work give whatever around mean through before after didn doesn
+        """.split(whereSeparator: \.isWhitespace).map(String.init))
+    private static let digestPauses: Set<Substring> = ["uh","um","uhm","hmm","erm","ah","er","uhuh","umm","uhh","mm"]
+
     static func sourceDigest(_ turns: [Turn], items: [SummaryEntry]) -> [DigestPassage] {
         let usable = cleanTurns(turns)
         let byID = Dictionary(uniqueKeysWithValues: usable.map { ($0.id, $0) })
@@ -2215,6 +2308,11 @@ extension LocalBrief {
         // Suppress a promise on any of its evidence rows, including the old
         // wording of a revised task. Keep unrelated sentences in that turn.
         let commitment = #"\b(?:i|we)(?:['’]ll| (?:will|shall|can|am going to))\b"#
+        // Only long discussions in the evaluated alphabet get the extra ranking.
+        let longDiscussion = groups.count >= 80 && !groups.contains { passage in
+            passage.text.unicodeScalars.contains { !$0.isASCII && $0.properties.isAlphabetic }
+        }
+        var terms = [Int: (words: Set<String>, eligible: Bool)]()
         var ranked = [(passage: DigestPassage, score: Int)]()
         let allowDetails = groups.count >= 16 && tasks.isEmpty && current.isEmpty
         var details = Set<Int>()
@@ -2237,7 +2335,8 @@ extension LocalBrief {
                !matches(line,#"\b(?:approved|meeting|confirmed|sending|going|responsible|booking|cancelled|waiting|ready)\b"#) {
                 continue
             }
-            let words = Set(line.split { !$0.isLetter && !$0.isNumber }.map(String.init))
+            let tokens = line.split { !$0.isLetter && !$0.isNumber }
+            let words = Set(tokens.map(String.init))
             let isPromise = matches(line,commitment) || sentence.hindiCommitment
             let key = line.trimmingCharacters(in: .punctuationCharacters)
             let question = isQuestion(line)
@@ -2250,7 +2349,7 @@ extension LocalBrief {
                 (isPromise || (answer && current.isDisjoint(with:passage.ids))) { continue }
             if passage.ids.contains(where: { id in
                 guard let cited = taskRows[id] else { return false }
-                return isPromise || cited.contains(key) || (question && cited.contains(where: { $0.contains(key) })) ||
+                return isPromise || matches(line,plainAcceptance) || cited.contains(key) || (question && cited.contains(where: { $0.contains(key) })) ||
                     (matches(line, day) && (matches(line, hindiNoRule) || matches(line,#"\b(?:instead|correction|make that)\b"#)))
             }) { continue }
             if question && open.isDisjoint(with:passage.ids) &&
@@ -2338,8 +2437,29 @@ extension LocalBrief {
                      matches(line,#"\b(?:how (?:are we|are you|do we|will we|will you)|what happens (?:when|if))\b"#)) {
                     quality += 61
                 }
-                if passage.ids.contains(where: { byID[$0]?.uncertainWords == true }) { quality -= 35 }
+                let uncertain = passage.ids.contains(where: { byID[$0]?.uncertainWords == true })
+                if uncertain { quality -= 35 }
                 if passage.ids.contains(where: { byID[$0]?.uncertainSpeaker == true }) { quality -= 10 }
+
+                // A question may establish the topic without making a good excerpt.
+                // Keep low-confidence lines in their existing fallback tier.
+                if longDiscussion && !uncertain {
+                    let eligible = priority + brevity + quality > 30 && (priority > 0 || quality >= 50)
+                    terms[excerpt.id] = (content.filter { !digestStops.contains($0) && !$0.allSatisfy(\.isNumber) }, eligible)
+                    if eligible {
+                        let pauses = tokens.lazy.filter { digestPauses.contains($0) }.prefix(2).count
+                        if (question && quality < 45) || line.last.map({ !".?!।".contains($0) }) == true ||
+                            tokens.last.map(digestPauses.contains) == true { quality -= 65 }
+                        if zip(tokens,tokens.dropFirst()).contains(where: { $0 == $1 }) { quality -= 40 }
+                        quality -= 25 * pauses
+                        if length < 7 || length > 26 { quality -= 20 }
+                        else if length >= 9 { quality += 10 }
+                        if words.contains("we") || words.contains("our") { quality += 15 }
+                        if sentence.has(requirement) { quality += 25 }
+                        if answer && !current.isDisjoint(with: passage.ids) { quality += 20 }
+                        if excerpt.ids.count > 1 && !pendingQuestion { quality -= 15 }
+                    }
+                }
             }
             ranked.append((excerpt, priority + brevity + quality))
         }
@@ -2372,7 +2492,42 @@ extension LocalBrief {
                 }
             }
         }
-        ranked.sort { $0.score == $1.score ? $0.passage.id > $1.passage.id : $0.score > $1.score }
+        func stronger(_ a: (passage: DigestPassage, score: Int), _ b: (passage: DigestPassage, score: Int)) -> Bool {
+            a.score == b.score ? a.passage.id > b.passage.id : a.score > b.score
+        }
+        if longDiscussion {
+            ranked.removeAll { superseded.contains($0.passage.id) }
+            // Treat repeated wording and numbered copies as a single vote.
+            // Cap both the influence of any one term and the total for a list.
+            var counts = [String: Int]()
+            var contexts = Set<Set<String>>()
+            for item in ranked {
+                guard let keys = terms[item.passage.id]?.words, contexts.insert(keys).inserted else { continue }
+                for term in keys { counts[term, default: 0] += 1 }
+            }
+            for i in ranked.indices {
+                guard let sample = terms[ranked[i].passage.id], sample.eligible else { continue }
+                let votes = sample.words.reduce(0) { $0 + min(8, (counts[$1] ?? 1) - 1) }
+                ranked[i].score = max(31, ranked[i].score + min(84, 3 * votes))
+            }
+            // Spread the short overview across distinct exchanges. A stronger
+            // passage can still win even when it shares an evidence row.
+            ranked.sort(by: stronger)
+            var anchors = [Int](), cited = Set<Int>()
+            for i in ranked.indices {
+                let item = ranked[i]
+                if item.score <= 30 { break }
+                let shared = !cited.isDisjoint(with: item.passage.ids)
+                let nearby = anchors.contains { abs($0 - item.passage.id) < 16 }
+                if shared || nearby {
+                    ranked[i].score = max(31, item.score - (shared ? 50 : 0) - (nearby ? 20 : 0))
+                } else if anchors.count < 3 {
+                    anchors.append(item.passage.id)
+                    cited.formUnion(item.passage.ids)
+                }
+            }
+        }
+        ranked.sort(by: stronger)
         var picked = [DigestPassage]()
         var seen = Set<String>()
         var topics = [Set<String>]()
@@ -2403,7 +2558,8 @@ extension LocalBrief {
                               withoutDeadline(row.text).localizedCaseInsensitiveContains(text)
                       })
                 else { continue }
-                picked.append(DigestPassage(ids:[source], text:task.text, id:picked.count))
+                let cited = byID[source].map { isQuestion($0.text) } == true ? task.evidence : [source]
+                picked.append(DigestPassage(ids:cited, text:task.text, id:picked.count))
                 if picked.count == 2 { break }
             }
         }
@@ -2412,5 +2568,290 @@ extension LocalBrief {
             let rightFinal = finalDates[rhs.id] != nil
             return leftFinal == rightFinal ? lhs.id < rhs.id : leftFinal
         }
+    }
+}
+
+// A local correction is part of the evidence for the original task. Keep this
+// separate from recognition so no words or speaker labels are ever rewritten.
+extension LocalBrief {
+    private static let simpleRequest = compile(
+        #"^(?:can|could|would|will) (?:you|someone|somebody|anyone) (?:please )?((?:share|check|send|post|print|arrange|test|book|call|update|email|upload|deliver|draft|submit|finish|prepare|review|confirm|get|schedule|reserve|write|bring|order|contact|complete|collect|pick up|take care of|pay|organize|organise) [^?!;:।]{2,144})\?$"#)
+    private static let plainAcceptance = compile(
+        #"^(?:(?:sure|yes|yeah|okay|ok|done|absolutely|of course|great)[,! .]+)?(?:leave (?:it|that) (?:to|with) me|i(?:['’]ll| will) (?:(?:do|take|handle|own|take care of) (?:it|that|this)|get (?:it|that) (?:sorted|done)))[.!, ]*$"#)
+    static func isShortAcceptance(_ answer: String) -> Bool {
+        matches(answer.trimmingCharacters(in:.whitespaces), plainAcceptance)
+    }
+
+    private static let moveProposal = compile(
+        #"^(?:can|could|shall|should) we (?:please )?(?:(?:push|move|shift|change|postpone|delay) (?:it|that|this|the deadline)(?: back)? (?:to|until)|make (?:it|that)) ("# + deadline + #")(?: instead)?[?.! ]*$"#)
+    private static let acceptMove = compile(
+        #"^(?:(?:yes|sure|yeah|okay|ok)[,!. ]+)?(?:("# + deadline + #") (?:works(?: for me)?|is (?:fine|good|okay|ok)|it is|(?:is )?confirmed)|let['’]s do ("# + deadline + #"))[!. ]*$"#)
+    private static let dropReply = compile(
+        #"^(?:(?:actually|no|wait|sorry|hang on|on second thought|okay|ok|right|that['’]s right|you['’]re right|please|theek hai)[!, .]+){0,3}(?:scratch (?:it|that)|forget (?:it|that)|ignore that|never ?mind|cancel that|i take (?:it|that) back|let['’]s (?:drop|cancel) (?:it|that)|(?:i|we) (?:will not|won['’]t) (?:be )?(?:do(?:ing)?|send(?:ing)?|share|book(?:ing)?) (?:it|that)|(?:it|that)(?:['’]s| is| has been) (?:cancell?ed|called off|dropped)|nahin? (?:kar(?:u|oo)ng[ai]|bhej(?:u|oo)ng[ai])|नहीं (?:(?:कर|भेज)ू[ँं]ग[ाी]))(?=[.!।,]|$)"#)
+    private static let pausedReply = compile(
+        #"^(?:(?:okay|ok|no|actually|wait|please|sorry|ruko|nahi|nahin|hang on)[,!. ]+){0,3}(?:(?:let['’]s |we should )?(?:hold off|put (?:it|that) on hold|wait for (?:the )?approval)|(?:do not|don['’]t) (?:send|share|submit|post|pay|order|book|call|do) (?:it|that|this)|i (?:can['’]t|cannot|won['’]t be able to) (?:do|send|share|book|take) (?:it|that|this))(?: (?:yet|for now|after all))?[.!।, ]*$"#)
+    private static let transferReply = compile(
+        #"^(?:(?:no|actually|wait|instead|sorry|on second thought)[.!, ]+){0,2}[\p{L}\p{M}’'-]{2,32}(?: [\p{L}\p{M}’'-]{2,32})? (?:will|is going to|is) (?:handle|do|take|send|book|share|call|deliver|post|submit|handling|doing|sending|taking)(?: care of)? (?:it|that|this) (?:instead|after all)[.! ]*$"#)
+    private static let objectReply = compile(
+        #"^(?:(?:wait|no|actually|sorry|please|ruko|nahi|nahin|on second thought)[.!, ]+){0,3}(?:(?:do not|don['’]t) (?:worry about|send|share|book|submit|call|pay for|order|post|confirm)|(?:i|we)(?:['’]ve| have)? already (?:sent|shared|posted|submitted|called|ordered|reserved|booked|confirmed|paid for|handled|done|finished|completed)|i(?:['’]m| am) (?:handling|doing|taking care of)|(?:let['’]s )?hold off on) (?:the |our |that )?([^,.?!;।]{2,65})(?=[,.!;।]|$)"#)
+    private static let hindiHold = compile(
+        #"^(?:(?:ruko|nahi|nahin|नहीं|रुको|अरे|wait|please)[,!.। ]+){0,3}([^,.?!;।]{2,44}) (?:mat (?:bhej(?:na|o)|kar(?:na|o))|मत (?:भेजना|भेजो|करो|करना))(?=[,.!;।]|$)"#)
+
+    // A short reply with no work of its own depends on one direct question.
+    // Preserve the exact text of an existing accepted pair, including its
+    // owner and status key. A proposed date still needs the respondent.
+    private static func acceptedRequests(_ items: inout [SummaryEntry],
+                                         requests: [(id: Int, text: String)],
+                                         turns: [Int:Turn], fallback: Bool) {
+        guard !requests.isEmpty else { return }
+        let groups = Dictionary(grouping:items.indices.flatMap { i in items[i].evidence.map { ($0,i) } },by:{ $0.0 })
+        var remove = Set<Int>()
+        for (id, text) in requests {
+            guard id < Int.max, let reply = turns[id+1], matches(reply.text, plainAcceptance),
+                  let ask = turns[id], ask.text == text else { continue }
+            let related = Set(((groups[id] ?? []) + (groups[id+1] ?? [])).map { $0.1 }).sorted()
+            guard let target = related.first, related.allSatisfy({ i in
+                let item = items[i]
+                return (item.category == "open" && item.evidence == [id]) ||
+                    (item.category == "task" && item.owner == reply.speaker && item.namedOwner == nil &&
+                        (item.evidence == [id+1] || item.evidence == [id,id+1]) && !item.review)
+            }) else { continue }
+            let phrase = captures(simpleRequest,text)?.first
+            let known = ask.speaker != nil && reply.speaker != nil &&
+                !ask.uncertainSpeaker && !reply.uncertainSpeaker && !ask.uncertainWords && !reply.uncertainWords
+            let clear = known && phrase.map { body in
+                let words = workTerms(body).subtracting(["this","that","them","please","your","the"])
+                return !matches(body, #"\b(?:if|before|after|unless|maybe|possibly|but|or|and|not|never|whether|only|instead|don['’]t|provided|approval|try|someone|anything|will|would|can|could|we|they|asked|said)\b|[\"“”]"#)
+                    && !suspicious(text) && words.count >= 2
+            } == true
+            let deadline = !dates(text).isEmpty
+            let existing = items[target]
+            if existing.category == "task", existing.evidence == [id,id+1] {
+                if !clear || deadline {
+                    items[target].review = true
+                    if !known { items[target].owner = nil }
+                    if deadline { items[target].dateNeedsReview = true }
+                }
+                continue
+            }
+            guard clear else {
+                for j in related where items[j].category == "task" {
+                    items[j].review = true
+                    items[j].owner = nil
+                }
+                continue
+            }
+            items[target] = SummaryEntry(category:"task",text:text + " " + reply.text,owner:reply.speaker,
+                due:nil,evidence:[id,id+1],review:fallback || deadline,dateNeedsReview:deadline ? true : nil)
+            remove.formUnion(related.dropFirst())
+        }
+        if !remove.isEmpty { items = items.enumerated().compactMap { remove.contains($0.offset) ? nil : $0.element } }
+    }
+
+    private static let briefInterruption = compile(
+        #"^(?:(?:no|hold on|ruko|nahi|wait|one sec|uh|um|mm+|hmm+|right|actually|we don['’]t need (?:it|that) anymore|ruk jao|रुको|नहीं)[.,!। ]*){1,3}(?:(?:we (?:don['’]t have|need)|[\p{L}\p{M}]+ ki) approval(?: nahi aayi hai)?[.!। ]*)?$"#)
+    private static let completedVerb = ["sent":"send", "shared":"share", "posted":"post", "submitted":"submit",
+        "called":"call", "ordered":"order", "reserved":"reserve", "booked":"book", "paid":"pay",
+        "handled":"handle", "finished":"finish", "completed":"complete"]
+    private static let completedAction = compile(#"\balready (\p{L}+)"#)
+
+    // ASR can punctuate the qualifying clause as a separate sentence or
+    // separate turn. An unrelated mention of approval is not a veto.
+    private static let conditionFragment = compile(
+        #"^(?:(?:but|though|sorry|actually|and|yes|no|yeah|okay|well|lekin|par|लेकिन|पर|हाँ)[,.!। ]+){0,2}(?:(?:only |even )?if|provided(?: that)?|assuming(?: that)?|unless|as long as|subject to|contingent (?:on|upon)|sirf agar|agar|अगर|यदि|सिर्फ़? अगर|jab|जब|jaise hi|जैसे ही)\s+[^?!.;।]{2,108}[.?!। ]*$"#)
+    private static let dependsOnSignOff = compile(
+        #"^(?:but[, ]+)?(?:(?:we |i |you )?(?:still )?need (?:[\p{L}\p{M}-]+ ){0,3}(?:approval|permission|sign.off) for (?:that|this|it)|(?:it|that|this) (?:still )?(?:needs|depends on|requires|is waiting (?:on|for)) (?:[\p{L}\p{M}-]+ ){0,3}(?:approval|permission|sign.off))(?: first)?[!. ]*$"#)
+    private static func qualifyingClause(_ text:String, sameSpeaker:Bool) -> Bool {
+        guard text.utf8.count <= 440, !matches(text,promiseRule), !matches(text,hindiPromiseRule) else { return false }
+        if matches(text,approvalCondition) || matches(text,dependsOnSignOff) { return true }
+        // A polite second request can follow a complete commitment. Keep
+        // bare conditions ("if you can", "only if…") attached for review.
+        if matches(text,#"^(?:and |but )?if (?:you|everyone|somebody|some(?:one|body) else|anyone|any of you|the rest of you) (?:could|would|can) .{1,86}\b(?:too|as well|that(?:'d| would| will) be (?:great|helpful|nice)|please)\b"#) &&
+           !matches(text,#"\b(?:approv\w*|permission|sign.off|signs?|consents?|agree\w*|allows?)\b"#) { return false }
+        // An invitation to inspect the result after delivery asks nothing
+        // of the original owner. "If you want me to…" remains conditional.
+        if matches(text,#"^(?:and |but )?if (?:you|anyone|any of you) (?:want|wants|would like) to (?:look at|view|read|review|check|see|open|download) (?:this|that|it|them)\b.{0,42}\b(?:do|can|please|feel free|go ahead)\b"#) { return false }
+        // A different speaker's "If you go to my screen..." can be the start
+        // of an unrelated topic. Require an explicit link or restrictive cue.
+        return matches(text,conditionFragment) && (sameSpeaker ||
+            matches(text,#"\b(?:only if|subject to|as long as|contingent on|sign.off|approval|permission|approved?|clears?|agrees?|allows?|मंज़?ूरी|अनुमति|मिले|agar .{1,48} toh?|(?:अगर|यदि) .{1,48} तो)\b"#))
+    }
+
+    // A future-tense verb can narrate what is happening in the room. Only
+    // abstain on bounded patterns. A time, a recipient, a deliverable, or a
+    // second concrete verb keeps the ordinary commitment rules in charge.
+    private static let stalledPlan = compile(
+        #"\bi(?:['’]ll| will| am going to|['’]m going to| shall)(?:[, ]+(?:i(?:['’]ll| will)?|uh+|um+|er+|well|just|still|sort of|you know|so|actually|and|then))*[,! .…]*$"#)
+    private static let repeatedLead = compile(#"^(?:(?:i(?:'ll| will| shall)|um+|uh+|er+|so|well|just|now|first|also|then|briefly|quickly)[, ]+){1,8}"#)
+    private static let immediatePlan = compile(promise + #"(?:(?:just|first|now|then|uh|um|briefly|quickly|also)\s+){0,4}(.+)$"#)
+    private static let futureWork = compile(
+        #"\b(?:later|next (?:week|month|term|quarter|year|meeting|time)|tonight|weekend|tomorrow|tonite|by|before|after|outside|until|as soon as|end of|due|this (?:evening|week|afternoon|month)|follow[ -]?up|responsible|in charge|action item|on (?:my|our) own|back to|to (?:pick up|drop off|collect|meet|help|deliver|return|support|speak|talk|ask|visit|buy|see|coordinate|assist)|to (?:you|them|everyone|him|her)|with (?:them|him|her|the client))\b"#)
+    private static let deliveredWork = compile(
+        #"\b(?:minutes|invoice|reports?|tickets?|permission|proposal|drawings?|designs?|illustration|assets?|files?|logo|sketch(?:es)?|draft|agenda|notes|slides?|room|hall|venue|prototype|website|budget|receipts?|feedback|research|brief|plan|diagram|form|deck|document|application|data|spreadsheet|quote|presentation|meeting|code|photos?|posters?|project|projector|release|orders?|answers?|video|recording|invite|invitation|sample|results?|outline|manager|client|supplier|vendor|management|finance|team|committee)\b"#)
+    private static let meetingNarration = compile(
+        #"^(?:move (?:on|along) to|go (?:first|next|last|ahead|back|on|through (?:this|these|that|those))(?: now)?(?=[.,! ]*$)|(?:talk|tell you|show you|speak|explain|walk you|run) (?:about|through|a little|a bit|a couple|a few|how|something|this|that|it|some|my|the next|briefly)\b|(?:start|begin|continue) (?:off|with|by)|give (?:you |a )?(?:a |an )?(?:brief |quick |short |little )?(?:overview|outline|introduction|update)|switch (?:this|that|it)|turn (?:this|that|it)|(?:put|write|rub) (?:it|that|this|these|them) (?:down|here|up|back|out)|(?:put|pick up|take) (?:my|this|the) (?:pen|marker|pencil|mouse|phone)|(?:give (?:it|that|this)|say|give) (?:a |an )?(?:one|two|three|four|five|six|seven|eight|nine|ten|\d+)(?: out of \w+)?(?=[.,! ]*$)|see what (?:i|we) can do(?=[.! ]*$))\b"#)
+    private static let indeterminateWork = compile(
+        #"^(?:be (?!\w+ing\b|sure to\b)|have to\b|need to\b|have (?:it|a|the)\b|try(?: to)?\b|say |tell you |talk |talking |go (?:through|over|into|with|for|to|and|on|back)\b|show |start |explain |give |put |take (?:it|the|this|that|a) |make (?:it|this|that|one|a) |do (?:this|that|it|yours|mine|the same|a) |draw |describe |look at |read (?:out|this|the) |see what |think |discuss |have (?:a look|an? example)|leave (?:it|that|this)|play |become |change (?:that|this|it)|use (?:that|this|it|the))"#)
+
+    private static let stageSetting = compile(
+        #"^(?:(?:so|um|uh|well|and|now|first|then|okay|yes)[, ]+)*"# + promise +
+        #"(?:(?:now|first|briefly|just|quickly) )?(?:give (?:you )?(?:a |an )?(?:(?:brief|quick|short) )?(?:overview|introduction) of|(?:go|run|walk you) through) today['’]s (?:agenda|meeting|schedule|slides|presentation|session)[.! ]*$"#)
+
+    private enum SpeechIntent { case narration, check, action }
+    private static func intent(_ s:String) -> SpeechIntent {
+        if matches(s,stalledPlan) && !matches(s,modalWork) { return .narration }
+        guard let phrase = captures(immediatePlan,s)?.first else { return .action }
+        let span = NSRange(location:0,length:phrase.utf16.count)
+        let verb = repeatedLead.stringByReplacingMatches(in:phrase,range:span,withTemplate:"")
+        guard !matches(s,futureWork),
+              !matches(verb,modalWork), !matches(verb,#"\b(?:and (?:i|then)|then i|also|too|instead|again)\b"#) else { return .action }
+        if matches(verb,meetingNarration) || matches(verb,#"^(?:talk|speak) (?:a (?:little )?bit |a little |briefly )?about\b"#) ||
+           matches(verb,#"^be\b.{0,52}\b(?:my name is|introduce myself)\b"#) { return .narration }
+        guard !matches(verb,deliveredWork), matches(verb,indeterminateWork) else { return .action }
+        return .check
+    }
+
+    /// Only the adjacent sentence or the next speaker can reopen a task.
+    /// A question by itself cannot set a date, and a third person's report
+    /// never reassigns work. Later references stay in the transcript.
+    private static func revisedTasks(_ items: inout [SummaryEntry], turns: [Int:Turn], fallback: Bool) {
+        var counts = [Int:Int]()
+        for item in items where item.category == "task" {
+            if let id = item.evidence.last { counts[id,default:0] += 1 }
+        }
+        guard !counts.isEmpty else { return }
+        var superseded = Set<Int>()
+        for i in items.indices where items[i].category == "task" && !items[i].review {
+            let item = items[i]
+            guard let id = item.evidence.last, let origin = turns[id],
+                  id > 0 && id <= Int.max-3, !origin.uncertainWords,
+                  item.namedOwner == nil, let owner = item.owner, origin.speaker == owner else { continue }
+            if counts[id] == 1, item.evidence.count == 1, let prior = turns[id-1],
+               prior.speaker == owner, qualifyingClause(prior.text,sameSpeaker:true),
+               !matches(prior.text,dependsOnSignOff) && !prior.text.contains("?") {
+                items[i].evidence = [id-1,id]
+                items[i].review = true
+                items[i].due = nil
+                if item.due != nil { items[i].dateNeedsReview = true }
+                continue
+            }
+            var next: Turn
+            if let whereTask = origin.text.range(of:item.text,options:[.caseInsensitive,.backwards]),
+               whereTask.upperBound < origin.text.endIndex {
+                let rest = String(origin.text[whereTask.upperBound...]).trimmingCharacters(in:.whitespaces)
+                guard !rest.isEmpty else { continue }
+                next = Turn(id:id,speaker:owner,text:rest,uncertainSpeaker:origin.uncertainSpeaker)
+            } else if let reply = turns[id+1] { next = reply }
+            else { continue }
+            var evidence = item.evidence
+            if next.id != id { evidence.append(next.id) }
+            // Allow one brief interruption before the owner retracts the
+            // promise. A new subject or another promise breaks the link.
+            if next.id == id+1, let response = turns[id+2], response.speaker == owner,
+               matches(response.text,dropReply) || matches(response.text,pausedReply),
+               matches(next.text, briefInterruption) {
+                next = response
+                evidence.append(response.id)
+            }
+            let text = next.text
+            guard text.utf8.count < 720, !suspicious(text) else { continue }
+            let single = counts[id] == 1
+            let own = next.speaker == owner && !next.uncertainWords &&
+                !next.uncertainSpeaker && !origin.uncertainSpeaker
+            if single, next.id == id+1, let old = item.due, matches(text,moveProposal),
+               let candidate = dates(text).first, candidate.lowercased() != old.lowercased() {
+                let answer = turns[id+2]
+                var confirmed = false
+                if let answer, matches(answer.text,acceptMove) {
+                    evidence.append(answer.id)
+                    let repeated = dates(answer.text)
+                    // A move from a timed day needs a new explicit clock.
+                    confirmed = !next.uncertainWords && !next.uncertainSpeaker &&
+                        next.speaker != nil && next.speaker != owner && !origin.uncertainSpeaker &&
+                        !answer.uncertainSpeaker && !answer.uncertainWords && answer.speaker == owner &&
+                        repeated.count == 1 && repeated[0].caseInsensitiveCompare(candidate) == .orderedSame &&
+                        (clockMinute(old) == nil || clockMinute(candidate) != nil) &&
+                        !matches(candidate,vagueDate) && !matches(candidate,uncertainClock)
+                }
+                if confirmed, let later = turns[id+3], matches(later.text,revisionCue),
+                   !dates(later.text).isEmpty && !matches(later.text,promiseRule) {
+                    evidence.append(later.id)
+                    confirmed = false
+                }
+                items[i].text = withoutDeadline(item.text)
+                items[i].evidence = evidence
+                items[i].due = confirmed ? candidate : nil
+                items[i].dateNeedsReview = confirmed ? nil : true
+                items[i].review = fallback || !confirmed
+                if let answer, matches(answer.text,acceptMove) {
+                    for j in items.indices where items[j].evidence == [answer.id] &&
+                        items[j].category == "decision" && items[j].text == answer.text { superseded.insert(j) }
+                }
+                continue
+            }
+            if single && qualifyingClause(text,sameSpeaker:next.speaker == owner) {
+                items[i].evidence = evidence
+                items[i].review = true
+                items[i].due = nil
+                if item.due != nil { items[i].dateNeedsReview = true }
+                continue
+            }
+            guard !text.contains("?"), !matches(text, #"\b(?:unless|maybe|only if|what if|if|might|perhaps|suppose)\b"#) else { continue }
+            let dropped = matches(text,dropReply)
+            let hold = matches(text,pausedReply)
+            let transfer = matches(text,transferReply)
+            // Match a real object, not a common verb or a shared date. A
+            // cancellation of a different item is not about this task.
+            var sameObject = false
+            if let object = (captures(objectReply,text) ?? captures(hindiHold,text))?.first {
+                let target = workTerms(object).subtracting(["yesterday","already","today","now","instead","yet","after","all","please","for","ago"])
+                let prior = workTerms(item.text)
+                sameObject = !target.isEmpty && target.isSubset(of:prior)
+                if sameObject, let verb = captures(completedAction,text)?.first?.lowercased(),
+                   let root = completedVerb[verb] {
+                    sameObject = prior.contains(root)
+                }
+            }
+            guard dropped || hold || transfer || sameObject else { continue }
+            var withdrawn = single && own && dropped
+            if sameObject && single {
+                if own && matches(text,#"\b(?:it['’]s|it is|that is|that['’]s) (?:cancelled|canceled|off)\b"#) {
+                    withdrawn = true
+                } else if next.id == id+1, let yes = turns[id+2], yes.speaker == owner,
+                    matches(yes.text,dropReply), !yes.text.contains("?") {
+                    evidence.append(yes.id)
+                    withdrawn = !next.uncertainSpeaker && !next.uncertainWords && !yes.uncertainWords &&
+                        !yes.uncertainSpeaker && !origin.uncertainSpeaker
+                }
+            }
+            if withdrawn {
+                let reply = evidence.last.flatMap { turns[$0]?.text } ?? text
+                let response = next.id == id ? text : reply
+                // Do not put a new, different promise under Dropped.
+                var excerpt = response
+                if let range = response.range(of:promiseRule.pattern,options:[.regularExpression,.caseInsensitive]),
+                   range.lowerBound > response.startIndex {
+                    excerpt = String(response[..<range.lowerBound]).trimmingCharacters(in:.whitespaces)
+                }
+                items[i] = SummaryEntry(category:"dropped",text:excerpt,
+                    owner:nil,due:nil,evidence:evidence,review:fallback)
+                for j in items.indices where j != i && items[j].evidence.count == 1 &&
+                    evidence.dropFirst().contains(items[j].evidence[0]) &&
+                    (items[j].category == "dropped" || (items[j].category == "review" && matches(items[j].text,dropReply))) {
+                    if text.contains(items[j].text) || reply == items[j].text { superseded.insert(j) }
+                }
+            } else {
+                if transfer {
+                    for j in items.indices where j != i && items[j].namedOwner != nil &&
+                        items[j].evidence == [next.id] && items[j].text == text { superseded.insert(j) }
+                }
+                items[i].evidence = evidence
+                items[i].owner = nil
+                items[i].review = true
+                items[i].due = nil
+                if item.due != nil { items[i].dateNeedsReview = true }
+            }
+        }
+        if !superseded.isEmpty { items = items.enumerated().compactMap { superseded.contains($0.offset) ? nil : $0.element } }
     }
 }

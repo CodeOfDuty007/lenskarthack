@@ -400,6 +400,8 @@ struct MeetingScreen: View {
     @State private var page = Page.transcript
     @State private var reviewOnly = false
     @State private var editing: EditRequest?
+    @State private var personalDraft: PersonalTaskDraft?
+    @State private var sourceChanged = false
     @State private var choosingSpeaker: TurnSelection?
     @State private var evidenceIDs: [String] = []
     @State private var transcriptShown = false
@@ -500,6 +502,12 @@ struct MeetingScreen: View {
         .sheet(isPresented: $settingsShown) {
             BetaSettingsView(model: model).preferredColorScheme(.dark)
         }
+        .sheet(item:$personalDraft) { draft in
+            PersonalTaskEditor(model:model,draft:draft)
+        }
+        .alert("This line is still updating",isPresented:$sourceChanged) {
+            Button("OK",role:.cancel) {}
+        } message: { Text("Reopen the saved transcript to make a task.") }
         .sheet(isPresented: $showPeople) {
             VoicePeopleSheet(model: model).preferredColorScheme(.dark).tint(pearl)
         }
@@ -566,6 +574,8 @@ struct MeetingScreen: View {
                 returnToNote = nil
                 reviewOnly = false
                 editing = nil
+                personalDraft = nil
+                sourceChanged = false
                 choosingSpeaker = nil
                 comparingReadings = false
                 seenActionItems.removeAll()
@@ -1558,11 +1568,45 @@ struct MeetingScreen: View {
                 taskRow(note, responsible: hit.ownerName, eligible: true,
                         link: sourceLabel(ids), meeting: hit.meeting) { showSources(ids, from: index) }
             } else {
-                BetaTaskRow(hit: hit, note: note, stacked: roomy) { showSources(ids, from: index) }
+                BetaTaskRow(model:model, hit: hit, note: note, stacked: roomy) { showSources(ids, from: index) }
             }
         } else {
             taskRow(note, responsible: owner(note), eligible: false,
                     link: sourceLabel(ids), meeting: nil) { showSources(ids, from: index) }
+        }
+    }
+
+    /// User-created reminders stay separate from things the meeting actually
+    /// committed to. They remain accessible even if notes haven't finished.
+    @ViewBuilder private var myTasks: some View {
+        let tasks = model.currentPersonalTasks
+        if !tasks.isEmpty {
+            if page == .tasks {
+                let order = Display.followUpOrder(tasks.indices.map { i in
+                    (i,taskState.isCompleted(tasks[i]),tasks[i].homeDeadline)
+                }).map { tasks[$0] }
+                VStack(alignment:.leading,spacing:0) {
+                    Text("My tasks").font(.title3.weight(.semibold)).tracking(-0.35)
+                        .accessibilityAddTraits(.isHeader).padding(.bottom,3)
+                    ForEach(order) { hit in
+                        if let note = hit.entry {
+                            if hit.id != order.first?.id { Divider() }
+                            BetaTaskRow(model:model,hit:hit,note:note,stacked:roomy) {
+                                showSources(note.evidence,from:nil)
+                            }
+                        }
+                    }
+                }
+            } else if page == .summary {
+                Button { page = .tasks } label: {
+                    HStack {
+                        Label("My tasks",systemImage:"checklist")
+                        Spacer()
+                        Text("\(tasks.count)").monospacedDigit()
+                        Image(systemName:"chevron.right").font(.caption.weight(.semibold))
+                    }.font(.subheadline.weight(.medium)).frame(minHeight:44).contentShape(Rectangle())
+                }.buttonStyle(.plain)
+            }
         }
     }
 
@@ -1576,7 +1620,7 @@ struct MeetingScreen: View {
                             .fixedSize(horizontal: false, vertical: true)
                             .accessibilityAddTraits(.isHeader)
                     } else {
-                        tasksHeading(meetingTasks)
+                        tasksHeading(meetingTasks + model.currentPersonalTasks)
                     }
                     if page == .summary && !notesReady && !model.isPartial {
                         BetaReviewDigest(model:model) { ids in showSources(ids,from:nil) }
@@ -1584,16 +1628,18 @@ struct MeetingScreen: View {
                     wordingBanner
                     reviewBanner
                     noteStatus
+                    if page == .tasks { myTasks }
                     if model.isPartial {
                         Text("Only the transcript is available for this meeting.")
                             .font(.body).foregroundStyle(muted)
                         Button("Show transcript") { page = .transcript }.frame(minHeight: 44)
                     } else if let summary = model.notesPanel {
                         noteSections(summary)
-                    } else if !model.notesBusy {
+                    } else if !model.notesBusy && (page == .summary || model.currentPersonalTasks.isEmpty) {
                         Text("No clear speech to summarize. Check the transcript or refresh notes.")
                             .foregroundStyle(muted)
                     }
+                    if page == .summary { myTasks }
                 }
                 .padding(.horizontal, 22).padding(.vertical, 16)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1665,8 +1711,9 @@ struct MeetingScreen: View {
             if summary.isTopicLead { BetaReviewDigest(model:model) { ids in showSources(ids,from:nil) } }
         }
         let pending = model.currentMeetingSuggestions
-        if page == .tasks && (groups[.actions] ?? []).isEmpty && (groups[.open] ?? []).isEmpty && pending.isEmpty {
-            Text("No action items found.").font(.body).foregroundStyle(muted)
+        if page == .tasks && (groups[.actions] ?? []).isEmpty && (groups[.open] ?? []).isEmpty &&
+            pending.isEmpty && model.currentPersonalTasks.isEmpty {
+            Text("To add a task, press and hold a line in the transcript.").font(.body).foregroundStyle(muted)
                 .onScrollVisibilityChange(threshold: 0.5) { visible in
                     if visible { observedTask(nil, required: expectedTasks) }
                 }
@@ -1690,7 +1737,10 @@ struct MeetingScreen: View {
             let disputedOverview = page == .summary && group == .review && tentative && !overview.isEmpty
             if !indices.isEmpty || disputedOverview {
                 VStack(alignment: .leading, spacing: 0) {
-                    if page != .tasks || group != .actions {
+                    if page == .tasks && group == .actions && !model.currentPersonalTasks.isEmpty {
+                        Text("From this meeting").font(.title3.weight(.semibold)).tracking(-0.35)
+                            .accessibilityAddTraits(.isHeader).padding(.bottom,3)
+                    } else if page != .tasks || group != .actions {
                         let questions = group == .open && indices.allSatisfy {
                             summary.items[$0].text.trimmingCharacters(in:.whitespacesAndNewlines).hasSuffix("?")
                         }
@@ -2006,12 +2056,36 @@ struct MeetingScreen: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .contextMenu {
+                if !model.isPartial && model.gaps.isEmpty {
+                    Button { makePersonalTask(from:line) } label: {
+                        Label("Make task",systemImage:"checklist")
+                    }
+                }
+                Button {
+                    guard let meeting = model.meetingID else { return }
+                    followsInitialResults = false
+                    editing = EditRequest(meeting:meeting,target:.phrase(line.id),initial:line.text,
+                                          confirmsWording:line.uncertainWords)
+                } label: { Label("Edit words",systemImage:"pencil") }
+            }
+            .accessibilityActions {
+                if !model.isPartial && model.gaps.isEmpty {
+                    Button("Make task") { makePersonalTask(from:line) }
+                }
+            }
             .accessibilityHint(line.uncertainWords ? "Confirm or edit these words." : "Edit this turn.")
             if model.editedRows.contains(index + 1), let original = model.originalLine(index) {
                 OriginalTurn(voice: Display.speaker(original.person, among: labels, aliases: [:]),
                              words: original.text)
             }
         }
+    }
+
+    private func makePersonalTask(from line:ReviewLine) {
+        followsInitialResults = false
+        personalDraft = model.personalDraft(turnID:line.id)
+        sourceChanged = personalDraft == nil
     }
 
     private func rename(_ id: String) {
@@ -2057,12 +2131,16 @@ private struct InkLevel: View {
         let amount = MeetingPresentation.inkLevel(level)
         // Match the recording rim's quiet floor before the visual gain.
         // Keep the measured thickness and accessibility reading at every level.
-        let moving = !still && level.isFinite && level > 0.008
+        let quiet: Float = 0.008
+        let moving = !still && level.isFinite && level > quiet
+        // Keep the actual thickness. Smooth transitions into and out of
+        // speech without starting a new animation for each quiet sample.
+        let animationLevel = max(amount, MeetingPresentation.inkLevel(quiet))
         TimelineView(.animation(minimumInterval: 1.0 / 24, paused: !moving)) { tick in
             let phase = moving ? tick.date.timeIntervalSinceReferenceDate * 3.7 : 0
             InkStroke(amount: still ? 0 : amount, phase: phase)
                 .fill(Color(white: still ? Double(0.68 + amount * 0.25) : 0.88))
-                .animation(still ? nil : .easeInOut(duration: 0.15), value: amount)
+                .animation(still ? nil : .easeInOut(duration: 0.15), value: animationLevel)
         }
         .frame(width: 43, height: 22)
         .accessibilityElement(children: .ignore)

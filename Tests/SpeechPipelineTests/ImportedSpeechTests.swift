@@ -80,3 +80,11 @@ private func fileRequest() -> SessionStart {
     #expect(result == .failed(.captureFailed, partial: nil))
     #expect(await speech.finalFrames == 0)
 }
+
+@Test func importPreservesDeferredModelFailures() async {
+    for problem in [SpeechFailure.missingAsset(.finalRecognition), .invalidAsset(.finalRecognition)] {
+        let decoder = SessionInference(preview: nil, final: { throw problem }, speaker: { FileSpeechProbe() })
+        let result = await ImportedSpeech.transcribe(fileRequest(), samples: [0.1], final: decoder, diarizer: decoder)
+        #expect(result == .failed(problem, partial: nil))
+    }
+}

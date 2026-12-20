@@ -2,10 +2,166 @@
 import SwiftUI
 import UIKit
 
+/// A separate, explicitly written follow-up. The excerpt stays a source link
+/// and never enters the title field or either system editor automatically.
+@MainActor
+struct PersonalTaskEditor: View {
+    let model: MeetingProduct
+    let draft: PersonalTaskDraft
+    @Environment(\.dismiss) private var dismiss
+    @State private var title: String
+    @State private var date: Date
+    @State private var scheduled: Bool
+    @State private var timed: Bool
+    @State private var saving = false
+    @State private var failed = false
+    @State private var confirmRemoval = false
+    @State private var destinationOpen = false
+    @FocusState private var writing: Bool
+
+    init(model: MeetingProduct, draft: PersonalTaskDraft) {
+        self.model = model
+        self.draft = draft
+        _title = State(initialValue:draft.title)
+        _scheduled = State(initialValue:draft.due != nil)
+        _timed = State(initialValue:draft.includeTime)
+        // The initial value is a suggestion only after a deliberate toggle.
+        var calendar = Calendar(identifier:.gregorian)
+        calendar.timeZone = draft.zone
+        let next = calendar.nextDate(after:Date(),matching:DateComponents(minute:0,second:0),
+                                     matchingPolicy:.nextTime) ?? Date()
+        _date = State(initialValue:draft.due ?? next)
+    }
+
+    private var clean: String? { ReviewRecord.PersonalTask.cleanTitle(title) }
+    private var ambiguousTime: Bool {
+        scheduled && timed && BetaTaskFlow.Schedule.timed.components(for:date,zone:draft.zone) == nil
+    }
+    private var duplicate: Bool {
+        guard let clean else { return false }
+        return draft.otherTitles.contains { $0.caseInsensitiveCompare(clean) == .orderedSame }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("What will you do?",text:$title,axis:.vertical)
+                        .lineLimit(1...5).font(.body.weight(.medium))
+                        .focused($writing).textInputAutocapitalization(.sentences)
+                        .accessibilityLabel("Task title")
+                } footer: {
+                    if duplicate {
+                        Text("You already have a task with this title from these lines.")
+                    } else if !title.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty && clean == nil {
+                        Text("Use a short title of up to 120 characters.")
+                    } else if !draft.isEditing {
+                        Text("Adds to My tasks without changing the transcript.")
+                    }
+                }
+
+                Section {
+                    Toggle(isOn:$scheduled) {
+                        Label("Due date",systemImage:"calendar")
+                    }.tint(Color(white:0.6))
+                    if scheduled {
+                        DatePicker("Date",selection:$date,displayedComponents:.date)
+                        Toggle(isOn:$timed) {
+                            Label("Time",systemImage:"clock")
+                        }.tint(Color(white:0.6))
+                        if timed {
+                            DatePicker("Due at",selection:$date,displayedComponents:.hourAndMinute)
+                        }
+                    }
+                } footer: {
+                    if ambiguousTime {
+                        Text("This time occurs twice when the clocks change. Pick a different time or turn off Time.")
+                    } else if scheduled && draft.zone.identifier != TimeZone.current.identifier {
+                        Text("Dates use the meeting’s time zone (\(draft.zone.identifier)).")
+                    }
+                }
+                .environment(\.timeZone,draft.zone)
+
+                Section("From the transcript") {
+                    Text(verbatim:draft.sourceText)
+                        .font(.subheadline).lineSpacing(3).foregroundStyle(.secondary)
+                        .fixedSize(horizontal:false,vertical:true)
+                }
+                if draft.isEditing {
+                    Section {
+                        Button("Delete task",role:.destructive) { confirmRemoval = true }
+                            .confirmationDialog("Delete this task?",isPresented:$confirmRemoval,titleVisibility:.visible) {
+                                Button("Delete task",role:.destructive) { commit(remove:true) }
+                                Button("Cancel",role:.cancel) {}
+                            } message: { Text("Your transcript will stay in Buddy.") }
+                    } footer: {
+                        Text("Edits here won’t change calendar events or reminders you already saved.")
+                    }
+                }
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .disabled(saving)
+            .navigationTitle(draft.isEditing ? "Edit task" : "New task")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement:.cancellationAction) {
+                    Button("Cancel") { dismiss() }.disabled(saving)
+                }
+                ToolbarItem(placement:.confirmationAction) {
+                    if saving { ProgressView() }
+                    else {
+                        Button("Save") { commit(remove:false) }
+                            .disabled(clean == nil || duplicate || ambiguousTime)
+                    }
+                }
+            }
+            .alert("This task is open in another editor",isPresented:$destinationOpen) {
+                Button("OK",role:.cancel) {}
+            } message: {
+                Text("Finish editing the event, reminder or task in the other window first.")
+            }
+            .alert("Couldn’t save this change",isPresented:$failed) {
+                Button("OK",role:.cancel) {}
+            } message: {
+                Text("Check that the phone is unlocked. If the meeting changed, reopen it and try again.")
+            }
+        }
+        .onChange(of:scheduled) { _,_ in writing = false }
+        .interactiveDismissDisabled(saving)
+        .preferredColorScheme(.dark)
+        .tint(.white)
+    }
+
+    private func commit(remove:Bool) {
+        guard !saving else { return }
+        let receipts = BetaActionReceipts.shared
+        let key = BetaActionReceipts.Key(meetingID:draft.meetingID,personalID:draft.id)
+        guard receipts.beginEdit(key) else {
+            destinationOpen = true
+            return
+        }
+        writing = false
+        saving = true
+        Task {
+            defer { receipts.endEdit(key) }
+            let ok: Bool
+            if remove {
+                ok = await model.removePersonalTask(draft)
+            } else {
+                ok = await model.savePersonalTask(draft,title:title,due:scheduled ? date : nil,includeTime:timed)
+            }
+            saving = false
+            if ok { dismiss() } else { failed = true }
+        }
+    }
+}
+
 /// A source link, a local completion checkbox, and the native editors are
 /// independent targets. A task tap never changes its state.
 @MainActor
 struct BetaTaskRow: View {
+    let model: MeetingProduct
+    @State private var editing: PersonalTaskDraft?
     let hit: MeetingSearchHit
     let note: SummaryEntry
     let stacked: Bool
@@ -69,12 +225,29 @@ struct BetaTaskRow: View {
                     .accessibilityValue(BetaExchange.statuses[state.status] ?? "Unavailable")
                     .accessibilityHint("Choose open, in progress, or done.")
                     if !stacked { Spacer(minLength:0) }
-                    BetaActionMenu(note:note,meeting:hit.meeting)
+                    HStack(spacing:4) {
+                        if note.personalID != nil {
+                            Button {
+                                editing = model.personalDraft(hit)
+                                if editing == nil { statusFailed = true }
+                            } label: {
+                                Image(systemName:"pencil").font(.body.weight(.semibold))
+                                    .frame(width:36,height:36).background(.white.opacity(0.075),in:Circle())
+                                    .frame(width:44,height:44).contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Edit task, \(note.text)")
+                        }
+                        BetaActionMenu(note:note,meeting:hit.meeting) {
+                            note.personalID == nil || model.personalTaskIsCurrent(hit)
+                        }
+                    }
                 }.padding(.top,3)
             }
         }
         .padding(.leading,-9)
         .padding(.top,4).padding(.bottom,6)
+        .sheet(item:$editing) { draft in PersonalTaskEditor(model:model,draft:draft) }
         .alert("Couldn’t update the task",isPresented:$statusFailed) {
             Button("OK",role:.cancel) {}
         } message: { Text("Check its latest status, then try again with the phone unlocked.") }
@@ -128,7 +301,7 @@ struct BetaInboxView: View {
     }
 
     private func refresh() {
-        inbox = tasks.inbox(model.actionGroups,suggestions:model.suggestedGroups)
+        inbox = tasks.inbox(model.localActionGroups,suggestions:model.suggestedGroups)
         loadedRevision = model.libraryChange
     }
 
@@ -266,7 +439,7 @@ struct BetaInboxView: View {
     @ViewBuilder private func row(_ hit:MeetingSearchHit, stacked:Bool) -> some View {
         if let entry = hit.entry {
             if hit.kind == .actions {
-                BetaTaskRow(hit:hit,note:entry,stacked:stacked,now:inbox.now) { model.open(hit) }
+                BetaTaskRow(model:model,hit:hit,note:entry,stacked:stacked,now:inbox.now) { model.open(hit) }
             } else {
                 SuggestedActionRow(model:model,hit:hit) { model.open(hit) }
             }
@@ -348,8 +521,25 @@ struct SuggestedActionRow: View {
     @State private var preparing: UUID?
     @State private var failed = false
     @State private var openAfterReview: MeetingSearchHit?
+    @State private var requestedTask: MeetingSearchHit?
+    @State private var personal: PersonalTaskDraft?
+    @State private var sourceChanged = false
+
+    private func makeTask() {
+        personal = model.personalDraft(hit)
+        sourceChanged = personal == nil
+    }
     @Environment(\.locale) private var locale
     @Environment(\.dynamicTypeSize) private var size
+
+    @ViewBuilder private func reviewLinks(_ item:MeetingSearchHit) -> some View {
+        Button { requestedTask = item; review = nil } label: {
+            Label("Make my task",systemImage:"checklist").frame(minHeight:44).contentShape(Rectangle())
+        }
+        Button { openAfterReview = item; review = nil } label: {
+            Text("View transcript").frame(minHeight:44).contentShape(Rectangle())
+        }
+    }
 
     private func guidance(_ item:MeetingProduct.ActionReview) -> String {
         if item.excerpts.contains(where:\.voiceUnclear) { return "Check who spoke in the transcript." }
@@ -403,6 +593,16 @@ struct SuggestedActionRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .contextMenu {
+            if !hit.meeting.isPartial {
+                Button(action:makeTask) { Label("Make task",systemImage:"checklist") }
+            }
+            Button(action:open) { Label("View transcript",systemImage:"text.alignleft") }
+        }
+        .sheet(item:$personal) { draft in PersonalTaskEditor(model:model,draft:draft) }
+        .alert("Reopen the meeting to check the latest wording.",isPresented:$sourceChanged) {
+            Button("OK",role:.cancel) {}
+        }
         .disabled(preparing != nil || model.openingID != nil)
         .accessibilityHint(kind == .candidate ? "Review the suggested task." : "Read this in the transcript.")
         .onDisappear { preparing = nil }
@@ -420,6 +620,11 @@ struct SuggestedActionRow: View {
         .sheet(item:$review,onDismiss:{
             let target = openAfterReview
             openAfterReview = nil
+            if let requested = requestedTask {
+                requestedTask = nil
+                if requested == hit { makeTask() }
+                return
+            }
             if target == hit, model.deletingID == nil, model.openingID == nil { open() }
         }) { item in
             VStack(alignment:.leading,spacing:14) {
@@ -465,9 +670,10 @@ struct SuggestedActionRow: View {
                             .frame(maxWidth:.infinity,minHeight:50).background(.white,in:Capsule())
                     }
                 }
-                Button { openAfterReview = item.hit; review = nil } label: {
-                    Text("View transcript").frame(maxWidth:.infinity,minHeight:44).contentShape(Rectangle())
-                }
+                ViewThatFits(in:.horizontal) {
+                    HStack(spacing:22) { reviewLinks(item.hit) }.fixedSize(horizontal:true,vertical:false)
+                    VStack(spacing:2) { reviewLinks(item.hit) }
+                }.frame(maxWidth:.infinity)
             }
             .buttonStyle(.plain).padding(.horizontal,22).padding(.vertical,18)
             .preferredColorScheme(.dark)

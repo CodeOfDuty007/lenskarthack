@@ -5,6 +5,7 @@ import SpeechEnginesIOS
 #endif
 
 struct CaptureOpenOffer: View {
+    @AppStorage(CaptureLanguageSection.key) private var choice: WhisperLanguage = .automatic
     let file: URL
     let confirm: () -> Void
     let cancel: () -> Void
@@ -15,6 +16,7 @@ struct CaptureOpenOffer: View {
                 Text("Import recording?").font(.subheadline.weight(.semibold))
                 Text(file.lastPathComponent).font(.footnote).foregroundStyle(.secondary)
                     .lineLimit(2).truncationMode(.middle)
+                Text("Language · \(choice.title)").font(.footnote).foregroundStyle(.secondary)
             }
             Spacer(minLength: 0)
             Button("Import", action: confirm)
@@ -39,6 +41,7 @@ struct CaptureOpenOffer: View {
 @MainActor
 struct CaptureImportButton: View {
     @EnvironmentObject private var host: JoinedHost
+    @AppStorage(CaptureLanguageSection.key) private var choice: WhisperLanguage = .automatic
     @State private var selecting = false
     @State private var failedToSelect = false
 
@@ -52,6 +55,7 @@ struct CaptureImportButton: View {
         .buttonStyle(.plain)
         .glassEffect(.regular.interactive(), in: .circle)
         .accessibilityLabel("Import recording")
+        .accessibilityValue("Language · \(choice.title)")
         .accessibilityHint("Choose an audio file or a video from Files to transcribe on this iPhone.")
         .accessibilityIdentifier("meetings.import")
         .disabled(host.importID != nil)
@@ -79,9 +83,10 @@ struct CaptureLanguageSection: View {
 
     private var description: String {
         switch choice {
-        case .automatic: return "Detect the spoken language on this iPhone. For a mix of Hindi and English, choose Hinglish."
-        case .hinglish: return "Favors Hindi in Devanagari and English in Latin script. Spelling and language switches can vary."
-        default: return "Applies to your next recording or import. The transcript stays in the spoken language."
+        case .automatic: return "For short clips, choose a language. For Hindi mixed with English, choose Hinglish."
+        case .hindi: return "For mostly Hindi speech. If speakers often switch to English, try Hinglish."
+        case .hinglish: return "Favors Hindi in Devanagari and English in Latin script. Check names and dates when speakers switch languages."
+        default: return "Transcribes in the selected language. Check the transcript before using suggested tasks."
         }
     }
 
@@ -98,12 +103,15 @@ struct CaptureLanguageSection: View {
         } header: {
             Text("Transcription")
         } footer: {
-            Text(description)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(description)
+                Text("Works offline for new recordings and imports. Existing transcripts stay as recorded.")
+            }
         }
     }
 }
 
-private extension WhisperLanguage {
+extension WhisperLanguage {
     var title: String {
         switch self {
         case .automatic: "Automatic"

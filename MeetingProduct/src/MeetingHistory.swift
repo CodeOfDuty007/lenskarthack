@@ -142,6 +142,13 @@ struct MeetingListItem: Identifiable, Equatable, Sendable {
         var target: String
     }
     var combinedOwners: [Int:CombinedOwner] = [:]
+    // Projection only. Neither the stored transcript nor the evidence on the
+    // current action is rewritten to retrieve an older status.
+    struct RepeatedClock: Equatable, Sendable {
+        let current: SummaryEntry
+        let second: SummaryEntry
+    }
+    var repeatedClocks: [Int:RepeatedClock] = [:]
     func receiptOwner(_ note: SummaryEntry) -> String? {
         guard let owner = note.owner, !combinedOwners.isEmpty else { return note.owner }
         var prior: String?
@@ -157,6 +164,37 @@ struct MeetingListItem: Identifiable, Equatable, Sendable {
 /// A revision identifies the exact accepted source and its aliases. Undo removes
 /// the most recent overlay, then advances the clock so stale generation cannot win.
 struct ReviewRecord: Codable, Sendable, Equatable {
+    /// Authored by the owner of this device. These never represent a promise
+    /// attributed to a speaker and do not participate in notes regeneration.
+    struct PersonalTask: Codable, Equatable, Identifiable, Sendable {
+        let id: UUID
+        let title: String
+        let turnIDs: [String]
+        let due: Date?
+        let includeTime: Bool
+
+        static func cleanTitle(_ input: String) -> String? {
+            let value = input.split(whereSeparator:\.isWhitespace).joined(separator:" ")
+            guard !value.isEmpty, value.utf8.count <= 512, value.count <= 120,
+                  !value.unicodeScalars.contains(where:CharacterSet.controlCharacters.contains) else { return nil }
+            return value
+        }
+
+        // Store absolute dates. Only the display projection passes an explicit
+        // calendar day to the existing editor. Never infer "tomorrow" relative
+        // to a recording made on a different day.
+        func dueText(in zone: String) -> String? {
+            guard let due, let timeZone = TimeZone(identifier:zone) else { return nil }
+            var calendar = Calendar(identifier:.gregorian)
+            calendar.timeZone = timeZone
+            let c = calendar.dateComponents([.year,.month,.day,.hour,.minute],from:due)
+            guard let y = c.year, (1...9999).contains(y), let m = c.month, let d = c.day else { return nil }
+            let day = String(format:"%04d-%02d-%02d",y,m,d)
+            guard includeTime, let hour = c.hour, let minute = c.minute else { return day }
+            return day + String(format:" %d:%02d", (hour+11)%12+1, minute) + (hour < 12 ? " am" : " pm")
+        }
+    }
+
     enum Change: Codable, Sendable, Equatable {
         case alias(String, String)
         case title(String)  // An empty string restores the automatic title.
@@ -208,7 +246,7 @@ struct ReviewRecord: Codable, Sendable, Equatable {
     var summarySources: [[String]] = []
     var overviewSources: [String] = []
     var localNotesVersion: Int?
-    static let extractionVersion = 7
+    static let extractionVersion = 8
     var originalNotes: MeetingSummary?
     var originalStatus: String?
     var knownSpeakerIDs: [String]?
@@ -222,6 +260,7 @@ struct ReviewRecord: Codable, Sendable, Equatable {
     /// Display-only, scoped to this record. Raw speaker IDs remain the evidence.
     var suggestedNames: [String:String]?
     var nameOrigins: [String:String]?
+    var personalTasks: [PersonalTask]?
 
     var customTitle: String? {
         for change in changes.reversed() {
@@ -395,10 +434,32 @@ struct ReviewRecord: Codable, Sendable, Equatable {
                     }
                 }
             }
+            var pairs = [Int:MeetingListItem.RepeatedClock]()
+            for task in tasks where task.evidence.count == 2 {
+                let first = task.evidence[0], last = task.evidence[1]
+                guard last == first + 1, let owner = task.owner, task.namedOwner == nil,
+                      rows[first-1].text == task.text,
+                      (view.merged[first] ?? owner) == (view.merged[last] ?? owner),
+                      task.evidence.allSatisfy({ id in
+                          let old = record.original[id-1]
+                          return rows[id-1].person == owner && rows[id-1].text == old.text &&
+                              (view.merged[id] ?? owner) == old.person
+                      }),
+                      let due = LocalBrief.repeatedClock(task,restatement:rows[last-1].text) else { continue }
+                var second = task
+                second.text = rows[last-1].text
+                second.due = due
+                second.evidence = [last]
+                let time = MeetingDue.precision(for:task,anchor:date,timeZone:timeZone)
+                guard case .clock = time, MeetingDue.precision(for:second,anchor:date,timeZone:timeZone) == time
+                else { continue }
+                pairs[first] = .init(current:task,second:second)
+            }
             return MeetingListItem(id:record.id, date:date, duration:record.duration,
                 title:String(title.prefix(100)), isPartial:isPartial,
                 preview:String(preview.prefix(220)), timeZone:timeZone,
-                speakerCount:Set(rows.filter { !$0.voiceUnclear }.map(\.person)).count, combinedOwners:identities)
+                speakerCount:Set(rows.filter { !$0.voiceUnclear }.map(\.person)).count, combinedOwners:identities,
+                repeatedClocks:pairs)
         }
     }
 
@@ -759,27 +820,75 @@ struct MeetingHistory {
         // A failed first save may still create a file. A previously persisted
         // record is only allowed to replace the exact version it came from.
         if let current {
-            guard current.storageVersion == record.storageVersion,
-                  current.inputRevision == record.inputRevision, current.revision <= record.revision
-            else { throw Conflict.changed }
+            try canReplace(current,with:record)
         } else if record.storageVersion != nil { throw Conflict.deleted }
+        let (next,data) = try encodedUpdate(record)
+        let target = file(record.id)
+        try write(data,to:target)
+        // The atomic write succeeded. Even if setting the backup flag needs
+        // another attempt, retry against this version rather than the old one.
+        record.storageVersion = next.storageVersion
+        try excludeFromBackup(target)
+    }
+
+    /// Validating a large saved meeting and encoding all its word IDs can
+    /// cost a frame or more. Prepare away from the UI, then atomically apply
+    /// only if the exact bytes just checked are still current.
+    struct PendingReplacement: Sendable {
+        fileprivate let file: URL
+        fileprivate let before: Data
+        fileprivate let after: Data
+        fileprivate let record: ReviewRecord
+    }
+
+    func prepareReplacement(_ record:ReviewRecord) throws -> PendingReplacement {
+        guard record.storageVersion != nil else { throw Conflict.changed }
+        let url = file(record.id)
+        let before = try Data(contentsOf:url)
+        let current = try decode(record.id,data:before)
+        try canReplace(current,with:record)
+        try Task.checkCancellation()
+        let (next,after) = try encodedUpdate(record)
+        return PendingReplacement(file:url,before:before,after:after,record:next)
+    }
+
+    func commit(_ replacement:PendingReplacement) throws -> ReviewRecord {
+        Self.writer.lock()
+        defer { Self.writer.unlock() }
+        let url = file(replacement.record.id)
+        guard url == replacement.file, try Data(contentsOf:url) == replacement.before else { throw Conflict.changed }
+        try write(replacement.after,to:url)
+        try excludeFromBackup(url)
+        return replacement.record
+    }
+
+    private func canReplace(_ prior:ReviewRecord, with record:ReviewRecord) throws {
+        guard prior.storageVersion == record.storageVersion, prior.inputRevision == record.inputRevision,
+              prior.revision <= record.revision else { throw Conflict.changed }
+    }
+
+    private func encodedUpdate(_ record:ReviewRecord) throws -> (ReviewRecord,Data) {
         guard record.summary == nil || record.validated != nil else { throw CocoaError(.fileWriteUnknown) }
         var next = record
         next.storageVersion = UUID()
-        let data = try JSONEncoder().encode(next)
-        var target = file(record.id)
+        return (next,try JSONEncoder().encode(next))
+    }
+
+    private func write(_ data:Data,to target:URL) throws {
         #if os(iOS)
         try data.write(to:target,options:[.atomic,.completeFileProtection])
         #else
         try data.write(to:target,options:[.atomic])
         #endif
-        // The atomic write succeeded. Even if setting the backup flag needs
-        // another attempt, retry against this version rather than the old one.
-        record.storageVersion = next.storageVersion
+    }
+
+    private func excludeFromBackup(_ url:URL) throws {
+        var target = url
         var flags = URLResourceValues()
         flags.isExcludedFromBackup = true
         try target.setResourceValues(flags)
     }
+
     private func read(_ id: UUID) throws -> ReviewRecord {
         try decode(id, data:Data(contentsOf:file(id)))
     }
@@ -1168,7 +1277,8 @@ struct MeetingSearchIndex: Sendable {
         }
     }
     let meeting: MeetingListItem
-    let documents: [Document]
+    private(set) var documents: [Document]
+    private(set) var personalTasks: [MeetingSearchHit] = []
     let group: MeetingActionGroup?
     // Reuse only on the matching saved meeting screen. These are the source
     // excerpts, including ones that may still need review. Only clear evidence
@@ -1318,12 +1428,55 @@ struct MeetingSearchIndex: Sendable {
         }
         self.documents = docs
         self.suggestions = suggestions
-        let sorted = tasks.enumerated().sorted {
+        self.group = tasks.isEmpty ? nil : MeetingActionGroup(meeting:item,actions:Self.sortedActions(tasks))
+        updatePersonalTasks(record,lines:lines)
+    }
+
+    /// Only local presentation merges authored and extracted rows. Export and
+    /// connector callers continue to consume the verified meeting group.
+    var localGroup: MeetingActionGroup? {
+        guard !personalTasks.isEmpty else { return group }
+        let rows = (group?.actions ?? []) + personalTasks
+        return MeetingActionGroup(meeting:meeting,actions:Self.sortedActions(rows))
+    }
+
+    private static func sortedActions(_ rows: [MeetingSearchHit]) -> [MeetingSearchHit] {
+        rows.enumerated().sorted {
             let a = $0.element.dueDate, b = $1.element.dueDate
             if a == b { return $0.offset < $1.offset }
             return (a ?? .distantFuture) < (b ?? .distantFuture)
         }.map(\.element)
-        self.group = sorted.isEmpty ? nil : MeetingActionGroup(meeting:item,actions:sorted)
+    }
+
+    /// Keep the searchable transcript and ranked excerpts. Personal entries
+    /// always occupy the suffix and have no effect on the source revision.
+    mutating func updatePersonalTasks(_ record: ReviewRecord, lines: [ReviewLine]) {
+        if !personalTasks.isEmpty {
+            documents.removeLast(personalTasks.count)
+            personalTasks.removeAll(keepingCapacity:true)
+        }
+        guard meeting.id == record.id, !record.isPartial, record.gaps.isEmpty,
+              let additions = record.personalTasks, !additions.isEmpty else { return }
+        let positions = Dictionary(lines.enumerated().map { ($0.element.id,$0.offset+1) },
+                                   uniquingKeysWith:{ _,_ in 0 })
+        let source = record.sourceRevision
+        var seen = Set<UUID>()
+        for task in additions {
+            let refs = task.turnIDs.compactMap { positions[$0] }
+            guard seen.insert(task.id).inserted, !refs.isEmpty, refs.allSatisfy({ $0 > 0 }),
+                  refs.count == task.turnIDs.count, Set(refs).count == refs.count,
+                  ReviewRecord.PersonalTask.cleanTitle(task.title) == task.title else { continue }
+            let due = task.dueText(in:meeting.timeZone)
+            let entry = SummaryEntry(category:"task",text:task.title,owner:nil,due:due,
+                                     evidence:refs,review:false,namedOwner:"You",personalID:task.id)
+            let detail = due.map { "You · " + $0 } ?? "Added by you"
+            let hit = MeetingSearchHit(id:"\(meeting.id.uuidString)/personal/\(task.id.uuidString)",
+                meeting:meeting,kind:.actions,title:task.title,detail:detail,turnIDs:task.turnIDs,
+                entry:entry,ownerName:"You",dueDate:nil,source:source)
+            let key = Self.normalize(task.title)
+            documents.append(Document(hit:hit,title:key,body:key+" "+Self.normalize(detail)))
+            personalTasks.append(hit)
+        }
     }
 }
 

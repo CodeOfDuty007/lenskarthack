@@ -18,7 +18,7 @@ import MeetingTestSupport
         let bridge = HandoffAdapter(product: product)
         let config = "fictional-test-2"
         var stopped = [UUID]()
-        product.connect(start: { [weak bridge] id in bridge?.begin(id, configuration: config) },
+        product.connect(start: { [weak bridge] id in bridge?.begin(id, configuration: config, transcriptionSetting: "English") },
                         stop: { stopped.append($0) }, clear: { [weak bridge] id in bridge?.clear(id) })
 
         func key(_ id: UUID) -> MeetingID { MeetingID(rawValue: id.uuidString) }
@@ -76,6 +76,7 @@ import MeetingTestSupport
         end(one, .failed(.captureFailed, partial: nil))
         precondition(product.phase == .done && !product.isPartial && product.seconds == 4.35)
         precondition(product.record?.inputRevision == "1" && product.record?.configuration == config)
+        precondition(product.record?.measurements.first == "Transcription setting · English")
         precondition(product.lines.map(\.id) == ["source-nine", "uncertain", "overlap", "doubt", "unresolved-w-missing"])
         precondition(product.lines[0].wordIDs == [word.id] && product.lines[0].person == owner.rawValue)
         precondition(product.lines[0].start == 0.24 && product.lines[0].end == 1.59)
@@ -124,6 +125,13 @@ import MeetingTestSupport
         product.stop()
         end(six, .complete(record(six, status: .empty, words: [], rows: [])))
         precondition(product.phase == .failed && product.record == nil)
+        product.ready()
+        let fileID = UUID()
+        let path = "fixture-file-turboQ50-hi-en-auto"
+        precondition(product.beginImport(fileID, recordedAt: Date()))
+        bridge.begin(fileID, configuration: path, transcriptionSetting: "Hinglish")
+        end(fileID, .complete(record(fileID, status: .empty, configuration: path, words: [], rows: [])))
+        precondition(product.phase == .failed && product.record == nil && product.subtitle.contains("Language"))
         let seven = start()
         end(seven, .cancelled)
         precondition(product.phase == .idle && product.meetingID == nil)

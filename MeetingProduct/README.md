@@ -25,6 +25,12 @@ The search control finds meetings, tasks, notes, people and transcript lines on 
 
 Up next surfaces two confirmed actions. Search a weekday, last Monday, yesterday, day and month, or a YYYY-MM-DD date. A weekday includes today if it matches. Each meeting uses its own recorded time zone. Results distinguish meeting dates, deadlines and literal mentions. The live display takes the actual microphone level and the sequence of caption snapshots. Speaker tags use the final turn data.
 
+### Personal follow-ups on iPhone
+
+Press and hold a saved line or an action suggestion and choose **Make task**. The editor starts with a blank title and no deadline. You can add a date and time, then edit or remove the task with the pencil under **My tasks**. Removing a task leaves its source in place. Existing Calendar and Reminders items keep their own copies.
+
+The iPhone uses `localActionGroups` for the inbox. The separate `actionGroups` collection includes only extracted, verified meeting tasks. Personal tasks use a stable UUID and retain their source IDs across transcript edits, voice merges, undo, regeneration and app relaunch. The handoff adapter accepts the optional transcription setting as a display label for new records.
+
 ## Connect the shared speech session
 
 The adapter uses the repository’s real `MeetingContract`. The app owns microphone access, the engines and one new session per recording. The adapter owns the transition from replacement captions to a saved transcript. Keep one adapter per product instance. Do not register the test entry point in the phone target.

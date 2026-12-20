@@ -5,6 +5,23 @@ import FoundationModels
 import UIKit
 #endif
 
+/// A short-lived edit anchored to the exact source shown in the editor.
+/// Its UUID also makes repeated taps on Save idempotent.
+struct PersonalTaskDraft: Identifiable, Sendable {
+    let id: UUID
+    let title: String
+    let due: Date?
+    let includeTime: Bool
+    let isEditing: Bool
+    let sourceText: String
+    let otherTitles: [String]
+    var meetingID: UUID { hit.meeting.id }
+    var zone: TimeZone { TimeZone(identifier:hit.meeting.timeZone) ?? .current }
+    fileprivate let hit: MeetingSearchHit
+    fileprivate let version: UUID
+    fileprivate let inMeeting: Bool
+}
+
 /// Presentation state. The host maps its actual speech service into these UI actions.
 /// The app owns the service, the microphone and the original speech event definitions.
 @MainActor
@@ -94,7 +111,9 @@ final class MeetingProduct: ObservableObject {
     private(set) var searchGeneration = UUID()
     var loadingOlderMeetings: Bool { loadingHistory && activeRead?.progressive == true && !history.isEmpty }
     @Published private(set) var openingID: UUID?
+    /// Only verified meeting tasks enter the shared projection.
     @Published private(set) var actionGroups: [MeetingActionGroup] = []
+    private(set) var localActionGroups: [MeetingActionGroup] = []
     @Published private(set) var suggestedGroups: [MeetingActionGroup] = []
     @Published private(set) var homeActions: [MeetingSearchHit] = []
     /// One-based positions resolved from stable source IDs after loading the target meeting.
@@ -132,12 +151,17 @@ final class MeetingProduct: ObservableObject {
     // These belong to saved files, not the currently visible meeting. A
     // quick Back tap still needs the revised tasks to reach the library.
     private var editIndexing: [UUID:Task<Void,Never>] = [:]
+    private struct PersonalUpdate {
+        let prior: UUID
+        let rows: [ReviewRecord.PersonalTask]?
+    }
     private struct SavedChange {
         let directory: URL
         let sender: ObjectIdentifier
         let id: UUID
         let index: MeetingSearchIndex?
         let sameFile: Bool
+        let personal: PersonalUpdate?
     }
     // Keep other open windows in this process current without another on-disk index.
     private static let changes = PassthroughSubject<SavedChange,Never>()
@@ -223,6 +247,18 @@ final class MeetingProduct: ObservableObject {
             if change.index == nil { self.editIndexing.removeValue(forKey:change.id)?.cancel() }
             self.willChangeCatalog(change.id, sameFile:change.sameFile)
             self.catalog[change.id] = change.index
+            // In another clean window adopt only the authored rows. An edit
+            // based on a different version or waiting for disk must never be
+            // silently replaced by a concurrent save.
+            if let update = change.personal, let version = change.index?.storageVersion,
+               self.phase == .done, self.deletingID == nil, !self.unsaved,
+               self.record?.id == change.id, self.record?.storageVersion == update.prior {
+                let restart = self.notesBusy
+                if restart { self.cancelNotes() }
+                self.record?.personalTasks = update.rows
+                self.record?.storageVersion = version
+                if restart { self.writeNotes(initial:false,debounce:true) }
+            }
             self.rebuildLists()
             // A second scene can delete a meeting while its private readings
             // are still visible here. Invalidate the local state immediately.
@@ -260,7 +296,8 @@ final class MeetingProduct: ObservableObject {
     }
 
     func actionCounts(for id: UUID) -> (confirmed: Int, pending: Int) {
-        (catalog[id]?.group?.actions.count ?? 0, catalog[id]?.suggestions.count ?? 0)
+        guard let index = catalog[id] else { return (0,0) }
+        return ((index.group?.actions.count ?? 0) + index.personalTasks.count,index.suggestions.count)
     }
 
     func setAvailability(_ problem: String?) {
@@ -415,20 +452,22 @@ final class MeetingProduct: ObservableObject {
             $0.date == $1.date ? $0.id.uuidString < $1.id.uuidString : $0.date > $1.date
         }
         actionGroups = visible.compactMap(\.group).sorted(by:MeetingActionGroup.precedes)
+        localActionGroups = visible.contains(where: { !$0.personalTasks.isEmpty }) ?
+            visible.compactMap(\.localGroup).sorted(by:MeetingActionGroup.precedes) : actionGroups
         suggestedGroups = history.compactMap { meeting in
             guard let hits = catalog[meeting.id]?.suggestions, !hits.isEmpty else { return nil }
             return MeetingActionGroup(meeting:meeting,actions:hits)
         }
         // Interleave groups on the home screen so one meeting's undated
         // actions cannot hide an earlier deadline from another meeting.
-        homeActions = actionGroups.flatMap(\.actions).enumerated().sorted {
+        homeActions = localActionGroups.flatMap(\.actions).enumerated().sorted {
             let left = $0.element.homeDeadline, right = $1.element.homeDeadline
             if left == right { return $0.offset < $1.offset }
             return (left ?? .distantFuture) < (right ?? .distantFuture)
         }.map(\.element)
     }
     private func updateCatalog(_ id: UUID, record: ReviewRecord?, prepared: MeetingSearchIndex? = nil,
-                               sameFile: Bool = false) {
+                               sameFile: Bool = false, personal: PersonalUpdate? = nil) {
         if record == nil { editIndexing.removeValue(forKey:id)?.cancel() }
         let index = record.map { stored in
             prepared?.savedCopy(version: stored.storageVersion) ?? MeetingSearchIndex(stored)
@@ -437,7 +476,7 @@ final class MeetingProduct: ObservableObject {
         catalog[id] = index
         rebuildLists()
         Self.changes.send(SavedChange(directory:storage.directory.standardizedFileURL,
-                            sender:ObjectIdentifier(self),id:id,index:index,sameFile:sameFile))
+                            sender:ObjectIdentifier(self),id:id,index:index,sameFile:sameFile,personal:personal))
     }
 
     /// No disk or inference work occurs while typing. An exact day query
@@ -827,6 +866,133 @@ final class MeetingProduct: ObservableObject {
               let group = currentIndex?.group, group.id == record.id else { return [] }
         let source = record.sourceRevision
         return group.actions.filter { $0.source == source }
+    }
+
+    var currentPersonalTasks: [MeetingSearchHit] {
+        guard phase == .done, deletingID == nil, let record, record.id == meetingID,
+              let index = currentIndex else { return [] }
+        let source = record.sourceRevision
+        return index.personalTasks.filter { $0.source == source }
+    }
+
+    func personalTaskIsCurrent(_ hit:MeetingSearchHit) -> Bool {
+        guard hit.entry?.personalID != nil else { return false }
+        return deletingID != hit.meeting.id && catalog[hit.meeting.id]?.personalTasks.contains(hit) == true
+    }
+
+    func personalDraft(turnID:String) -> PersonalTaskDraft? {
+        guard let hit = currentIndex?.documents.first(where:{
+            $0.hit.kind == .transcript && $0.hit.turnIDs.first == turnID
+        })?.hit else { return nil }
+        return personalDraft(hit)
+    }
+
+    func personalDraft(_ hit:MeetingSearchHit) -> PersonalTaskDraft? {
+        let editing = hit.entry?.personalID
+        guard !hit.meeting.isPartial, !hit.turnIDs.isEmpty,
+              hit.kind == .transcript || (hit.kind == .notes && hit.entry?.isActionCandidate == true) ||
+                (hit.kind == .actions && editing != nil),
+              let index = catalog[hit.meeting.id], let version = index.storageVersion,
+              reviewIsCurrent(hit,version:version,inMeeting:phase == .done), index.contains(hit)
+        else { return nil }
+        let selected = Set(hit.turnIDs)
+        let rows = index.documents.lazy.map(\.hit).filter {
+            $0.kind == .transcript && $0.turnIDs.first.map(selected.contains) == true
+        }
+        var source = [String]()
+        for row in rows {
+            source.append(String(row.title.prefix(420)))
+            if source.count == min(3,selected.count) { break }
+        }
+        guard !source.isEmpty else { return nil }
+        let timed: Bool
+        if case .clock = hit.duePrecision { timed = true } else { timed = false }
+        return PersonalTaskDraft(id:editing ?? UUID(),title:editing == nil ? "" : hit.title,
+            due:editing == nil ? nil : hit.dueDate,includeTime:editing != nil && timed,
+            isEditing:editing != nil,sourceText:source.joined(separator:"\n"),
+            otherTitles:index.personalTasks.filter {
+                $0.entry?.personalID != editing && Set($0.turnIDs) == selected
+            }.map(\.title),hit:hit,version:version,inMeeting:phase == .done)
+    }
+
+    // Personal tasks are separate from edits. They cannot confirm a speaker,
+    // change a date in the transcript or validate an uncertain summary item.
+    func savePersonalTask(_ draft:PersonalTaskDraft, title:String, due:Date?, includeTime:Bool = false) async -> Bool {
+        guard let clean = ReviewRecord.PersonalTask.cleanTitle(title) else { return false }
+        var calendar = Calendar(identifier:.gregorian)
+        calendar.timeZone = draft.zone
+        let chosen = due.flatMap { day in
+            includeTime ? calendar.dateInterval(of:.minute,for:day)?.start : calendar.startOfDay(for:day)
+        }
+        guard due == nil || chosen != nil else { return false }
+        let task = ReviewRecord.PersonalTask(id:draft.id,title:clean,turnIDs:draft.hit.turnIDs,
+            due:chosen,includeTime:includeTime && chosen != nil)
+        return await commitPersonalTask(draft,replacingWith:task)
+    }
+
+    func removePersonalTask(_ draft:PersonalTaskDraft) async -> Bool {
+        guard draft.isEditing else { return false }
+        return await commitPersonalTask(draft,replacingWith:nil)
+    }
+
+    private func commitPersonalTask(_ draft:PersonalTaskDraft, replacingWith next:ReviewRecord.PersonalTask?) async -> Bool {
+        let hit = draft.hit
+        guard reviewIsCurrent(hit,version:draft.version,inMeeting:draft.inMeeting),
+              let original = catalog[hit.meeting.id], original.contains(hit) else { return false }
+        let directory = storage, open = draft.inMeeting ? record : nil
+        let worker = Task.detached(priority:.userInitiated) { () -> (MeetingHistory.PendingReplacement?,MeetingSearchIndex)? in
+            guard !Task.isCancelled,
+                  var copy = open ?? (try? directory.load(hit.meeting.id)),
+                  copy.id == hit.meeting.id, !copy.isPartial, copy.gaps.isEmpty,
+                  copy.sourceRevision == hit.source, copy.storageVersion == draft.version else { return nil }
+            var rows = copy.personalTasks ?? []
+            let position = rows.firstIndex(where:{ $0.id == draft.id })
+            guard draft.isEditing == (position != nil) else { return nil }
+            let sourceIDs = Set(hit.turnIDs)
+            if let position {
+                guard rows[position].turnIDs == hit.turnIDs else { return nil }
+                if rows[position] == next { return (nil,original) }
+                rows.remove(at:position)
+            }
+            if let next {
+                guard !rows.contains(where:{
+                    Set($0.turnIDs) == sourceIDs && $0.title.caseInsensitiveCompare(next.title) == .orderedSame
+                }) else { return nil }
+                rows.insert(next,at:position ?? rows.endIndex)
+            }
+            copy.personalTasks = rows.isEmpty ? nil : rows
+            guard !Task.isCancelled else { return nil }
+            var updated = original
+            updated.updatePersonalTasks(copy,lines:copy.snapshot.view.lines)
+            guard updated.personalTasks.count == rows.count else { return nil }
+            if let next, let due = next.due {
+                guard let hit = updated.personalTasks.first(where:{ $0.entry?.personalID == next.id }),
+                      hit.dueDate == due else { return nil }
+            }
+            guard !Task.isCancelled, let ready = try? directory.prepareReplacement(copy) else { return nil }
+            return (ready,updated)
+        }
+        let result = await withTaskCancellationHandler(operation:{ await worker.value },onCancel:{ worker.cancel() })
+        guard !Task.isCancelled, let result,
+              reviewIsCurrent(hit,version:draft.version,inMeeting:draft.inMeeting) else { return false }
+        guard let prepared = result.0 else { return true }
+        let saved: ReviewRecord
+        do { saved = try storage.commit(prepared) }
+        catch {
+            refreshHistory()
+            return false
+        }
+        // A running notes pass uses an earlier file token. Restart that pass
+        // only, preserving the authored task even if the new notes fail.
+        let restart = draft.inMeeting && notesBusy
+        if draft.inMeeting {
+            if restart { cancelNotes() }
+            record = saved
+        }
+        updateCatalog(saved.id,record:saved,prepared:result.1,
+                      personal:PersonalUpdate(prior:draft.version,rows:saved.personalTasks))
+        if restart { writeNotes(initial:false,debounce:true) }
+        return true
     }
 
     var currentMeetingSuggestions: [MeetingSearchHit] {

@@ -7,7 +7,11 @@ import MeetingContract
 final class HandoffAdapter {
     private let product: MeetingProduct
     private var active: UUID?
-    private var configuration: String?
+    private struct Configuration {
+        let id: String
+        let transcriptionSetting: String?
+    }
+    private var configuration: Configuration?
     private var previewInterrupted = false
 
     #if os(iOS) || BUDDY_VOICE_TESTS
@@ -20,13 +24,13 @@ final class HandoffAdapter {
     init(product: MeetingProduct) { self.product = product }
     #endif
 
-    func begin(_ id: UUID, configuration: String? = nil) {
+    func begin(_ id: UUID, configuration: String? = nil, transcriptionSetting: String? = nil) {
         guard product.meetingID == id, [.asking, .recording, .processing].contains(product.phase) else { return }
         #if os(iOS) || BUDDY_VOICE_TESTS
         voices.begin(id)
         #endif
         active = id
-        self.configuration = configuration
+        self.configuration = configuration.map { Configuration(id: $0, transcriptionSetting: transcriptionSetting) }
         previewInterrupted = false
     }
 
@@ -85,10 +89,10 @@ final class HandoffAdapter {
         }
     }
 
-    private func publish(_ source: OriginalTranscript, id: UUID, expected: String?, previewInterrupted: Bool,
+    private func publish(_ source: OriginalTranscript, id: UUID, expected: Configuration?, previewInterrupted: Bool,
                          partial: Bool, reported: [Gap] = [], failure: SpeechFailure? = nil) {
         guard source.meetingID.rawValue == id.uuidString, source.revision == 1,
-              expected == nil || expected == source.configurationID,
+              expected == nil || expected?.id == source.configurationID,
               !source.configurationID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               source.durationMS >= 0 else {
             product.fail(id, reason: "Couldn’t verify this recording’s transcript.")
@@ -108,8 +112,8 @@ final class HandoffAdapter {
             } else {
                 product.fail(id, reason: messages.first.map { $0 + ". No speech could be recovered." }
                              ?? (source.configurationID.contains("-file-")
-                                ? "No clear speech was found in this file. Try another recording or check the language in Settings."
-                                : "No clear speech was found. Move closer and try again."))
+                                ? "No clear speech was found in this file. Check Buddy’s Settings → Language, then import again or choose another recording."
+                                : "No clear speech was found. Check Buddy’s Settings → Language and try recording closer to the microphone."))
             }
             return
         }
@@ -171,6 +175,11 @@ final class HandoffAdapter {
                                 draft: item.draftReading, final: item.finalReading, nearby: nearby)
         }
         var measurements = source.stageTimings.compactMap(Self.measurement)
+        // Preserve the selected mode from this meeting. Automatic does not identify
+        // a detected language, and reopening a meeting must not consult today's setting.
+        if let setting = expected?.transcriptionSetting {
+            measurements.insert("Transcription setting · \(setting)", at: 0)
+        }
         if previewInterrupted { measurements.append("Live captions were interrupted during recording.") }
         var names: [String:String] = [:]
         var origins: [String:String] = [:]
@@ -251,7 +260,7 @@ final class HandoffAdapter {
         switch failure {
         case .microphonePermissionRequired, .microphoneDenied: return "Allow microphone access in Settings to record."
         case .microphoneUnavailable, .captureFailed: return "The microphone stopped recording."
-        case .missingAsset, .invalidAsset: return "A required on-device speech model is unavailable."
+        case .missingAsset, .invalidAsset: return "A required speech model couldn’t load. Update Buddy without deleting the app."
         case .recognitionFailed: return "Final transcription failed."
         case .attributionFailed: return "Speaker identification failed."
         case .duplicateStart: return "A recording is already in progress."

@@ -113,6 +113,50 @@ Capture tests feed samples in memory. They exclude real-time microphone work, th
 
 Some improvements cost memory. The ten-recording speaker pass had a higher maximum resident set (about 360 to 455 MiB) and a lower maximum macOS footprint (460 to 435 MiB). Complete library loading increased mean resident memory by around 1 MiB. Two-thread trials sometimes shortened elapsed time but consistently increased retired instructions. The native speaker stages keep one thread each. Neither CPU time nor instructions directly measure battery drain.
 
+## Notes and tasks in build 29
+
+### Summary selection
+
+I used AMI’s manual transcripts, speaker turns and links from human abstracts to source turns. The development set had 102 meetings. A separate set had 35 meetings in nine other series, with 16,034 turns. I froze the excerpt ranking before opening the separate set. Each meeting contributed its first three excerpts. A match means the excerpt cited a turn linked to at least one human abstract sentence. It can still highlight the wrong words within that turn.
+
+| Selection check | Build 28 | Build 29 |
+|---|---:|---:|
+| Development excerpts with a matched source | 170 / 306 | 217 / 306 |
+| Development abstract sentences reached | 160 / 834 | 210 / 834 |
+| Reserved excerpts with a matched source | 62 / 105 | 73 / 105 |
+| Reserved abstract sentences reached | 59 / 313 | 77 / 313 |
+
+This measures source selection using manual transcripts. Real speech adds recognition and speaker errors. The score does not establish that a summary is complete or that its wording is correct.
+
+On the 35 meetings, active task candidates fell from 176 to 96. Six candidates in each version overlapped turns linked to 10 of 71 human action references. The first revision lost one of those six. I adjusted the condition check after seeing that error, so the task result is a follow-up test. Many human action references describe work assigned to roles or groups. A loose acceptance rule recovered one assignment on the development set and created wrong owners in controlled tests. It remains out. The app offers a personal follow-up on any saved line instead.
+
+Hindi and Hinglish checks used 621 written examples. They included 445 development cases (444 unique), another 156 cases combining languages and phrasing, and 20 targeted controls. The new rules matched the intended task, owner, date handling and source in 119 of 119 development positives, up from 77. They left all 21 ambiguous dates for review. False confirmations in the 271 negative examples fell from 118 to zero. The additional set kept all 12 intended tasks and confirmed none of its 144 negatives. These examples informed rule development. Spoken recognition, especially overlapping corrections, can produce very different results.
+
+### Interrupted recording
+
+I fed the native session engine 16 kHz synthetic audio on an accelerated two-hour timeline. The finalizer checked each sample and gap against a known sequence and returned a scripted response. Each row shows medians across three runs per version. The interruption tests included a second gap of one sample. The normal and interrupted runs each covered 115,200,000 frames.
+
+| Input | Previous peak RSS | New peak RSS | Previous Stop | New Stop |
+|---|---:|---:|---:|---:|
+| About 65 seconds missing near the start | 914.06 MiB | 450.22 MiB | 156.15 ms | 46.62 ms |
+| About 62 seconds missing near the end | 882.48 MiB | 450.20 MiB | 69.88 ms | 0.87 ms |
+| No interruption | 450.22 MiB | 450.20 MiB | 0.15 ms | 0.13 ms |
+| 25-minute file import handoff | 97.59 MiB | 97.58 MiB | 0.07 ms | 0.07 ms |
+
+After a long interruption, the app keeps real frames together in its existing reservation. At Stop it restores the silent spans backwards in the same storage. A denied reservation still uses a higher-memory fallback. Stop measures the handoff inside the engine. The table excludes the microphone driver, recognition, speaker models, notes and the interface. The full two-hour test above still reached 2.41 GiB.
+
+A separate synthetic hour of quiet meter activity produced zero animation changes after the initial value, down from 3,599. Speech-only changes stayed at 3,599. Mixing 20 seconds of speech with 10 seconds of quiet reduced changes to 2,519. Measured amplitude and the spoken value stayed available. These counts cannot predict iPhone battery life.
+
+### Personal follow-ups and responsiveness
+
+The user can write a task while reviewing a transcript or suggestion. A personal task gets its own stable identity. Local search, completion and system editor receipts use it. Changing an owner or regenerating notes cannot turn it into a spoken assignment. It stays outside the shared meeting action list.
+
+In a native Mac replay with a 1,250-turn synthetic transcript, a 4 ms timer measured the longest extra wait on the main thread during eight saves per implementation. The worst wait fell from 22.5 to 2.2 ms after moving file checks and encoding to a worker. The total time per save stayed around 20 ms. An intervening edit or deletion invalidates a pending write. The tests cover two windows, status isolation, search, calendar dates, partial meetings, regenerated notes, failed writes and relaunch. The live Calendar and Reminders editors still need hardware verification.
+
+### A faster speaker experiment
+
+I tested a wider analysis stride on three additional AMI meetings totaling about 37 minutes. Pooled speaker error fell from 29.10% to 24.51% and CPU time from 482 to 278 seconds. On IS1000b, however, error rose from 20.94% to 29.57% and one participant’s recall fell from 85.2% to 55.6%. The released setting keeps the 0.25 window shift. The 0.40 experimental setting could make quiet participants disappear.
+
 ## Device checks before release
 
 1. On an existing installation, preserve the library and compare meeting IDs, titles, transcript counts and confirmed tasks before and after an in-place update. Confirm a manual rename and a corrected deadline survive relaunch.
